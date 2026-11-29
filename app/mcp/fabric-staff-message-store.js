@@ -73,7 +73,7 @@ async function commitFabricStaffMessageInTransaction(tx, expected, message, reci
     return {entity_key:expected.entityKey, sheet_id:expected.sheetId, body:plan.body, notified:recipients.map(r=>({id:r.id,name:r.name}))};
 }
 
-// Development prototype; NOT called by confirm_change. No external side effects.
+// Fabric confirmation executor. No external side effects beyond the database.
 // All consent, authority, note, notifications and outcome writes share one transaction.
 // Authenticated principal must come from bearer authentication, not tool arguments.
 export async function executeApprovedFabricMessage(db, id, principal, normalizeUsers, taggedUsers) {

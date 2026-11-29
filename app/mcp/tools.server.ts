@@ -7,7 +7,8 @@
  * WRITE tools never change anything directly. Each write is two steps:
  *   1. preview_*  → validates, checks for duplicates, snapshots the current
  *                   values and stores a pending change. Nothing is written.
- *   2. confirm_change(change_id) → only after Koku explicitly approves in chat.
+ *   2. confirm_change(change_id) → only after explicit approval; fabric-row
+ *      messages additionally require stored authenticated human consent.
  *      Re-checks that nothing changed since the preview, executes through the
  *      portal's own action handler, and records before/after in McpAuditLog.
  * A change id can be confirmed once only, which is also what stops a retried
@@ -17,7 +18,8 @@ import { randomUUID } from "node:crypto";
 import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
-import { previewNewFabricStaffMessage, commitNewFabricStaffMessage } from "./fabric-staff-message-store.js";
+import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
+import { approvalPageConfig } from "./human-approval-page.js";
 import { selectProductForLookup } from "./product-identity.js";
 import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
@@ -235,16 +237,25 @@ async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: u
     data: { id, grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, kind, payload: payload as never, before: (before ?? undefined) as never, summary, expiresAt },
   });
   await audit({ ctx, tool: `preview:${kind}`, outcome: "previewed", kind, changeId: id, entityType: kind === "fabric_staff_message" ? "fabric_row" : "SupplierOrder", entityId: entityId ?? undefined, input: payload, before });
+  const independent = kind === "fabric_staff_message";
+  const config = independent ? approvalPageConfig(process.env.MCP_PUBLIC_URL, process.env.MCP_HUMAN_APPROVAL_SECRET) : null;
+  const approvalUrl = config ? config.origin + "/mcp-human-approval?change_id=" + encodeURIComponent(id) : null;
+  const nextStep = independent
+    ? approvalUrl
+      ? "The connection owner must review and approve this exact message on the Production Portal approval page. Chat approval alone cannot send it. Never ask for portal credentials in chat."
+      : "Independent approval is not configured. This message cannot be sent through confirm_change until the owner records approval on the configured portal page."
+    : "Show this preview to Koku and ask for an explicit yes. Only after he approves, call confirm_change with this change_id. Do not confirm on your own.";
   return {
     structured: {
       change_id: id,
       status: "awaiting_approval",
+      ...(independent ? { human_approval_required: true, approval_url: approvalUrl } : {}),
       expires_at: expiresAt.toISOString(),
       summary,
       preview,
-      next_step: "Show this preview to Koku and ask for an explicit yes. Only after he approves, call confirm_change with this change_id. Do not confirm on your own.",
+      next_step: nextStep,
     },
-    text: `${summary}\n\nNothing has been changed yet. Ask Koku to approve, then call confirm_change with change_id ${id}.`,
+    text: `${summary}\n\nNothing has been changed yet. ${nextStep}${approvalUrl ? "\n" + approvalUrl : ""}`,
   };
 }
 
@@ -1246,7 +1257,7 @@ const confirmTools: ToolDef[] = [
   {
     name: "confirm_change",
     title: "Apply an approved change",
-    description: "Applies a previewed change to the Production Portal. ONLY call this after Koku has seen the preview in this conversation and explicitly said yes to it. Each change_id works once.",
+    description: "Applies a previewed change to the Production Portal. Fabric-row messages require separate authenticated approval recorded on the portal; chat consent alone is not sufficient. Other changes still require explicit chat approval. Each change_id works once.",
     inputSchema: { type: "object", properties: { change_id: { type: "string" } }, required: ["change_id"], additionalProperties: false },
     scope: "portal:write",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1259,6 +1270,21 @@ const confirmTools: ToolDef[] = [
       if (change.expiresAt.getTime() <= Date.now()) {
         await prisma.mcpPendingChange.updateMany({ where: { id, grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { lte: new Date() } }, data: { status: "expired" } });
         throw new ToolInputError("This preview expired (30 minutes). Preview again.");
+      }
+      // Fabric messages cannot fall through to the legacy chat-only claim.
+      // Consent, current authority, note, notifications and outcome are atomic.
+      if (change.kind === "fabric_staff_message") {
+        let result;
+        try {
+          result = await executeApprovedFabricMessage(prisma, id, ctx.principal, normalizePortalMessageUsers, taggedUsersFromText);
+        } catch {
+          // The transaction either committed or rolled back; never mark it failed
+          // outside the transaction or automatically retry an uncertain result.
+          throw new ToolInputError("Fabric message execution could not be verified. Check the change status before retrying or creating a new preview.");
+        }
+        if (!result) throw new ToolInputError("A current authenticated human approval is required for this exact fabric message. Nothing was sent by this request.");
+        await audit({ ctx, tool: "confirm_change", outcome: "applied", kind: change.kind, changeId: id, entityType: "fabric_row", entityId: result.entityId, input: change.payload, before: change.before, after: result.after });
+        return { structured: { status: "applied", change_id: id, summary: change.summary, fabric_message: result.after }, text: `Done: ${change.summary}` };
       }
       // Claim it: only one confirm can move pending → executing.
       const claimed = await claimPendingChange(prisma, id, ctx.principal);
@@ -1274,14 +1300,6 @@ const confirmTools: ToolDef[] = [
           const { sheetId, fabric, meters, expected } = payload as { sheetId: string; fabric: string; meters: number; expected: string };
           const after = await appendFabricOrderFromMcp(sheetId, fabric, meters, expected);
           result = { entityId: sheetId, after };
-        }
-        else if (change.kind === "fabric_staff_message") {
-          const { expected, message, recipients } = payload as {
-            expected: { entityKey: string; sheetId: string; name: string; fabricType?: string; note: string };
-            message: string; recipients: { id: string; name: string }[];
-          };
-          const after = await commitNewFabricStaffMessage(prisma, expected, message, recipients, normalizePortalMessageUsers, taggedUsersFromText);
-          result = { entityId: expected.entityKey, after };
         }
         else if (change.kind === "staff_reply") {
           const { parentMessageId, body, recipientIds } = payload as { parentMessageId: number; body: string; recipientIds: string[] };
@@ -1309,12 +1327,12 @@ const confirmTools: ToolDef[] = [
         else if ((change.kind === "add_note" || change.kind === "replace_note")) result = await executeNote(payload as never, before as never);
         else throw new Error(`Unknown change kind ${change.kind}`);
         await prisma.mcpPendingChange.update({ where: { id }, data: { status: "done", executedAt: new Date(), result: result as never } });
-        await audit({ ctx, tool: "confirm_change", outcome: "applied", kind: change.kind, changeId: id, entityType: change.kind === "fabric_staff_message" ? "fabric_row" : "SupplierOrder", entityId: result.entityId, input: payload, before, after: result.after });
-        return { structured: { status: "applied", change_id: id, summary: change.summary, ...(change.kind === "fabric_staff_message" ? { fabric_message: result.after } : { order: result.after }) }, text: `Done: ${change.summary}` };
+        await audit({ ctx, tool: "confirm_change", outcome: "applied", kind: change.kind, changeId: id, entityType: "SupplierOrder", entityId: result.entityId, input: payload, before, after: result.after });
+        return { structured: { status: "applied", change_id: id, summary: change.summary, order: result.after }, text: `Done: ${change.summary}` };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         await prisma.mcpPendingChange.update({ where: { id }, data: { status: "failed", error: message, executedAt: new Date() } });
-        await audit({ ctx, tool: "confirm_change", outcome: "failed", kind: change.kind, changeId: id, entityType: change.kind === "fabric_staff_message" ? "fabric_row" : "SupplierOrder", input: payload, before, error: message });
+        await audit({ ctx, tool: "confirm_change", outcome: "failed", kind: change.kind, changeId: id, entityType: "SupplierOrder", input: payload, before, error: message });
         throw err instanceof ToolInputError ? err : new Error(`Change failed: ${message}`);
       }
     },

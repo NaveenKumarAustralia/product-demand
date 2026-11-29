@@ -208,8 +208,15 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const readSheet = async () => (await db.portalSetting.findUniqueOrThrow({ where: { key: fabricKey } })).value;
     assert.deepEqual(await readSheet(), sheets, "preview must not edit notes");
     assert.equal(await db.portalMessage.count(), 0, "preview must not send notifications");
-    // Human approval route: use the competing fictional preview so the
-    // original legacy execution assertions remain independent of stored consent.
+    // Confirm without stored consent must fail without consuming the preview.
+    assert.equal(preview.structuredContent.human_approval_required, true);
+    const deniedConfirm = await call("confirm_change", { change_id: stale.structuredContent.change_id }, bearer);
+    assert.equal(deniedConfirm.isError, true);
+    assert.match(deniedConfirm.structuredContent.error, /authenticated human approval/);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: stale.structuredContent.change_id } })).status, "pending");
+    assert.deepEqual(await readSheet(), sheets);
+    assert.equal(await db.portalMessage.count(), 0);
+    // Human approval route: authorize only the competing fictional preview.
     // All requests go directly to the built handler, never to a real host.
     const humanOrigin = "https://approval.example.test";
     const humanPath = "/mcp-human-approval?change_id=" + encodeURIComponent(stale.structuredContent.change_id);
@@ -279,11 +286,12 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       if (oldPublicUrl === undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL = oldPublicUrl;
       if (oldApprovalSecret === undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET = oldApprovalSecret;
     }
-    const confirmArgs = { change_id: preview.structuredContent.change_id };
+    const confirmArgs = { change_id: stale.structuredContent.change_id };
     const applied = await call("confirm_change", confirmArgs, bearer);
     assert.equal(applied.isError, false);
     assert.equal(applied.structuredContent.status, "applied");
-    const body = preview.structuredContent.preview.body;
+    const body = stale.structuredContent.preview.body;
+    assert.ok((await stored()).consumedAt, "execution consumes stored consent");
     const expectedSheets = structuredClone(sheets);
     expectedSheets[0].rows[0][2] = body;
     assert.deepEqual(await readSheet(), expectedSheets, "only exact note cell may change");
@@ -294,9 +302,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.ok(originals.every(m => m.entityType === "fabric_row" && m.entityKey === "ci-fabric" &&
       m.orderId === 0 && m.field === "notes" && m.body === body && m.readAt === null && m.parentMessageId === null));
     assert.equal((await call("confirm_change", confirmArgs, bearer)).structuredContent.status, "already_applied");
-    const staleResult = await call("confirm_change", { change_id: stale.structuredContent.change_id }, bearer);
+    const staleResult = await call("confirm_change", { change_id: preview.structuredContent.change_id }, bearer);
     assert.equal(staleResult.isError, true);
-    assert.match(staleResult.structuredContent.error, /changed since preview|existing fabric/i);
+    assert.match(staleResult.structuredContent.error, /authenticated human approval/);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: preview.structuredContent.change_id } })).status, "pending");
+    assert.equal((await call("cancel_change", { change_id: preview.structuredContent.change_id }, bearer)).structuredContent.status, "cancelled");
     assert.deepEqual(await allMessages(), originals);
     assert.deepEqual(await readSheet(), expectedSheets);
     const thread = await call("list_staff_messages", { entity_type: "fabric_row", order_id: 0, entity_key: "ci-fabric", field: "notes" }, bearer);
@@ -320,7 +330,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.deepEqual(await readSheet(), expectedSheets, "reply must not overwrite note");
     assert.equal(await db.mcpPendingChange.count({ where: { status: "pending" } }), 0);
     assert.equal(await db.mcpPendingChange.count({ where: { status: "done" } }), 2);
-    assert.equal(await db.mcpPendingChange.count({ where: { status: "failed" } }), 1);
+    assert.equal(await db.mcpPendingChange.count({ where: { status: "failed" } }), 0);
+    assert.equal(await db.mcpPendingChange.count({ where: { status: "cancelled" } }), 1);
     const third = await connect("Synthetic Admin", password);
     await db.portalSetting.update({ where: { key: userKey }, data: { value: users.map(u => u.id === "ci-admin" ? { ...u, role: "user" } : u) } });
     assert.equal((await rpc("tools/list", {}, third.tokens.access_token)).status, 401);
