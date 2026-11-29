@@ -350,7 +350,11 @@ export async function authenticateBearer(
   if (!token) throw new OAuthError("invalid_token", "Missing bearer token", 401);
   const found = await store.findTokenByAccessHash(sha256(token));
   if (!found || found.revokedAt) throw new OAuthError("invalid_token", "Unknown or revoked token", 401);
-  if (found.accessExpiresAt.getTime() < now.getTime()) throw new OAuthError("invalid_token", "Token expired", 401);
+  // Once a successor is issued, the old bearer must not retain its previous
+  // permissions (a refresh may have narrowed the scope). Keep the historical
+  // token row for replay detection and grant revocation; do not delete it.
+  if (found.rotatedAt) throw new OAuthError("invalid_token", "Token superseded; use the latest access token", 401);
+  if (found.accessExpiresAt.getTime() <= now.getTime()) throw new OAuthError("invalid_token", "Token expired", 401);
   const user = await users.getUser(found.portalUserId);
   if (!user?.active || !user.isAdmin) throw new OAuthError("invalid_token", "Approving user is no longer an active admin", 401);
   await store.touchToken(found.id, now);

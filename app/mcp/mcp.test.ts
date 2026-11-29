@@ -220,6 +220,36 @@ describe("OAuth", () => {
     assert.equal(stored[1].rotatedAt, null);
   });
 
+  test("narrowing scope immediately rejects superseded bearer and preserves new read scope", async () => {
+    const { store, tokens: stored } = memoryStore();
+    const users = directory();
+    const { clientId, tokens } = await connect(store, users);
+    const next = await exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token, scope: "portal:read" }));
+    await assert.rejects(authenticateBearer(store, users, `Bearer ${tokens.access_token}`), (e: unknown) => e instanceof OAuthError && e.status === 401 && /superseded/.test(e.description));
+    assert.deepEqual((await authenticateBearer(store, users, `Bearer ${next.access_token}`)).scopes, ["portal:read"]);
+    assert.equal(stored.length, 2);
+    assert.ok(stored[0].rotatedAt);
+    // A superseded access token must still be able to revoke its own grant.
+    await revokeToken(store, tokens.access_token);
+    await assert.rejects(authenticateBearer(store, users, `Bearer ${next.access_token}`), /revoked/);
+  });
+
+  test("same-scope refresh also supersedes old bearer; latest bearer retains scope", async () => {
+    const { store } = memoryStore();
+    const users = directory();
+    const { clientId, tokens } = await connect(store, users);
+    const next = await exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token }));
+    await assert.rejects(authenticateBearer(store, users, `Bearer ${tokens.access_token}`), /superseded/);
+    assert.deepEqual((await authenticateBearer(store, users, `Bearer ${next.access_token}`)).scopes, ["portal:read", "portal:write"]);
+  });
+
+  test("bearer is rejected at exact expiry boundary", async () => {
+    const { store, tokens: stored } = memoryStore();
+    const users = directory();
+    const { tokens } = await connect(store, users);
+    await assert.rejects(authenticateBearer(store, users, `Bearer ${tokens.access_token}`, stored[0].accessExpiresAt), /expired/);
+  });
+
   test("expired access token is rejected", async () => {
     const { store } = memoryStore();
     const users = directory();
