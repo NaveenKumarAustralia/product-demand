@@ -1,6 +1,6 @@
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
 
-// Development only: no route or MCP tool calls this helper.
+// Candidate human approval route uses this helper; not deployed to production.
 // The caller MUST separately authenticate and reauthenticate the human,
 // verify CSRF/session challenge and render the full supported action.
 // A supplied portalUserId or digest alone is NOT evidence of consent.
@@ -35,6 +35,22 @@ export async function lockApprovalAuthority(tx, grantId) {
     FROM "McpOAuthToken" WHERE "grantId" = ${grantId} ORDER BY "id" FOR SHARE`;
   const [{ now }] = await tx.$queryRaw`SELECT clock_timestamp() AS now`;
   return settings.length === 1 ? { users: settings[0].value, tokens, now } : null;
+}
+
+// Check current grant authority before disclosing any preview details.
+// Locks are released before rendering; recording and execution recheck independently.
+export async function mayReviewStoredApproval(db, id, authenticatedPortalUserId, expectedDigest) {
+  return db.$transaction(async tx => {
+    const locked = await tx.$queryRaw`SELECT "id" FROM "McpPendingChange" WHERE "id" = ${id} FOR UPDATE`;
+    if (locked.length !== 1) return false;
+    const change = await tx.mcpPendingChange.findUnique({ where: { id } });
+    if (!change || change.status !== "pending" || change.portalUserId !== authenticatedPortalUserId ||
+        await tx.mcpHumanApproval.findUnique({ where: { changeId: id } })) return false;
+    const authority = await lockApprovalAuthority(tx, change.grantId);
+    if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, authenticatedPortalUserId, authority.now)) return false;
+    return authority.now >= change.createdAt && authority.now < change.expiresAt &&
+      approvalPreviewDigest(change) === expectedDigest;
+  }, { maxWait: 10000, timeout: 20000 });
 }
 
 export async function recordStoredApproval(db, id, authenticatedPortalUserId, renderedDigest) {

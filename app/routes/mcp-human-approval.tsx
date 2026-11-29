@@ -2,7 +2,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { portalUserDirectory } from "../mcp/oauth-store.server";
 import { rateLimited, clientIp } from "../mcp/http.server";
-import { recordStoredApproval } from "../mcp/human-approval-record.js";
+import { mayReviewStoredApproval, recordStoredApproval } from "../mcp/human-approval-record.js";
 import { approvalPreviewDigest } from "../mcp/approval-preview-binding.js";
 import { previewNewFabricStaffMessage } from "../mcp/fabric-staff-message-store.js";
 import { normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
@@ -52,6 +52,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
     const change = await prisma.mcpPendingChange.findUnique({where:{id}});
     if (!change || change.portalUserId !== user.id || change.expiresAt.getTime() <= Date.now() ||
         await prisma.mcpHumanApproval.findUnique({where:{changeId:id},select:{changeId:true}})) return denied();
+    if (!await mayReviewStoredApproval(prisma,id,user.id,approvalPreviewDigest(change))) return denied();
     const fields = fabricApprovalFields(change);
     if (!fields) return denied();
     if (decision === "approve" && !verifyPageChallenge(c,readChallengeCookie(request.headers.get("cookie")),

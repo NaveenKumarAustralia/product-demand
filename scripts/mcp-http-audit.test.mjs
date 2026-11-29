@@ -262,6 +262,28 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         assert.match(cookie, /Secure; HttpOnly; SameSite=Strict/);
         return { nonce, cookie: cookie.split(";")[0] };
       }
+      // Change only the exact synthetic grant in this disposable database.
+      // An otherwise valid admin must not see details for a narrowed/revoked grant.
+      const candidate = await db.mcpPendingChange.findUniqueOrThrow({ where: { id: approvalId } });
+      const activeToken = await db.mcpOAuthToken.findFirstOrThrow({
+        where: { grantId: candidate.grantId, rotatedAt: null, revokedAt: null }
+      });
+      assert.match(activeToken.scope, /portal:write/);
+      try {
+        await db.mcpOAuthToken.update({ where: { id: activeToken.id }, data: { scope: "portal:read" } });
+        const narrowedReview = await human({ decision: "review", ...credentials });
+        assert.equal(narrowedReview.status, 403);
+        assert.doesNotMatch(await narrowedReview.text(), /Competing fictional preview|Synthetic fabric/);
+        await db.mcpOAuthToken.update({ where: { id: activeToken.id }, data: { scope: activeToken.scope, revokedAt: new Date() } });
+        const revokedReview = await human({ decision: "review", ...credentials });
+        assert.equal(revokedReview.status, 403);
+        assert.doesNotMatch(await revokedReview.text(), /Competing fictional preview|Synthetic fabric/);
+        assert.equal(await stored(), null);
+        assert.deepEqual(await readSheet(), sheets);
+        assert.equal(await db.portalMessage.count(), 0);
+      } finally {
+        await db.mcpOAuthToken.update({ where: { id: activeToken.id }, data: { scope: activeToken.scope, revokedAt: null } });
+      }
       const first = await review();
       assert.equal(await stored(), null, "review must not approve");
       assert.equal((await human({ decision: "approve", ...credentials, nonce: "B".repeat(43) }, { cookie: first.cookie })).status, 403);
