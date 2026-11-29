@@ -20,10 +20,11 @@ import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js
 import { findFabricMessageRows } from "./fabric-message-rows.js";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
 import { approvalPageConfig } from "./human-approval-page.js";
+import { previewApprovedReply, executeApprovedReply } from "./staff-reply-store.js";
 import { selectProductForLookup } from "./product-identity.js";
 import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
-import { createReplyMessage, resolveReplyRecipients, normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
+import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
 import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
 import {
@@ -236,8 +237,8 @@ async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: u
   await prisma.mcpPendingChange.create({
     data: { id, grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, kind, payload: payload as never, before: (before ?? undefined) as never, summary, expiresAt },
   });
-  await audit({ ctx, tool: `preview:${kind}`, outcome: "previewed", kind, changeId: id, entityType: kind === "fabric_staff_message" ? "fabric_row" : "SupplierOrder", entityId: entityId ?? undefined, input: payload, before });
-  const independent = kind === "fabric_staff_message";
+  await audit({ ctx, tool: `preview:${kind}`, outcome: "previewed", kind, changeId: id, entityType: kind === "fabric_staff_message" ? "fabric_row" : kind === "staff_reply" ? "portal_message" : "SupplierOrder", entityId: entityId ?? undefined, input: payload, before });
+  const independent = kind === "fabric_staff_message" || kind === "staff_reply";
   const config = independent ? approvalPageConfig(process.env.MCP_PUBLIC_URL, process.env.MCP_HUMAN_APPROVAL_SECRET) : null;
   const approvalUrl = config ? config.origin + "/mcp-human-approval?change_id=" + encodeURIComponent(id) : null;
   const nextStep = independent
@@ -898,14 +899,11 @@ const previewTools: ToolDef[] = [
     handler: async (args, ctx) => {
       const parentMessageId = int(args.parent_message_id, "parent_message_id", { required: true, min: 1 })!;
       const body = str(args.message, "message", { required: true, max: 2000 })!;
-      const resolved = await resolveReplyRecipients({ parentMessageId, body, fromUserId: MCP_PORTAL_USER_ID });
-      if (!resolved) throw new ToolInputError("Portal message not found");
-      const recipients = [...resolved.recipientsByUserId.values()].map(({ id, name }) => ({ id, name }));
-      if (!recipients.length) throw new ToolInputError("This reply would notify no staff");
+      const plan = await previewApprovedReply(prisma,parentMessageId,body,normalizePortalMessageUsers,taggedUsersFromText);
+      const recipients: {id:string;name:string}[] = plan.recipients;
       const summary = `Reply to portal message #${parentMessageId} and notify ${recipients.map(({ name }) => name).join(", ")}.`;
-      const before = { parentBody: resolved.parent.body };
-      return stagePendingChange(ctx, "staff_reply", { parentMessageId, body, recipientIds: recipients.map(({ id }) => id).sort() },
-        before, summary, String(parentMessageId), { parent_message_id: parentMessageId, recipients, message: body });
+      return stagePendingChange(ctx, "staff_reply", { parentMessageId, body, recipients },
+        plan.parent, summary, String(parentMessageId), { parent_message_id: parentMessageId, parent: plan.parent, recipients, message: body });
     },
   },
   {
@@ -1257,7 +1255,7 @@ const confirmTools: ToolDef[] = [
   {
     name: "confirm_change",
     title: "Apply an approved change",
-    description: "Applies a previewed change to the Production Portal. Fabric-row messages require separate authenticated approval recorded on the portal; chat consent alone is not sufficient. Other changes still require explicit chat approval. Each change_id works once.",
+    description: "Applies a previewed change to the Production Portal. Fabric-row messages and staff conversation replies require separate authenticated approval recorded on the portal; chat consent alone is not sufficient. Other changes still require explicit chat approval. Each change_id works once.",
     inputSchema: { type: "object", properties: { change_id: { type: "string" } }, required: ["change_id"], additionalProperties: false },
     scope: "portal:write",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1286,6 +1284,16 @@ const confirmTools: ToolDef[] = [
         // The executor has already committed the mandatory success audit atomically.
         return { structured: { status: "applied", change_id: id, summary: change.summary, fabric_message: result.after }, text: `Done: ${change.summary}` };
       }
+      if (change.kind === "staff_reply") {
+        let result;
+        try {
+          result = await executeApprovedReply(prisma,id,ctx.principal,normalizePortalMessageUsers,taggedUsersFromText);
+        } catch {
+          throw new ToolInputError("Staff reply execution could not be verified. Check the change status before retrying or creating a new preview.");
+        }
+        if (!result) throw new ToolInputError("A current authenticated human approval is required for this exact staff reply. Nothing was sent by this request.");
+        return { structured: { status: "applied", change_id: id, summary: change.summary, staff_reply: result.after }, text: `Done: ${change.summary}` };
+      }
       // Claim it: only one confirm can move pending → executing.
       const claimed = await claimPendingChange(prisma, id, ctx.principal);
       if (claimed.count !== 1) throw new ToolInputError("This change expired or is no longer pending. Check its status and preview again if needed.");
@@ -1300,20 +1308,6 @@ const confirmTools: ToolDef[] = [
           const { sheetId, fabric, meters, expected } = payload as { sheetId: string; fabric: string; meters: number; expected: string };
           const after = await appendFabricOrderFromMcp(sheetId, fabric, meters, expected);
           result = { entityId: sheetId, after };
-        }
-        else if (change.kind === "staff_reply") {
-          const { parentMessageId, body, recipientIds } = payload as { parentMessageId: number; body: string; recipientIds: string[] };
-          const parent = await prisma.portalMessage.findUnique({ where: { id: parentMessageId }, select: { body: true } });
-          if (!parent || stableStringify({ parentBody: parent.body }) !== stableStringify(before)) {
-            throw new ToolInputError("Parent message changed since the preview. Preview the reply again.");
-          }
-          await ensureMcpPortalUser();
-          const { replyIds } = await createReplyMessage({
-            parentMessageId, body, fromUserId: MCP_PORTAL_USER_ID, fromName: MCP_PORTAL_USER_NAME,
-            expectedRecipientIds: recipientIds,
-          });
-          if (!replyIds.length) throw new ToolInputError("The portal did not save the reply");
-          result = { entityId: String(parentMessageId), after: { body, reply_ids: replyIds } };
         }
         else if (change.kind === "delete_order") {
           const orderId = int(payload.orderId, "orderId", { required: true, min: 1 })!;

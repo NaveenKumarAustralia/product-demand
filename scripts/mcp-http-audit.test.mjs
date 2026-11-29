@@ -349,7 +349,56 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.deepEqual(reply.structuredContent.preview.recipients.map(u => u.id).sort(), exactIds);
     assert.deepEqual(await allMessages(), originals, "reply preview must not notify");
     const replyArgs = { change_id: reply.structuredContent.change_id };
-    assert.equal((await call("confirm_change", replyArgs, bearer)).structuredContent.status, "applied");
+    assert.equal(reply.structuredContent.human_approval_required,true);
+    const noConsent = await call("confirm_change",replyArgs,bearer);
+    assert.equal(noConsent.isError,true);
+    assert.match(noConsent.structuredContent.error,/authenticated human approval/);
+    assert.deepEqual(await allMessages(),originals);
+    const replyPath="/mcp-human-approval?change_id="+encodeURIComponent(replyArgs.change_id);
+    const replyHuman=(form,headers={})=>handle(new Request(humanOrigin+replyPath,{
+      method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:humanOrigin,
+        "x-forwarded-for":"192.0.2.42",...headers},body:new URLSearchParams(form)
+    }));
+    try {
+      process.env.MCP_PUBLIC_URL=humanOrigin;
+      process.env.MCP_HUMAN_APPROVAL_SECRET=randomBytes(32).toString("base64url");
+      const reviewed=await replyHuman({decision:"review",...credentials});
+      assert.equal(reviewed.status,200);
+      const html=await reviewed.text();
+      assert.match(html,/Approve a staff conversation reply/);
+      assert.match(html,/Fictional follow-up/);
+      assert.match(html,/Competing fictional preview/);
+      assert.match(html,/ci-fabric/);
+      assert.match(html,/ci-staff/);
+      assert.match(html,/ci-other-staff/);
+      const nonce=html.match(/name="nonce" value="([A-Za-z0-9_-]{43})"/)?.[1];
+      assert.ok(nonce);
+      const cookie=reviewed.headers.get("set-cookie").split(";")[0];
+      assert.equal(await db.mcpHumanApproval.findUnique({where:{changeId:replyArgs.change_id}}),null);
+      // Parent edit after review must invalidate the exact consent, even if the body stays unchanged.
+      await db.portalMessage.update({where:{id:originals[0].id},data:{field:"other-notes"}});
+      try {
+        assert.equal((await replyHuman({decision:"approve",...credentials,nonce},{cookie})).status,403);
+        assert.equal(await db.mcpHumanApproval.findUnique({where:{changeId:replyArgs.change_id}}),null);
+      } finally {
+        await db.portalMessage.update({where:{id:originals[0].id},data:{field:originals[0].field}});
+      }
+      const fresh=await replyHuman({decision:"review",...credentials});
+      assert.equal(fresh.status,200);
+      const freshNonce=(await fresh.text()).match(/name="nonce" value="([A-Za-z0-9_-]{43})"/)?.[1];
+      assert.ok(freshNonce);
+      const freshCookie=fresh.headers.get("set-cookie").split(";")[0];
+      assert.equal((await replyHuman({decision:"approve",...credentials,nonce:freshNonce},{cookie:freshCookie})).status,200);
+      assert.ok(await db.mcpHumanApproval.findUnique({where:{changeId:replyArgs.change_id}}));
+      assert.deepEqual(await allMessages(),originals,"human reply approval alone must not send");
+    } finally {
+      if(oldPublicUrl===undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL=oldPublicUrl;
+      if(oldApprovalSecret===undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET=oldApprovalSecret;
+    }
+    const appliedReply=await call("confirm_change",replyArgs,bearer);
+    assert.equal(appliedReply.structuredContent.status,"applied");
+    assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:replyArgs.change_id}})).consumedAt);
+    assert.equal(await db.mcpAuditLog.count({where:{changeId:replyArgs.change_id,outcome:"applied",kind:"staff_reply"}}),1);
     assert.equal((await call("confirm_change", replyArgs, bearer)).structuredContent.status, "already_applied");
     const finalMessages = await allMessages();
     assert.equal(finalMessages.length, 4);

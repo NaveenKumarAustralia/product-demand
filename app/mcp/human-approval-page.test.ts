@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { approvalPageConfig, humanRequestAllowed, issuePageChallenge, verifyPageChallenge,
-  challengeCookie, readChallengeCookie, fabricApprovalFields, escapeApprovalHtml, boundedApprovalForm } from "./human-approval-page.js";
+  challengeCookie, readChallengeCookie, fabricApprovalFields, replyApprovalFields, escapeApprovalHtml, boundedApprovalForm } from "./human-approval-page.js";
 
 const config = approvalPageConfig("https://portal.example.test", "A".repeat(43))!;
 const now = Date.parse("2026-11-30T00:00:00Z");
@@ -51,4 +51,21 @@ test("form parser rejects duplicate, unknown and oversized fields",async()=>{
     assert.equal(await boundedApprovalForm(req(body)),null);
   }
   assert.equal(await boundedApprovalForm(req("{}","application/json")),null);
+});
+
+test("reply approval refuses legacy, incomplete, stale-target and hidden payload fields",()=>{
+  const parent={id:1,entityType:"fabric_row",orderId:0,entityKey:"row",field:"notes",parentMessageId:null,
+    productTitle:"Fabric",body:"Original",fromName:"Staff",userId:"r",userName:"Recipient",
+    createdAt:new Date(now).toISOString(),editedAt:null};
+  const payload={parentMessageId:1,body:"Reply",recipients:[{id:"r",name:"Recipient"}]};
+  const reply={...change,kind:"staff_reply",before:parent,payload};
+  assert.deepEqual(replyApprovalFields(reply),{parent,...payload});
+  for(const p of [{...payload,parentMessageId:2},{...payload,extra:true},
+    {...payload,body:"hidden\u202e"},{...payload,recipients:[...payload.recipients,...payload.recipients]},
+    {parentMessageId:1,body:"Reply",recipientIds:["r"]}]) assert.equal(replyApprovalFields({...reply,payload:p}),null);
+  assert.equal(replyApprovalFields({...reply,before:{...parent,createdAt:"invalid"}}),null);
+  assert.equal(replyApprovalFields({...reply,before:{...parent,extra:true}}),null);
+  assert.equal(replyApprovalFields({...reply,status:"done"}),null);
+  const c=issuePageChallenge(config,reply,now);
+  assert.equal(verifyPageChallenge(config,c.cookie,c.nonce,{...reply,before:{...parent,field:"other"}},"owner",now),false);
 });

@@ -81,6 +81,29 @@ export function fabricApprovalFields(change) {
   return p;
 }
 
+// Exact reply payload and complete parent identity, with no hidden fields.
+export function replyApprovalFields(change) {
+  if (change?.kind !== "staff_reply" || change.status !== "pending") return null;
+  const p = change.payload, parent = change.before;
+  const positive = v => Number.isSafeInteger(v) && v > 0;
+  const optionalText = (v,max) => v === null || visible(v,max);
+  const iso = v => typeof v === "string" && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v;
+  if (!exactKeys(p,["parentMessageId","body","recipients"]) || !positive(p.parentMessageId) ||
+      !visible(p.body,2000) || !p.body.trim() || p.body !== p.body.trim() ||
+      !exactKeys(parent,["id","entityType","orderId","entityKey","field","parentMessageId","productTitle",
+        "body","fromName","userId","userName","createdAt","editedAt"]) || parent.id !== p.parentMessageId ||
+      !Number.isSafeInteger(parent.orderId) || parent.orderId < 0 ||
+      !["entityType","field","userId","userName"].every(k => visible(parent[k],200) && parent[k].trim()) ||
+      !optionalText(parent.entityKey,200) || !optionalText(parent.productTitle,1000) ||
+      !optionalText(parent.fromName,200) || !visible(parent.body,20000) ||
+      !(parent.parentMessageId === null || positive(parent.parentMessageId)) ||
+      !iso(parent.createdAt) || !(parent.editedAt === null || iso(parent.editedAt)) ||
+      !Array.isArray(p.recipients) || !p.recipients.length || p.recipients.length > 100 ||
+      !p.recipients.every(r => exactKeys(r,["id","name"]) && visible(r.id,200) && r.id.trim() &&
+        visible(r.name,200) && r.name.trim()) || new Set(p.recipients.map(r=>r.id)).size !== p.recipients.length) return null;
+  return {parent, ...p};
+}
+
 export async function boundedApprovalForm(request) {
   if (!/^application\/x-www-form-urlencoded(?:;.*)?$/i.test(request.headers.get("content-type") || "") ||
       !request.body) return null;

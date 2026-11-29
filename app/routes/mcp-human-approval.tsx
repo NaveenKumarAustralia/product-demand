@@ -5,10 +5,12 @@ import { rateLimited, clientIp } from "../mcp/http.server";
 import { mayReviewStoredApproval, recordStoredApproval } from "../mcp/human-approval-record.js";
 import { approvalPreviewDigest } from "../mcp/approval-preview-binding.js";
 import { previewNewFabricStaffMessage } from "../mcp/fabric-staff-message-store.js";
+import { previewApprovedReply } from "../mcp/staff-reply-store.js";
+import { isDeepStrictEqual } from "node:util";
 import { normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
 import { approvalPageConfig, humanRequestAllowed, validChangeId, issuePageChallenge,
   verifyPageChallenge, readChallengeCookie, challengeCookie, escapeApprovalHtml as esc,
-  fabricApprovalFields, boundedApprovalForm } from "../mcp/human-approval-page.js";
+  fabricApprovalFields, replyApprovalFields, boundedApprovalForm } from "../mcp/human-approval-page.js";
 
 // Review branch only. Disabled unless a dedicated secret and fixed HTTPS
 // origin are explicitly configured. Never accepts MCP bearer authentication.
@@ -54,26 +56,38 @@ export const action = async ({request}: ActionFunctionArgs) => {
         await prisma.mcpHumanApproval.findUnique({where:{changeId:id},select:{changeId:true}})) return denied();
     if (!await mayReviewStoredApproval(prisma,id,user.id,approvalPreviewDigest(change))) return denied();
     const fields = fabricApprovalFields(change);
-    if (!fields) return denied();
+    const reply = replyApprovalFields(change);
+    if (!fields && !reply) return denied();
     if (decision === "approve" && !verifyPageChallenge(c,readChallengeCookie(request.headers.get("cookie")),
       form.get("nonce"),change,user.id)) return denied();
     // Recompute exact text and target using the same read-only validations as
     // the actual executor; stale rows or recipient changes cannot be approved.
-    const preview = await previewNewFabricStaffMessage(prisma,fields.expected,fields.message,fields.recipients,
-      normalizePortalMessageUsers,taggedUsersFromText);
+    let details: string;
+    if (fields) {
+      const preview = await previewNewFabricStaffMessage(prisma,fields.expected,fields.message,fields.recipients,
+        normalizePortalMessageUsers,taggedUsersFromText);
+      const e = fields.expected;
+      details = "<h1>Approve a new fabric message?</h1><dl><dt>Fabric</dt><dd>"+esc(e.name)+
+        "</dd><dt>Fabric type</dt><dd>"+esc(e.fabricType || "(none)")+
+        "</dd><dt>Sheet ID</dt><dd>"+esc(e.sheetId)+"</dd><dt>Exact row ID</dt><dd>"+esc(e.entityKey)+
+        "</dd><dt>Existing note</dt><dd>Empty</dd></dl><p>Exact new note and notification text:</p><pre>"+esc(preview.body)+"</pre>";
+    } else if (reply) {
+      const plan = await previewApprovedReply(prisma,reply.parentMessageId,reply.body,normalizePortalMessageUsers,taggedUsersFromText);
+      if (!isDeepStrictEqual(plan.parent,reply.parent) || !isDeepStrictEqual(plan.recipients,reply.recipients)) return denied();
+      // Render every bound parent field, including nullable values and exact body.
+      details = "<h1>Approve a staff conversation reply?</h1><p>Exact original message and target:</p><pre>"+
+        esc(JSON.stringify(reply.parent,null,2))+"</pre><p>Exact reply text:</p><pre>"+esc(reply.body)+"</pre>";
+    } else return denied();
     if (decision === "approve") {
       const recorded = await recordStoredApproval(prisma,id,user.id,approvalPreviewDigest(change));
       return recorded ? page("<h1>Approval recorded</h1><p>No message has been sent by this page. This approval expires within five minutes. Execution must use the separately verified confirmation path.</p>") : denied();
     }
     const challenge = issuePageChallenge(c,change);
-    const e = fields.expected;
-    return page("<h1>Approve a new fabric message?</h1><dl><dt>Change ID</dt><dd>"+esc(id)+
-      "</dd><dt>Fabric</dt><dd>"+esc(e.name)+"</dd><dt>Fabric type</dt><dd>"+esc(e.fabricType || "(none)")+
-      "</dd><dt>Sheet ID</dt><dd>"+esc(e.sheetId)+"</dd><dt>Exact row ID</dt><dd>"+esc(e.entityKey)+
-      "</dd><dt>Recipients (name and ID)</dt><dd>"+fields.recipients.map((r:{name:string;id:string})=>esc(r.name)+" ("+esc(r.id)+")").join("; ")+
-      "</dd><dt>Existing note</dt><dd>Empty</dd><dt>Expires</dt><dd>"+esc(change.expiresAt.toISOString())+
-      "</dd></dl><p>Exact new note and notification text:</p><pre>"+esc(preview.body)+
-      '</pre><p>Re-enter your admin credentials to record approval for this exact message. No other action is authorized.</p><form method="post"><input type="hidden" name="nonce" value="'+esc(challenge.nonce)+'">'+credentials+
+    const recipients = fields ? fields.recipients : reply!.recipients;
+    return page(details+"<dl><dt>Change ID</dt><dd>"+esc(id)+
+      "</dd><dt>Recipients (name and ID)</dt><dd>"+recipients.map((r:{name:string;id:string})=>esc(r.name)+" ("+esc(r.id)+")").join("; ")+
+      "</dd><dt>Expires</dt><dd>"+esc(change.expiresAt.toISOString())+
+      '</dd></dl><p>Re-enter your admin credentials to record approval for this exact message. No other action is authorized.</p><form method="post"><input type="hidden" name="nonce" value="'+esc(challenge.nonce)+'">'+credentials+
       '<button name="decision" value="approve">Approve this message</button><button name="decision" value="cancel" formnovalidate>Cancel</button></form>',200,challengeCookie(challenge.cookie));
   } catch {
     // Never log credentials, challenge, message or raw database errors here.
