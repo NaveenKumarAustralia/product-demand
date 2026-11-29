@@ -208,6 +208,77 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const readSheet = async () => (await db.portalSetting.findUniqueOrThrow({ where: { key: fabricKey } })).value;
     assert.deepEqual(await readSheet(), sheets, "preview must not edit notes");
     assert.equal(await db.portalMessage.count(), 0, "preview must not send notifications");
+    // Human approval route: use the competing fictional preview so the
+    // original legacy execution assertions remain independent of stored consent.
+    // All requests go directly to the built handler, never to a real host.
+    const humanOrigin = "https://approval.example.test";
+    const humanPath = "/mcp-human-approval?change_id=" + encodeURIComponent(stale.structuredContent.change_id);
+    const oldPublicUrl = process.env.MCP_PUBLIC_URL;
+    const oldApprovalSecret = process.env.MCP_HUMAN_APPROVAL_SECRET;
+    const human = async (form, headers = {}) => handle(new Request(humanOrigin + humanPath, {
+      method: form ? "POST" : "GET",
+      headers: form ? { "content-type": "application/x-www-form-urlencoded", origin: humanOrigin, ...headers } : headers,
+      ...(form ? { body: new URLSearchParams(form) } : {})
+    }));
+    const credentials = { username: "Synthetic Admin", password };
+    const approvalId = stale.structuredContent.change_id;
+    const stored = () => db.mcpHumanApproval.findUnique({ where: { changeId: approvalId } });
+    try {
+      process.env.MCP_PUBLIC_URL = humanOrigin;
+      delete process.env.MCP_HUMAN_APPROVAL_SECRET;
+      assert.equal((await human(null)).status, 404, "page disabled without separate secret");
+      process.env.MCP_HUMAN_APPROVAL_SECRET = randomBytes(32).toString("base64url");
+      const landing = await human(null);
+      assert.equal(landing.status, 200);
+      assert.equal(landing.headers.get("cache-control"), "no-store");
+      assert.match(landing.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+      assert.doesNotMatch(await landing.text(), /Competing fictional preview|Synthetic fabric/);
+      assert.equal((await human(null, { authorization: "Bearer " + bearer })).status, 403);
+      assert.equal((await human({ decision: "review", ...credentials }, { origin: "https://evil.example.test" })).status, 403);
+      assert.equal((await human({ decision: "review", ...credentials }, { authorization: "Bearer " + bearer })).status, 403);
+      assert.equal((await human({ decision: "approve", ...credentials })).status, 403, "credentials alone do not approve");
+      assert.equal((await human({ decision: "review", username: "Synthetic Staff", password })).status, 403);
+      assert.equal((await human({ decision: "review", username: "Synthetic Admin", password: "wrong-synthetic-password" })).status, 403);
+      assert.equal(await stored(), null);
+      async function review() {
+        const res = await human({ decision: "review", ...credentials });
+        assert.equal(res.status, 200);
+        const html = await res.text();
+        assert.match(html, /Competing fictional preview/);
+        assert.match(html, /Synthetic fabric/);
+        assert.match(html, /ci-fabric/);
+        assert.match(html, /ci-other-staff/);
+        assert.match(html, /ci-staff/);
+        const nonce = html.match(/name="nonce" value="([A-Za-z0-9_-]{43})"/)?.[1];
+        assert.ok(nonce, "signed challenge must have a form nonce");
+        const cookie = res.headers.get("set-cookie");
+        assert.match(cookie, /Secure; HttpOnly; SameSite=Strict/);
+        return { nonce, cookie: cookie.split(";")[0] };
+      }
+      const first = await review();
+      assert.equal(await stored(), null, "review must not approve");
+      assert.equal((await human({ decision: "approve", ...credentials, nonce: "B".repeat(43) }, { cookie: first.cookie })).status, 403);
+      assert.equal(await stored(), null);
+      assert.equal((await human({ decision: "cancel" })).status, 200);
+      assert.equal(await stored(), null);
+      const second = await review();
+      const approved = await human({ decision: "approve", ...credentials, nonce: second.nonce }, { cookie: second.cookie });
+      assert.equal(approved.status, 200);
+      assert.match(await approved.text(), /Approval recorded/);
+      const saved = await stored();
+      assert.ok(saved);
+      assert.equal(saved.approverPortalUserId, "ci-admin");
+      assert.match(saved.digest, /^[a-f0-9]{64}$/);
+      assert.ok(saved.expiresAt.getTime() - saved.approvedAt.getTime() <= 300000);
+      assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: approvalId } })).status, "pending");
+      assert.equal((await human({ decision: "approve", ...credentials, nonce: second.nonce }, { cookie: second.cookie })).status, 403);
+      assert.deepEqual(await stored(), saved, "replay must not replace consent");
+      assert.deepEqual(await readSheet(), sheets, "human approval page must not change notes");
+      assert.equal(await db.portalMessage.count(), 0, "human approval page must not send messages");
+    } finally {
+      if (oldPublicUrl === undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL = oldPublicUrl;
+      if (oldApprovalSecret === undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET = oldApprovalSecret;
+    }
     const confirmArgs = { change_id: preview.structuredContent.change_id };
     const applied = await call("confirm_change", confirmArgs, bearer);
     assert.equal(applied.isError, false);
