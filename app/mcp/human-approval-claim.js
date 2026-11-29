@@ -5,7 +5,8 @@ import { approvalAuthorityMatches, lockApprovalAuthority } from "./human-approva
 // The future caller MUST supply the authenticated bearer token's database ID
 // and client ID (not caller-controlled tool parameters). The candidate MCP
 // principal now carries tokenId; the human route and executor remain unwired.
-// Locks recheck current authority at claim time, not during later business writes.
+// The standalone claim wrapper is not sufficient for later business writes.
+// The in-transaction helper permits a narrowly scoped executor to hold authority locks through commit.
 export function approvalMatches(change, approval, principal, now, digest) {
   return Boolean(change && approval && principal && now instanceof Date && Number.isFinite(now.getTime()) &&
     change.status === "pending" && change.id === approval.changeId &&
@@ -23,14 +24,18 @@ export function approvalMatches(change, approval, principal, now, digest) {
 // Both future approval/revocation routes must use the same lock order.
 // DB clock is sampled after obtaining locks; no business executor is called.
 export async function claimWithStoredApproval(db, id, principal) {
-  return db.$transaction(async tx => {
+  return db.$transaction(tx => claimStoredApprovalInTransaction(tx, id, principal), { maxWait: 10000, timeout: 20000 });
+}
+
+// Internal transaction helper: caller MUST roll back on execution failure.
+export async function claimStoredApprovalInTransaction(tx, id, principal, expectedKind = null) {
     const locked = await tx.$queryRaw`SELECT "id" FROM "McpPendingChange" WHERE "id" = ${id} FOR UPDATE`;
     if (locked.length !== 1) return false;
     const lockedApproval = await tx.$queryRaw`SELECT "changeId" FROM "McpHumanApproval" WHERE "changeId" = ${id} FOR UPDATE`;
     if (lockedApproval.length !== 1) return false;
     const change = await tx.mcpPendingChange.findUnique({ where: { id } });
     const approval = await tx.mcpHumanApproval.findUnique({ where: { changeId: id } });
-    if (!change || !principal || change.grantId !== principal.grantId || change.portalUserId !== principal.portalUserId ||
+    if (!change || (expectedKind !== null && change.kind !== expectedKind) || !principal || change.grantId !== principal.grantId || change.portalUserId !== principal.portalUserId ||
         !Number.isSafeInteger(principal.tokenId) || principal.tokenId < 1 || typeof principal.clientId !== "string") return false;
     const authority = await lockApprovalAuthority(tx, change.grantId);
     if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, principal.portalUserId, authority.now)) return false;
@@ -52,5 +57,4 @@ export async function claimWithStoredApproval(db, id, principal) {
     });
     if (consumed.count !== 1) throw new Error("Approval consumption lost; transaction rolled back");
     return true;
-  }, { maxWait: 10000, timeout: 20000 });
 }

@@ -11,7 +11,7 @@ import { recordStoredApproval } from "../app/mcp/human-approval-record.js";
 import { approvalPreviewDigest } from "../app/mcp/approval-preview-binding.js";
 import { getSampleDetail, getVisionBoardDetail } from "../app/mcp/sample-vision-detail.js";
 import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
-import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY } from "../app/mcp/fabric-staff-message-store.js";
+import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY, executeApprovedFabricMessage } from "../app/mcp/fabric-staff-message-store.js";
 
 const localUrl = "postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=public";
 if (process.env.CI !== "true" || process.env.MCP_DISPOSABLE_DB !== "yes" || process.env.DATABASE_URL !== localUrl) {
@@ -297,6 +297,53 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: second.id } })).status, "pending");
       assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: second.id } })).consumedAt, null);
     }
+    // Actual fabric note, notifications, consent and outcome share one transaction.
+    const atomicToken = await root("ci-atomic-fabric");
+    const atomicPrincipal = principalFor(atomicToken);
+    const atomicExpected = {...expected, entityKey:"test-fabric-atomic", name:"Synthetic atomic fabric"};
+    const atomicSheets = structuredClone((await read(FABRIC_MESSAGE_SHEETS_KEY)).value);
+    atomicSheets[0].rows.push([atomicExpected.name, "Cotton", "", atomicExpected.entityKey, "preserve-extra"]);
+    await db.portalSetting.update({where:{key:FABRIC_MESSAGE_SHEETS_KEY},data:{value:atomicSheets}});
+    const atomicChange = await db.mcpPendingChange.create({data:{
+      id:"ci-atomic-fabric-write", grantId:atomicToken.grantId, portalUserId:atomicToken.portalUserId,
+      kind:"fabric_staff_message", payload:{expected:atomicExpected,message:"Synthetic atomic ETA?",recipients},
+      before:atomicExpected, summary:"Synthetic approved fabric message", expiresAt:new Date(Date.now()+120000)
+    }});
+    const atomicBefore = await read(FABRIC_MESSAGE_SHEETS_KEY);
+    const messageBefore = await db.portalMessage.count();
+    const execute = client => executeApprovedFabricMessage(client, atomicChange.id, atomicPrincipal, normalize, tags);
+    assert.equal(await execute(db), null);
+    assert.deepEqual(await read(FABRIC_MESSAGE_SHEETS_KEY), atomicBefore);
+    assert.equal(await db.portalMessage.count(), messageBefore);
+    assert.equal(await recordStoredApproval(db, atomicChange.id, atomicToken.portalUserId, approvalPreviewDigest(atomicChange)), true);
+    // Fail after real note and notification writes and before outcome persistence.
+    const failOutcome = {$transaction:(fn,opts)=>db.$transaction(tx=>fn({
+      $queryRaw:tx.$queryRaw.bind(tx), portalSetting:tx.portalSetting, portalMessage:tx.portalMessage,
+      mcpHumanApproval:tx.mcpHumanApproval,
+      mcpPendingChange:{
+        findUnique:args=>tx.mcpPendingChange.findUnique(args),
+        findUniqueOrThrow:args=>tx.mcpPendingChange.findUniqueOrThrow(args),
+        updateMany:async args=>{
+          if(args.data.status==="done") throw new Error("injected outcome failure");
+          return tx.mcpPendingChange.updateMany(args);
+        }
+      }
+    }),opts)};
+    await assert.rejects(execute(failOutcome), /injected outcome failure/);
+    assert.deepEqual(await read(FABRIC_MESSAGE_SHEETS_KEY), atomicBefore);
+    assert.equal(await db.portalMessage.count(), messageBefore);
+    assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:atomicChange.id}}),atomicChange);
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:atomicChange.id}})).consumedAt,null);
+    const applied = await execute(db);
+    assert.equal(applied.entityId,atomicExpected.entityKey);
+    const atomicAfter = structuredClone(atomicSheets);
+    atomicAfter[0].rows.at(-1)[2]=applied.after.body;
+    assert.deepEqual((await read(FABRIC_MESSAGE_SHEETS_KEY)).value,atomicAfter);
+    assert.equal(await db.portalMessage.count(),messageBefore+1);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:atomicChange.id}})).status,"done");
+    assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:atomicChange.id}})).consumedAt instanceof Date);
+    assert.equal(await execute(db),null);
+    assert.equal(await db.portalMessage.count(),messageBefore+1);
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));

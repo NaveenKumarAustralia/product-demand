@@ -1,5 +1,6 @@
 import { prepareFabricNoteAppend } from "./fabric-note-append.js";
 import { commitFabricSnapshot } from "./fabric-snapshot-store.js";
+import { claimStoredApprovalInTransaction } from "./human-approval-claim.js";
 
 export const FABRIC_MESSAGE_SHEETS_KEY = "production-portal-fabric-manual-sheets-v1";
 const USERS_KEY = "supplier-portal-users-v1";
@@ -48,7 +49,10 @@ export function planNewFabricStaffMessage(snapshot, expected, message, recipient
  * @param {(body:string, users:any[])=>any[]} taggedUsers
  */
 export async function commitNewFabricStaffMessage(db, expected, message, recipients, normalizeUsers, taggedUsers) {
-  return db.$transaction(async tx => {
+  return db.$transaction(tx => commitFabricStaffMessageInTransaction(tx, expected, message, recipients, normalizeUsers, taggedUsers), {isolationLevel:"Serializable"});
+}
+
+async function commitFabricStaffMessageInTransaction(tx, expected, message, recipients, normalizeUsers, taggedUsers) {
     const snapshot = await tx.portalSetting.findUnique({where:{key:FABRIC_MESSAGE_SHEETS_KEY},select:{value:true,updatedAt:true}});
     if (!snapshot) throw new Error("Saved fabric sheets unavailable");
     const staff = await tx.portalSetting.findUnique({where:{key:USERS_KEY},select:{value:true}});
@@ -67,7 +71,25 @@ export async function commitNewFabricStaffMessage(db, expected, message, recipie
     const created = await tx.portalMessage.createMany({data:plan.notifications});
     if (created.count !== plan.notifications.length) throw new Error("Incomplete staff notifications");
     return {entity_key:expected.entityKey, sheet_id:expected.sheetId, body:plan.body, notified:recipients.map(r=>({id:r.id,name:r.name}))};
-  }, {isolationLevel:"Serializable"});
+}
+
+// Development prototype; NOT called by confirm_change. No external side effects.
+// All consent, authority, note, notifications and outcome writes share one transaction.
+// Authenticated principal must come from bearer authentication, not tool arguments.
+export async function executeApprovedFabricMessage(db, id, principal, normalizeUsers, taggedUsers) {
+  return db.$transaction(async tx => {
+    if (!await claimStoredApprovalInTransaction(tx, id, principal, "fabric_staff_message")) return null;
+    const change = await tx.mcpPendingChange.findUniqueOrThrow({where:{id}});
+    const {expected, message, recipients} = change.payload;
+    const after = await commitFabricStaffMessageInTransaction(tx, expected, message, recipients, normalizeUsers, taggedUsers);
+    const result = {entityId:expected.entityKey, after};
+    const finished = await tx.mcpPendingChange.updateMany({
+      where:{id, status:"executing", grantId:principal.grantId, portalUserId:principal.portalUserId},
+      data:{status:"done", executedAt:new Date(), result}
+    });
+    if (finished.count !== 1) throw new Error("Fabric outcome persistence lost; transaction rolled back");
+    return result;
+  }, {isolationLevel:"Serializable", maxWait:10000, timeout:20000});
 }
 
 /**
