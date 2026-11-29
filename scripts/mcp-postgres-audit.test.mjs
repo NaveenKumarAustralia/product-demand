@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PrismaClient } from "@prisma/client";
+import { rotateGrantToken, revokeGrantTokens } from "../app/mcp/grant-lifecycle.js";
+import { createHash } from "node:crypto";
 import { claimPendingChange } from "../app/mcp/pending-change-claim.js";
 import { claimWithStoredApproval } from "../app/mcp/human-approval-claim.js";
 import { recordStoredApproval } from "../app/mcp/human-approval-record.js";
@@ -211,6 +213,39 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(stored.expiresAt.getTime()-stored.approvedAt.getTime(), 300000);
     assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({ where: { id: record.id } }), record);
     assert.equal(await attempt(), false);
+
+    // Atomic grant lifecycle prototype. No real credentials or live grants.
+    const hash = s => createHash("sha256").update(s).digest("hex");
+    const replacement = (key, scope = "portal:read portal:write") => ({
+      clientId: "ci-lifecycle-client", portalUserId: ownerId, scope,
+      accessTokenHash: hash(key + "-access"), refreshTokenHash: hash(key + "-refresh"),
+      accessExpiresAt: new Date(Date.now()+120000), refreshExpiresAt: new Date(Date.now()+240000)
+    });
+    const root = key => db.mcpOAuthToken.create({ data: { grantId: key, ...replacement(key) } });
+    const rollback = await root("ci-lifecycle-rollback");
+    // Unique hash collision must roll back the old-token rotation.
+    await assert.rejects(rotateGrantToken(db, rollback.grantId, rollback.id, replacement(rollback.grantId)));
+    assert.deepEqual(await db.mcpOAuthToken.findUniqueOrThrow({ where: { id: rollback.id } }), rollback);
+    assert.equal(await rotateGrantToken(db, rollback.grantId, rollback.id, replacement("rollback-new", "portal:read")), "rotated");
+    const narrowed = await db.mcpOAuthToken.findFirstOrThrow({ where: { grantId: rollback.grantId, rotatedAt: null } });
+    assert.equal(await rotateGrantToken(db, narrowed.grantId, narrowed.id, replacement("scope-escalation")), "denied");
+    assert.equal(await revokeGrantTokens(db, rollback.grantId), true);
+    assert.equal(await rotateGrantToken(db, narrowed.grantId, narrowed.id, replacement("revoked-new", "portal:read")), "denied");
+    const racing = await root("ci-lifecycle-race");
+    const results = await Promise.all([
+      rotateGrantToken(db, racing.grantId, racing.id, replacement("race-new")),
+      revokeGrantTokens(db, racing.grantId)
+    ]);
+    assert.equal(results[1], true);
+    assert.ok(["denied", "rotated"].includes(results[0]));
+    assert.equal(await db.mcpOAuthToken.count({ where: { grantId: racing.grantId, revokedAt: null } }), 0);
+    const replay = await root("ci-lifecycle-replay");
+    const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+      rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));
+    assert.equal(race.filter(r => r === "rotated").length, 1);
+    assert.equal(race.filter(r => r === "replayed").length, 1);
+    assert.equal(await db.mcpOAuthToken.count({ where: { grantId: replay.grantId, revokedAt: null } }), 0);
+    assert.equal(await db.mcpOAuthToken.count({ where: { grantId: replay.grantId } }), 2);
   } finally {
     await db.$disconnect();
   }
