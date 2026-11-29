@@ -401,6 +401,55 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:duplicate.row.id}})).consumedAt instanceof Date);
     assert.equal(await duplicate.run(),null);
     assert.equal(await db.portalMessage.count(),duplicateCount+1);
+    // Race the full approved business write against real grant changes.
+    // Either lock acquisition order is legitimate; a losing execution must
+    // leave the original note, notifications and approval unchanged.
+    for (const mode of ["revoke", "narrow"]) {
+      const t = await root("ci-full-race-" + mode);
+      const f = await atomicFixture("full-race-" + mode, t);
+      const follow = await atomicFixture("full-race-follow-" + mode, t);
+      const before = await read(FABRIC_MESSAGE_SHEETS_KEY);
+      const count = await db.portalMessage.count();
+      const [execution, lifecycle] = await Promise.allSettled([
+        f.run(),
+        mode === "revoke" ? revokeGrantTokens(db, t.grantId) :
+          rotateGrantToken(db, t.grantId, t.id, replacement("ci-full-race-successor", "portal:read"))
+      ]);
+      assert.equal(lifecycle.status, "fulfilled");
+      assert.equal(lifecycle.value, mode === "revoke" ? true : "rotated");
+      if (execution.status === "rejected") {
+        assert.ok(execution.reason.code === "P2034" || /40001/.test(String(execution.reason.meta?.code)), String(execution.reason));
+      }
+      const applied = execution.status === "fulfilled" ? execution.value : null;
+      if (applied) {
+        const after = structuredClone(before.value);
+        const targetRow = after[0].rows.find(r => r[3] === f.target.entityKey);
+        assert.ok(targetRow);
+        targetRow[2] = applied.after.body;
+        assert.deepEqual((await read(FABRIC_MESSAGE_SHEETS_KEY)).value, after);
+        assert.equal(await db.portalMessage.count(), count + 1);
+        const notification = await db.portalMessage.findMany({where:{entityKey:f.target.entityKey}});
+        assert.equal(notification.length, 1);
+        assert.equal(notification[0].userId, recipients[0].id);
+        assert.equal(notification[0].body, applied.after.body);
+        assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:f.row.id}})).status, "done");
+        assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:f.row.id}})).consumedAt instanceof Date);
+      } else {
+        await assertUntouched(f, before, count);
+      }
+      // After authority change commits, no further writes may succeed,
+      // even with an independently approved, still-pending preview.
+      const settledBefore = await read(FABRIC_MESSAGE_SHEETS_KEY);
+      const settledCount = await db.portalMessage.count();
+      assert.equal(await f.run(), null);
+      assert.equal(await follow.run(), null);
+      if (mode === "narrow") {
+        const successor = await db.mcpOAuthToken.findFirstOrThrow({where:{grantId:t.grantId,rotatedAt:null}});
+        assert.equal(successor.scope, "portal:read");
+        assert.equal(await follow.run(principalFor(successor)), null);
+      }
+      await assertUntouched(follow, settledBefore, settledCount);
+    }
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));
