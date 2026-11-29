@@ -131,7 +131,15 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
 
     // Stored consent prototype, not an authenticated human route. All records synthetic.
     assert.equal(await db.mcpHumanApproval.count(), 0);
-    const consentPrincipal = { grantId: "ci-consent-grant", portalUserId: "ci-consent-user" };
+    const consentUser = { id: "ci-consent-user", name: "CI consent", role: "admin", active: true };
+    await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, consentUser] } });
+    const consentToken = await db.mcpOAuthToken.create({ data: {
+      grantId: "ci-consent-grant", portalUserId: consentUser.id, clientId: "ci-consent-client",
+      scope: "portal:read portal:write", accessTokenHash: "ci-consent-access", refreshTokenHash: "ci-consent-refresh",
+      accessExpiresAt: new Date(Date.now()+120000), refreshExpiresAt: new Date(Date.now()+240000)
+    } });
+    const consentPrincipal = { grantId: consentToken.grantId, portalUserId: consentUser.id };
+    const bearerPrincipal = { ...consentPrincipal, tokenId: consentToken.id, clientId: consentToken.clientId };
     const consentNow = new Date();
     const consentBase = { ...consentPrincipal, kind: "ci-consent", payload: { quantity: 10 }, summary: "Synthetic consent", createdAt: new Date(consentNow.getTime()-1000), expiresAt: new Date(consentNow.getTime()+120000) };
     async function fixture(suffix, overrides = {}) {
@@ -152,12 +160,27 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     const cancelled = await fixture("cancelled");
     await db.mcpPendingChange.update({ where: { id: cancelled }, data: { status: "cancelled" } });
     const good = await fixture("good");
-    assert.equal(await claimWithStoredApproval(db, good, { ...consentPrincipal, grantId: "wrong" }), false);
-    assert.equal(await claimWithStoredApproval(db, good, { ...consentPrincipal, portalUserId: "wrong" }), false);
+    assert.equal(await claimWithStoredApproval(db, good, { ...bearerPrincipal, grantId: "wrong" }), false);
+    assert.equal(await claimWithStoredApproval(db, good, { ...bearerPrincipal, portalUserId: "wrong" }), false);
+    assert.equal(await claimWithStoredApproval(db, good, consentPrincipal), false);
+    assert.equal(await claimWithStoredApproval(db, good, { ...bearerPrincipal, tokenId: consentToken.id + 10000 }), false);
+    assert.equal(await claimWithStoredApproval(db, good, { ...bearerPrincipal, clientId: "wrong-client" }), false);
+    for (const data of [{ scope: "portal:read" }, { revokedAt: new Date() }, { rotatedAt: new Date() }, { accessExpiresAt: new Date(0) }]) {
+      await db.mcpOAuthToken.update({ where: { id: consentToken.id }, data });
+      assert.equal(await claimWithStoredApproval(db, good, bearerPrincipal), false);
+      await db.mcpOAuthToken.update({ where: { id: consentToken.id }, data: {
+        scope: consentToken.scope, revokedAt: null, rotatedAt: null, accessExpiresAt: consentToken.accessExpiresAt
+      } });
+    }
+    await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, { ...consentUser, role: "user" }] } });
+    assert.equal(await claimWithStoredApproval(db, good, bearerPrincipal), false);
+    await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, consentUser] } });
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: good } })).status, "pending");
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: good } })).consumedAt, null);
     for (const id of [absent, revoked, expired, used, tampered, cancelled]) {
       const before = await db.mcpPendingChange.findUniqueOrThrow({ where: { id } });
       const approvalBefore = await db.mcpHumanApproval.findUnique({ where: { changeId: id } });
-      assert.equal(await claimWithStoredApproval(db, id, consentPrincipal), false);
+      assert.equal(await claimWithStoredApproval(db, id, bearerPrincipal), false);
       assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({ where: { id } }), before);
       assert.deepEqual(await db.mcpHumanApproval.findUnique({ where: { changeId: id } }), approvalBefore);
     }
@@ -166,14 +189,14 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       $queryRaw: tx.$queryRaw.bind(tx), mcpPendingChange: tx.mcpPendingChange,
       mcpHumanApproval: { findUnique: args => tx.mcpHumanApproval.findUnique(args), updateMany: async () => ({ count: 0 }) }
     }), opts) };
-    await assert.rejects(claimWithStoredApproval(failConsume, good, consentPrincipal), /Approval consumption lost/);
+    await assert.rejects(claimWithStoredApproval(failConsume, good, bearerPrincipal), /Approval consumption lost/);
     assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: good } })).status, "pending");
     assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: good } })).consumedAt, null);
-    const consentClaims = await Promise.all(Array.from({ length: 20 }, () => claimWithStoredApproval(db, good, consentPrincipal)));
+    const consentClaims = await Promise.all(Array.from({ length: 20 }, () => claimWithStoredApproval(db, good, bearerPrincipal)));
     assert.equal(consentClaims.filter(Boolean).length, 1);
     assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: good } })).status, "executing");
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: good } })).consumedAt instanceof Date);
-    assert.equal(await claimWithStoredApproval(db, good, consentPrincipal), false);
+    assert.equal(await claimWithStoredApproval(db, good, bearerPrincipal), false);
 
     // Record helper: synthetic authenticated identity only, not HTTP consent.
     const ownerId = "ci-record-owner", grantId = "ci-record-grant";

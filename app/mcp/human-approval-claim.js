@@ -1,8 +1,11 @@
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
+import { approvalAuthorityMatches, lockApprovalAuthority } from "./human-approval-record.js";
 
 // Development prototype only. No runtime caller or human approval route.
-// The future caller MUST authenticate the current active admin and live grant.
-// This helper proves matching stored consent and one-time claim, not identity.
+// The future caller MUST supply the authenticated bearer token's database ID
+// and client ID (not caller-controlled tool parameters). Current MCP principal
+// does not yet carry tokenId; do not wire this prototype until it does.
+// Locks recheck current authority at claim time, not during later business writes.
 export function approvalMatches(change, approval, principal, now, digest) {
   return Boolean(change && approval && principal && now instanceof Date && Number.isFinite(now.getTime()) &&
     change.status === "pending" && change.id === approval.changeId &&
@@ -27,7 +30,14 @@ export async function claimWithStoredApproval(db, id, principal) {
     if (lockedApproval.length !== 1) return false;
     const change = await tx.mcpPendingChange.findUnique({ where: { id } });
     const approval = await tx.mcpHumanApproval.findUnique({ where: { changeId: id } });
-    const [{ now }] = await tx.$queryRaw`SELECT clock_timestamp() AS now`;
+    if (!change || !principal || change.grantId !== principal.grantId || change.portalUserId !== principal.portalUserId ||
+        !Number.isSafeInteger(principal.tokenId) || principal.tokenId < 1 || typeof principal.clientId !== "string") return false;
+    const authority = await lockApprovalAuthority(tx, change.grantId);
+    if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, principal.portalUserId, authority.now)) return false;
+    const { now, tokens } = authority;
+    const current = tokens.find(t => t.rotatedAt === null);
+    if (!current || current.id !== principal.tokenId || current.clientId !== principal.clientId ||
+        !(current.accessExpiresAt instanceof Date) || current.accessExpiresAt <= now) return false;
     let digest;
     try { digest = approvalPreviewDigest(change); } catch { return false; }
     if (!approvalMatches(change, approval, principal, now, digest)) return false;

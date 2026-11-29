@@ -24,8 +24,19 @@ export function approvalAuthorityMatches(users, tokens, change, portalUserId, no
 
 // Only writes the proposed approval record, never the pending change or
 // business data. Lock pending first, as in claimWithStoredApproval.
-// Existing OAuth rotation/revocation is not yet serialized at grant level;
-// recheck authority at execution and fix that lifecycle before rollout.
+// Grant rotation/revocation uses the same stable oldest-token lock.
+// Lock pending -> grant root -> staff directory -> token rows, and re-read
+// token metadata in a separate statement after acquiring the root lock.
+export async function lockApprovalAuthority(tx, grantId) {
+  const root = await tx.$queryRaw`SELECT "id" FROM "McpOAuthToken" WHERE "grantId" = ${grantId} ORDER BY "id" LIMIT 1 FOR UPDATE`;
+  if (root.length !== 1) return null;
+  const settings = await tx.$queryRaw`SELECT "value" FROM "PortalSetting" WHERE "key" = ${USER_KEY} FOR SHARE`;
+  const tokens = await tx.$queryRaw`SELECT "id", "clientId", "grantId", "portalUserId", "scope", "rotatedAt", "revokedAt", "accessExpiresAt", "refreshExpiresAt"
+    FROM "McpOAuthToken" WHERE "grantId" = ${grantId} ORDER BY "id" FOR SHARE`;
+  const [{ now }] = await tx.$queryRaw`SELECT clock_timestamp() AS now`;
+  return settings.length === 1 ? { users: settings[0].value, tokens, now } : null;
+}
+
 export async function recordStoredApproval(db, id, authenticatedPortalUserId, renderedDigest) {
   if (typeof id !== "string" || !id || typeof authenticatedPortalUserId !== "string" ||
       !authenticatedPortalUserId || typeof renderedDigest !== "string" ||
@@ -36,12 +47,9 @@ export async function recordStoredApproval(db, id, authenticatedPortalUserId, re
     const change = await tx.mcpPendingChange.findUnique({ where: { id } });
     if (!change || change.status !== "pending" || change.portalUserId !== authenticatedPortalUserId) return false;
     if (await tx.mcpHumanApproval.findUnique({ where: { changeId: id } })) return false;
-    // Read only the user-directory record and non-secret grant metadata.
-    const settings = await tx.$queryRaw`SELECT "value" FROM "PortalSetting" WHERE "key" = ${USER_KEY} FOR SHARE`;
-    const tokens = await tx.$queryRaw`SELECT "grantId", "portalUserId", "scope", "rotatedAt", "revokedAt", "refreshExpiresAt"
-      FROM "McpOAuthToken" WHERE "grantId" = ${change.grantId} ORDER BY "id" FOR SHARE`;
-    const [{ now }] = await tx.$queryRaw`SELECT clock_timestamp() AS now`;
-    if (settings.length !== 1 || !approvalAuthorityMatches(settings[0].value, tokens, change, authenticatedPortalUserId, now)) return false;
+    const authority = await lockApprovalAuthority(tx, change.grantId);
+    if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, authenticatedPortalUserId, authority.now)) return false;
+    const { now } = authority;
     let digest;
     try { digest = approvalPreviewDigest(change); } catch { return false; }
     if (digest !== renderedDigest || now < change.createdAt || now >= change.expiresAt) return false;
