@@ -58,8 +58,8 @@ export interface OAuthStore {
   createToken(token: Omit<OAuthToken, "id" | "rotatedAt" | "revokedAt">): Promise<void>;
   findTokenByAccessHash(hash: string): Promise<OAuthToken | null>;
   findTokenByRefreshHash(hash: string): Promise<OAuthToken | null>;
-  /** Atomically mark a token rotated. Returns false if it was already rotated/revoked. */
-  markRotated(id: number, now: Date): Promise<boolean>;
+  /** Atomically rotate an existing grant and insert its successor, or reject/revoke on replay. */
+  rotateToken(grantId: string, id: number, replacement: Omit<OAuthToken, "id" | "rotatedAt" | "revokedAt" | "grantId">, now: Date): Promise<"rotated" | "replayed" | "denied">;
   revokeGrant(grantId: string, now: Date): Promise<void>;
   touchToken(id: number, now: Date): Promise<void>;
 }
@@ -239,16 +239,26 @@ async function mintTokens(
   store: OAuthStore,
   grant: { grantId: string; clientId: string; portalUserId: string; scope: string },
   now: Date,
+  oldId?: number,
 ): Promise<TokenResponse> {
   const access = randomToken("kea");
   const refresh = randomToken("ker");
-  await store.createToken({
-    ...grant,
+  const replacement = {
+    clientId: grant.clientId,
+    portalUserId: grant.portalUserId,
+    scope: grant.scope,
     accessTokenHash: sha256(access),
     refreshTokenHash: sha256(refresh),
     accessExpiresAt: new Date(now.getTime() + ACCESS_TOKEN_TTL_MS),
     refreshExpiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_MS),
-  });
+  };
+  if (oldId === undefined) {
+    await store.createToken({ grantId: grant.grantId, ...replacement });
+  } else {
+    const result = await store.rotateToken(grant.grantId, oldId, replacement, now);
+    if (result === "replayed") throw new OAuthError("invalid_grant", "Refresh token reuse detected; connection revoked");
+    if (result !== "rotated") throw new OAuthError("invalid_grant", "Refresh token is no longer valid");
+  }
   return {
     access_token: access,
     token_type: "Bearer",
@@ -303,13 +313,11 @@ export async function exchangeToken(
       await store.revokeGrant(existing.grantId, now);
       throw new OAuthError("invalid_grant", "Approving user is no longer an active admin");
     }
-    if (!(await store.markRotated(existing.id, now))) {
-      await store.revokeGrant(existing.grantId, now);
-      throw new OAuthError("invalid_grant", "Refresh token reuse detected; connection revoked");
-    }
     const scope = form.get("scope") ? normalizeScope(form.get("scope")) : existing.scope;
-    const narrowed = scope.split(" ").every((s) => existing.scope.split(" ").includes(s)) ? scope : existing.scope;
-    return mintTokens(store, { grantId: existing.grantId, clientId: client.id, portalUserId: existing.portalUserId, scope: narrowed }, now);
+    if (!scope.split(" ").every((s) => existing.scope.split(" ").includes(s))) {
+      throw new OAuthError("invalid_scope", "Refresh cannot increase connection permissions");
+    }
+    return mintTokens(store, { grantId: existing.grantId, clientId: client.id, portalUserId: existing.portalUserId, scope }, now, existing.id);
   }
 
   throw new OAuthError("unsupported_grant_type", "Use authorization_code or refresh_token");

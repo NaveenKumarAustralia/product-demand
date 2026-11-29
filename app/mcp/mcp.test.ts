@@ -42,11 +42,18 @@ function memoryStore() {
     async createToken(t) { tokens.push({ ...t, id: nextId++, rotatedAt: null, revokedAt: null }); },
     async findTokenByAccessHash(h) { return tokens.find((t) => t.accessTokenHash === h) ?? null; },
     async findTokenByRefreshHash(h) { return tokens.find((t) => t.refreshTokenHash === h) ?? null; },
-    async markRotated(id, now) {
-      const t = tokens.find((x) => x.id === id);
-      if (!t || t.rotatedAt || t.revokedAt) return false;
+    async rotateToken(grantId, id, replacement, now) {
+      const t = tokens.find((x) => x.id === id && x.grantId === grantId);
+      if (!t || t.revokedAt || t.refreshExpiresAt <= now) return "denied";
+      if (t.rotatedAt) {
+        for (const row of tokens) if (row.grantId === grantId && !row.revokedAt) row.revokedAt = now;
+        return "replayed";
+      }
+      if (replacement.clientId !== t.clientId || replacement.portalUserId !== t.portalUserId ||
+          !replacement.scope.split(" ").every(s => t.scope.split(" ").includes(s))) return "denied";
       t.rotatedAt = now;
-      return true;
+      tokens.push({ ...replacement, grantId, id: nextId++, rotatedAt: null, revokedAt: null });
+      return "rotated";
     },
     async revokeGrant(grantId, now) { for (const t of tokens) if (t.grantId === grantId && !t.revokedAt) t.revokedAt = now; },
     async touchToken() {},
@@ -173,6 +180,44 @@ describe("OAuth", () => {
     const next = await exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token }));
     await assert.rejects(exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token })), /reuse/);
     await assert.rejects(authenticateBearer(store, users, `Bearer ${next.access_token}`), /revoked/);
+  });
+
+  test("refresh uses atomic store rotation and never separately inserts successor", async () => {
+    const { store, tokens: stored } = memoryStore();
+    const users = directory();
+    const { clientId, tokens } = await connect(store, users);
+    store.createToken = async () => { throw new Error("unexpected separate insert"); };
+    const next = await exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token }));
+    assert.equal(stored.length, 2);
+    assert.ok(stored[0].rotatedAt);
+    assert.equal((await authenticateBearer(store, users, `Bearer ${next.access_token}`)).portalUserId, "u-koku");
+  });
+
+  test("failed atomic rotation never returns a successor or consumes the old token", async () => {
+    const { store, tokens: stored } = memoryStore();
+    const users = directory();
+    const { clientId, tokens } = await connect(store, users);
+    const rotate = store.rotateToken;
+    store.rotateToken = async () => { throw new Error("injected transaction failure"); };
+    const form = new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token });
+    await assert.rejects(exchangeToken(store, users, form), /injected transaction failure/);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].rotatedAt, null);
+    store.rotateToken = rotate;
+    await exchangeToken(store, users, form);
+    assert.equal(stored.length, 2);
+  });
+
+  test("refresh cannot regain write scope after narrowing", async () => {
+    const { store, tokens: stored } = memoryStore();
+    const users = directory();
+    const { clientId, tokens } = await connect(store, users);
+    const narrowed = await exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token, scope: "portal:read" }));
+    assert.equal(narrowed.scope, "portal:read");
+    const form = new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: narrowed.refresh_token, scope: "portal:read portal:write" });
+    await assert.rejects(exchangeToken(store, users, form), /increase/);
+    assert.equal(stored.length, 2);
+    assert.equal(stored[1].rotatedAt, null);
   });
 
   test("expired access token is rejected", async () => {

@@ -1,4 +1,5 @@
 import bcrypt from "bcryptjs";
+import { rotateGrantToken, revokeGrantTokens } from "./grant-lifecycle.js";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { OAuthClient, OAuthCode, OAuthStore, OAuthToken, PortalApprover, PortalUserDirectory } from "./oauth-core";
@@ -33,12 +34,13 @@ export const prismaOAuthStore: OAuthStore = {
   async findTokenByRefreshHash(hash) {
     return (await prisma.mcpOAuthToken.findUnique({ where: { refreshTokenHash: hash } })) as OAuthToken | null;
   },
-  async markRotated(id, now) {
-    const res = await prisma.mcpOAuthToken.updateMany({ where: { id, rotatedAt: null, revokedAt: null }, data: { rotatedAt: now } });
-    return res.count === 1;
+  async rotateToken(grantId, id, replacement) {
+    const result = await rotateGrantToken(prisma, grantId, id, replacement);
+    if (result === "rotated" || result === "replayed") return result;
+    return "denied";
   },
-  async revokeGrant(grantId, now) {
-    await prisma.mcpOAuthToken.updateMany({ where: { grantId, revokedAt: null }, data: { revokedAt: now } });
+  async revokeGrant(grantId) {
+    await revokeGrantTokens(prisma, grantId);
   },
   async touchToken(id, now) {
     await prisma.mcpOAuthToken.update({ where: { id }, data: { lastUsedAt: now } }).catch(() => {});
