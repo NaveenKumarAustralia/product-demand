@@ -14,6 +14,7 @@
  * call from creating a second order.
  */
 import { randomUUID } from "node:crypto";
+import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
 import { previewNewFabricStaffMessage, commitNewFabricStaffMessage } from "./fabric-staff-message-store.js";
@@ -774,7 +775,7 @@ const readTools: ToolDef[] = [
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
     handler: async (_args, ctx) => {
-      const rows = await prisma.mcpPendingChange.findMany({ where: { grantId: ctx.principal.grantId, status: "pending", expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 50 });
+      const rows = await prisma.mcpPendingChange.findMany({ where: { grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 50 });
       return { structured: { pending: rows.map((r) => ({ change_id: r.id, kind: r.kind, summary: r.summary, expires_at: r.expiresAt.toISOString() })) } };
     },
   },
@@ -1252,16 +1253,16 @@ const confirmTools: ToolDef[] = [
     handler: async (args, ctx) => {
       const id = str(args.change_id, "change_id", { required: true, max: 100 })!;
       const change = await prisma.mcpPendingChange.findUnique({ where: { id } });
-      if (!change || change.grantId !== ctx.principal.grantId) throw new ToolInputError("Unknown change_id");
+      if (!change || change.grantId !== ctx.principal.grantId || change.portalUserId !== ctx.principal.portalUserId) throw new ToolInputError("Unknown change_id");
       if (change.status === "done") return { structured: { status: "already_applied", change_id: id, result: change.result }, text: "This change was already applied earlier; nothing was done again." };
       if (change.status !== "pending") throw new ToolInputError(`This change is ${change.status} and can't be applied`);
-      if (change.expiresAt.getTime() < Date.now()) {
-        await prisma.mcpPendingChange.updateMany({ where: { id, status: "pending" }, data: { status: "expired" } });
+      if (change.expiresAt.getTime() <= Date.now()) {
+        await prisma.mcpPendingChange.updateMany({ where: { id, grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { lte: new Date() } }, data: { status: "expired" } });
         throw new ToolInputError("This preview expired (30 minutes). Preview again.");
       }
       // Claim it: only one confirm can move pending → executing.
-      const claimed = await prisma.mcpPendingChange.updateMany({ where: { id, status: "pending" }, data: { status: "executing" } });
-      if (claimed.count !== 1) throw new ToolInputError("This change is already being applied");
+      const claimed = await claimPendingChange(prisma, id, ctx.principal);
+      if (claimed.count !== 1) throw new ToolInputError("This change expired or is no longer pending. Check its status and preview again if needed.");
 
       const payload = change.payload as Record<string, unknown>;
       const before = (change.before ?? {}) as Record<string, unknown>;
@@ -1327,7 +1328,7 @@ const confirmTools: ToolDef[] = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     handler: async (args, ctx) => {
       const id = str(args.change_id, "change_id", { required: true, max: 100 })!;
-      const res = await prisma.mcpPendingChange.updateMany({ where: { id, grantId: ctx.principal.grantId, status: "pending" }, data: { status: "cancelled" } });
+      const res = await prisma.mcpPendingChange.updateMany({ where: { id, grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending" }, data: { status: "cancelled" } });
       if (res.count) await audit({ ctx, tool: "cancel_change", outcome: "cancelled", changeId: id });
       return { structured: { status: res.count ? "cancelled" : "not_pending", change_id: id } };
     },

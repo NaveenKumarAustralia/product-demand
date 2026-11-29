@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PrismaClient } from "@prisma/client";
+import { claimPendingChange } from "../app/mcp/pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "../app/mcp/sample-vision-detail.js";
 import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
 import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY } from "../app/mcp/fabric-staff-message-store.js";
@@ -102,6 +103,26 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await getSampleDetail(db, 2147483647, 0, 1), null);
     const afterDetails = await Promise.all([db.sampleIteration.findMany({ where: { sampleId: sample.id }, orderBy: { id: "asc" } }), db.visionBoardItem.findMany({ where: { boardId: v1.id }, orderBy: { id: "asc" } }), db.visionBoardV2Item.findMany({ where: { boardId: v2.id }, orderBy: { id: "asc" } })]);
     assert.deepEqual(afterDetails, beforeDetails);
+
+    // Pending change claim: real SQL, synthetic rows only. No business executor.
+    assert.equal(await db.mcpPendingChange.count(), 0);
+    const principal = { grantId: "ci-grant", portalUserId: "ci-user" };
+    const now = new Date();
+    const valid = { ...principal, kind: "ci-test", payload: {}, summary: "Synthetic pending claim", expiresAt: new Date(now.getTime() + 60000) };
+    await db.mcpPendingChange.createMany({ data: [
+      { ...valid, id: "ci-claim-valid" },
+      { ...valid, id: "ci-claim-expired", expiresAt: now },
+      { ...valid, id: "ci-claim-cancelled", status: "cancelled" }
+    ] });
+    assert.equal((await claimPendingChange(db, "ci-claim-valid", { ...principal, grantId: "wrong" }, now)).count, 0);
+    assert.equal((await claimPendingChange(db, "ci-claim-valid", { ...principal, portalUserId: "wrong" }, now)).count, 0);
+    assert.equal((await claimPendingChange(db, "ci-claim-expired", principal, now)).count, 0);
+    assert.equal((await claimPendingChange(db, "ci-claim-cancelled", principal, now)).count, 0);
+    const claims = await Promise.all(Array.from({ length: 20 }, () => claimPendingChange(db, "ci-claim-valid", principal, now)));
+    assert.equal(claims.reduce((total, result) => total + result.count, 0), 1);
+    assert.equal((await claimPendingChange(db, "ci-claim-valid", principal, now)).count, 0);
+    const statuses = await db.mcpPendingChange.findMany({ select: { id: true, status: true }, orderBy: { id: "asc" } });
+    assert.deepEqual(statuses, [{ id: "ci-claim-cancelled", status: "cancelled" }, { id: "ci-claim-expired", status: "pending" }, { id: "ci-claim-valid", status: "executing" }]);
   } finally {
     await db.$disconnect();
   }
