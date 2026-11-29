@@ -333,6 +333,8 @@ export async function revokeToken(store: OAuthStore, token: string, now = new Da
 // ─── Protecting /mcp ────────────────────────────────────────────────────────
 
 export type McpPrincipal = {
+  // Internal database identity from bearer authentication, never tool arguments.
+  tokenId: number;
   grantId: string;
   clientId: string;
   portalUserId: string;
@@ -359,6 +361,7 @@ export async function authenticateBearer(
   if (!user?.active || !user.isAdmin) throw new OAuthError("invalid_token", "Approving user is no longer an active admin", 401);
   await store.touchToken(found.id, now);
   return {
+    tokenId: found.id,
     grantId: found.grantId,
     clientId: found.clientId,
     portalUserId: user.id,

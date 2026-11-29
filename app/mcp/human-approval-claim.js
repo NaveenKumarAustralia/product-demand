@@ -3,8 +3,8 @@ import { approvalAuthorityMatches, lockApprovalAuthority } from "./human-approva
 
 // Development prototype only. No runtime caller or human approval route.
 // The future caller MUST supply the authenticated bearer token's database ID
-// and client ID (not caller-controlled tool parameters). Current MCP principal
-// does not yet carry tokenId; do not wire this prototype until it does.
+// and client ID (not caller-controlled tool parameters). The candidate MCP
+// principal now carries tokenId; the human route and executor remain unwired.
 // Locks recheck current authority at claim time, not during later business writes.
 export function approvalMatches(change, approval, principal, now, digest) {
   return Boolean(change && approval && principal && now instanceof Date && Number.isFinite(now.getTime()) &&

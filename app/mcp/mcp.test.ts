@@ -94,6 +94,22 @@ async function connect(store: OAuthStore, users: PortalUserDirectory, approver =
 }
 
 describe("OAuth", () => {
+  test("authenticated principal identifies the current database token, not the previous one", async () => {
+    const { store, tokens: stored } = memoryStore();
+    const users = directory();
+    const { clientId, tokens } = await connect(store, users);
+    const initial = await authenticateBearer(store, users, `Bearer ${tokens.access_token}`);
+    assert.equal(initial.tokenId, stored[0].id);
+    assert.equal(initial.clientId, clientId);
+    const next = await exchangeToken(store, users, new URLSearchParams({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token }));
+    const current = await authenticateBearer(store, users, `Bearer ${next.access_token}`);
+    assert.equal(current.tokenId, stored[1].id);
+    assert.notEqual(current.tokenId, initial.tokenId);
+    assert.equal(current.grantId, initial.grantId);
+    assert.equal(current.portalUserId, initial.portalUserId);
+    await assert.rejects(authenticateBearer(store, users, `Bearer ${tokens.access_token}`), /superseded/);
+  });
+
   test("full connect flow issues working tokens", async () => {
     const { store } = memoryStore();
     const users = directory();

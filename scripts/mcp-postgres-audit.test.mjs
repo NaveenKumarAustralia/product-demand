@@ -262,6 +262,41 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(results[1], true);
     assert.ok(["denied", "rotated"].includes(results[0]));
     assert.equal(await db.mcpOAuthToken.count({ where: { grantId: racing.grantId, revokedAt: null } }), 0);
+    // Consent claims and actual grant lifecycle share the stable grant root.
+    // Either serialization order is valid; no claim after authority is lost.
+    async function approvedFixture(t, suffix) {
+      const row = await db.mcpPendingChange.create({ data: {
+        id: "ci-authority-" + suffix, grantId: t.grantId, portalUserId: t.portalUserId,
+        kind: "ci-authority-race", payload: { quantity: 10 }, summary: "Synthetic authority race",
+        expiresAt: new Date(Date.now()+120000)
+      } });
+      assert.equal(await recordStoredApproval(db, row.id, t.portalUserId, approvalPreviewDigest(row)), true);
+      return row;
+    }
+    const principalFor = t => ({ grantId: t.grantId, portalUserId: t.portalUserId, clientId: t.clientId, tokenId: t.id });
+    for (const mode of ["revoke", "narrow"]) {
+      const t = await root("ci-consent-race-" + mode);
+      const first = await approvedFixture(t, mode + "-first");
+      const second = await approvedFixture(t, mode + "-second");
+      const [claimed, lifecycle] = await Promise.all([
+        claimWithStoredApproval(db, first.id, principalFor(t)),
+        mode === "revoke" ? revokeGrantTokens(db, t.grantId) :
+          rotateGrantToken(db, t.grantId, t.id, replacement("ci-consent-narrow-successor", "portal:read"))
+      ]);
+      assert.equal(lifecycle, mode === "revoke" ? true : "rotated");
+      const after = await db.mcpPendingChange.findUniqueOrThrow({ where: { id: first.id } });
+      const consent = await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: first.id } });
+      assert.equal(after.status, claimed ? "executing" : "pending");
+      assert.equal(consent.consumedAt instanceof Date, claimed);
+      assert.equal(await claimWithStoredApproval(db, second.id, principalFor(t)), false);
+      if (mode === "narrow") {
+        const current = await db.mcpOAuthToken.findFirstOrThrow({ where: { grantId: t.grantId, rotatedAt: null } });
+        assert.equal(current.scope, "portal:read");
+        assert.equal(await claimWithStoredApproval(db, second.id, principalFor(current)), false);
+      }
+      assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: second.id } })).status, "pending");
+      assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: second.id } })).consumedAt, null);
+    }
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));
