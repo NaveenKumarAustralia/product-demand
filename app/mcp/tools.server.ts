@@ -14,6 +14,7 @@
  * call from creating a second order.
  */
 import { randomUUID } from "node:crypto";
+import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
 import { previewNewFabricStaffMessage, commitNewFabricStaffMessage } from "./fabric-staff-message-store.js";
 import { selectProductForLookup } from "./product-identity.js";
@@ -401,6 +402,39 @@ const readTools: ToolDef[] = [
         ? await prisma.visionBoard.findMany(query)
         : await prisma.visionBoardV2.findMany(query);
       return { structured: { version, boards: boards.slice(0, limit), truncated: boards.length > limit } };
+    },
+  },
+  {
+    name: "get_sample_detail",
+    title: "Read sample iteration history",
+    description: "Read a specific sample and its paginated iteration history by ID from list_samples. Excludes images and staff tag data; notes limited to 2000 characters. Offset pages reflect current records, not a frozen snapshot.",
+    inputSchema: { type: "object", properties: { sample_id: { type: "integer", minimum: 1, maximum: 2147483647 }, offset: { type: "integer", minimum: 0, maximum: 10000 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["sample_id"], additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const id = int(args.sample_id, "sample_id", { required: true, min: 1, max: 2147483647 })!;
+      const offset = int(args.offset, "offset", { min: 0, max: 10000 }) ?? 0;
+      const limit = int(args.limit, "limit", { min: 1, max: 50 }) ?? 20;
+      const detail = await getSampleDetail(prisma, id, offset, limit);
+      if (!detail) throw new ToolInputError("Sample not found");
+      return { structured: detail };
+    },
+  },
+  {
+    name: "get_vision_board_detail",
+    title: "Read vision board items",
+    description: "Read a specific vision board by ID and explicit version from list_vision_boards. Returns paginated item names, notes and v2 status; excludes images and raw custom JSON fields. Offset pages reflect current records, not a frozen snapshot.",
+    inputSchema: { type: "object", properties: { board_id: { type: "integer", minimum: 1, maximum: 2147483647 }, version: { type: "integer", enum: [1, 2] }, offset: { type: "integer", minimum: 0, maximum: 10000 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["board_id", "version"], additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const id = int(args.board_id, "board_id", { required: true, min: 1, max: 2147483647 })!;
+      const version = int(args.version, "version", { required: true, min: 1, max: 2 })!;
+      const offset = int(args.offset, "offset", { min: 0, max: 10000 }) ?? 0;
+      const limit = int(args.limit, "limit", { min: 1, max: 50 }) ?? 20;
+      const detail = await getVisionBoardDetail(prisma, id, version, offset, limit);
+      if (!detail) throw new ToolInputError("Vision board not found");
+      return { structured: detail };
     },
   },
   {

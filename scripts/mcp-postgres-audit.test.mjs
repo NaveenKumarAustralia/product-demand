@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PrismaClient } from "@prisma/client";
+import { getSampleDetail, getVisionBoardDetail } from "../app/mcp/sample-vision-detail.js";
 import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
 import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY } from "../app/mcp/fabric-staff-message-store.js";
 
@@ -69,6 +70,38 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(messages[0].body, committed.body);
     await assert.rejects(commitNewFabricStaffMessage(db, ...args), /changed since preview|Existing fabric/);
     assert.equal(await db.portalMessage.count(), 1);
+
+    // Synthetic detail reads exercise real Prisma field selection, version
+    // isolation, pagination and absence of record changes.
+    const sample = await db.sample.create({ data: { name: "CI sample", iterations: { create: [
+      { version: 1, name: "first", notes: "first note", images: ["synthetic-image"], taggedUsers: ["synthetic-user"] },
+      { version: 2, name: "second", notes: "x".repeat(2100), thumbnail: "synthetic-thumbnail" }
+    ] } } });
+    const v1 = await db.visionBoard.create({ data: { name: "CI v1", items: { create: [{ name: "v1 item", fields: ["synthetic-field"], images: ["synthetic-image"] }] } } });
+    const v2 = await db.visionBoardV2.create({ data: { name: "CI v2", items: { create: [{ name: "later", sortOrder: 2 }, { name: "earlier", sortOrder: 1, status: "under_consideration", thumbnail: "synthetic-thumbnail" }] } } });
+    const beforeDetails = await Promise.all([db.sampleIteration.findMany({ where: { sampleId: sample.id }, orderBy: { id: "asc" } }), db.visionBoardItem.findMany({ where: { boardId: v1.id }, orderBy: { id: "asc" } }), db.visionBoardV2Item.findMany({ where: { boardId: v2.id }, orderBy: { id: "asc" } })]);
+    const samplePage = await getSampleDetail(db, sample.id, 0, 1);
+    assert.equal(samplePage.iterations[0].version, 2);
+    assert.equal(samplePage.next_offset, 1);
+    assert.match(samplePage.iterations[0].notes, /\[truncated\]$/);
+    assert.equal(Object.hasOwn(samplePage.iterations[0], "thumbnail"), false);
+    const sampleNext = await getSampleDetail(db, sample.id, 1, 1);
+    assert.equal(sampleNext.iterations[0].version, 1);
+    assert.equal(sampleNext.next_offset, null);
+    assert.equal(Object.hasOwn(sampleNext.iterations[0], "images"), false);
+    assert.equal(Object.hasOwn(sampleNext.iterations[0], "taggedUsers"), false);
+    const oldBoard = await getVisionBoardDetail(db, v1.id, 1, 0, 10);
+    assert.equal(oldBoard.items[0].name, "v1 item");
+    assert.equal(Object.hasOwn(oldBoard.items[0], "fields"), false);
+    assert.equal(Object.hasOwn(oldBoard.items[0], "images"), false);
+    const newBoard = await getVisionBoardDetail(db, v2.id, 2, 0, 1);
+    assert.equal(newBoard.items[0].name, "earlier");
+    assert.equal(newBoard.items[0].status, "under_consideration");
+    assert.equal(newBoard.next_offset, 1);
+    assert.equal((await getVisionBoardDetail(db, v2.id, 2, 1, 1)).items[0].name, "later");
+    assert.equal(await getSampleDetail(db, 2147483647, 0, 1), null);
+    const afterDetails = await Promise.all([db.sampleIteration.findMany({ where: { sampleId: sample.id }, orderBy: { id: "asc" } }), db.visionBoardItem.findMany({ where: { boardId: v1.id }, orderBy: { id: "asc" } }), db.visionBoardV2Item.findMany({ where: { boardId: v2.id }, orderBy: { id: "asc" } })]);
+    assert.deepEqual(afterDetails, beforeDetails);
   } finally {
     await db.$disconnect();
   }
