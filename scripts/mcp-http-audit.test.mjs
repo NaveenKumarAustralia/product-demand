@@ -130,9 +130,9 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal((await rpc("tools/list", {}, read.access_token)).status, 200);
     // Inject a real database revocation failure, only in this disposable schema.
     await db.$executeRawUnsafe(`CREATE FUNCTION mcp_http_test.reject_test_revocation()
-      RETURNS trigger LANGUAGE plpgsql AS $ BEGIN
-        RAISE EXCEPTION 'synthetic revocation failure';
-      END; $`);
+      RETURNS trigger LANGUAGE plpgsql AS 'BEGIN
+        RAISE EXCEPTION ''synthetic revocation failure'';
+      END;'`);
     try {
       await db.$executeRawUnsafe(`CREATE TRIGGER reject_test_revocation
         BEFORE UPDATE OF "revokedAt" ON mcp_http_test."McpOAuthToken"
