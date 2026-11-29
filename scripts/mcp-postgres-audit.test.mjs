@@ -5,6 +5,7 @@ import test from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { claimPendingChange } from "../app/mcp/pending-change-claim.js";
 import { claimWithStoredApproval } from "../app/mcp/human-approval-claim.js";
+import { recordStoredApproval } from "../app/mcp/human-approval-record.js";
 import { approvalPreviewDigest } from "../app/mcp/approval-preview-binding.js";
 import { getSampleDetail, getVisionBoardDetail } from "../app/mcp/sample-vision-detail.js";
 import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
@@ -171,6 +172,45 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: good } })).status, "executing");
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: good } })).consumedAt instanceof Date);
     assert.equal(await claimWithStoredApproval(db, good, consentPrincipal), false);
+
+    // Record helper: synthetic authenticated identity only, not HTTP consent.
+    const ownerId = "ci-record-owner", grantId = "ci-record-grant";
+    const owner = { id: ownerId, name: "CI owner", role: "admin", active: true };
+    await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, owner] } });
+    const token = await db.mcpOAuthToken.create({ data: {
+      grantId, clientId: "ci-client", portalUserId: ownerId, scope: "portal:read portal:write",
+      accessTokenHash: "synthetic-access-hash", refreshTokenHash: "synthetic-refresh-hash",
+      accessExpiresAt: new Date(Date.now()+60000), refreshExpiresAt: new Date(Date.now()+60000)
+    } });
+    const record = await db.mcpPendingChange.create({ data: {
+      id: "ci-record", grantId, portalUserId: ownerId, kind: "ci-record",
+      payload: { quantity: 10 }, summary: "Synthetic record", expiresAt: new Date(Date.now()+600000)
+    } });
+    const digest = approvalPreviewDigest(record);
+    const attempt = () => recordStoredApproval(db, record.id, ownerId, digest);
+    assert.equal(await recordStoredApproval(db, record.id, "wrong", digest), false);
+    assert.equal(await recordStoredApproval(db, record.id, ownerId, "a".repeat(64)), false);
+    await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, { ...owner, active: false }] } });
+    assert.equal(await attempt(), false);
+    await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, owner] } });
+    await db.mcpOAuthToken.update({ where: { id: token.id }, data: { scope: "portal:read" } });
+    assert.equal(await attempt(), false);
+    await db.mcpOAuthToken.update({ where: { id: token.id }, data: { scope: token.scope, revokedAt: new Date() } });
+    assert.equal(await attempt(), false);
+    await db.mcpOAuthToken.update({ where: { id: token.id }, data: { revokedAt: null, refreshExpiresAt: new Date(0) } });
+    assert.equal(await attempt(), false);
+    await db.mcpOAuthToken.update({ where: { id: token.id }, data: { refreshExpiresAt: token.refreshExpiresAt } });
+    assert.equal(await db.mcpHumanApproval.findUnique({ where: { changeId: record.id } }), null);
+    assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({ where: { id: record.id } }), record);
+    const recordAttempts = await Promise.all(Array.from({ length: 20 }, attempt));
+    assert.equal(recordAttempts.filter(Boolean).length, 1);
+    const stored = await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: record.id } });
+    assert.equal(stored.digest, digest);
+    assert.equal(stored.approverPortalUserId, ownerId);
+    assert.equal(stored.grantId, grantId);
+    assert.equal(stored.expiresAt.getTime()-stored.approvedAt.getTime(), 300000);
+    assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({ where: { id: record.id } }), record);
+    assert.equal(await attempt(), false);
   } finally {
     await db.$disconnect();
   }

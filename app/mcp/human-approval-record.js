@@ -1,0 +1,55 @@
+import { approvalPreviewDigest } from "./approval-preview-binding.js";
+
+// Development only: no route or MCP tool calls this helper.
+// The caller MUST separately authenticate and reauthenticate the human,
+// verify CSRF/session challenge and render the full supported action.
+// A supplied portalUserId or digest alone is NOT evidence of consent.
+const USER_KEY = "supplier-portal-users-v1";
+const MAX_APPROVAL_MS = 5 * 60 * 1000;
+
+export function approvalAuthorityMatches(users, tokens, change, portalUserId, now) {
+  if (!change || typeof portalUserId !== "string" || !portalUserId ||
+      change.portalUserId !== portalUserId || !Array.isArray(users) ||
+      !Array.isArray(tokens) || !(now instanceof Date) || !Number.isFinite(now.getTime())) return false;
+  const matches = users.filter(u => u && typeof u === "object" && String(u.id ?? "") === portalUserId);
+  if (matches.length !== 1 || !["admin", "superadmin"].includes(matches[0].role) ||
+      !(matches[0].active === true || matches[0].active === undefined)) return false;
+  if (!tokens.length || tokens.some(t => !t || t.grantId !== change.grantId ||
+      t.portalUserId !== portalUserId || t.revokedAt !== null)) return false;
+  const current = tokens.filter(t => t.rotatedAt === null);
+  return current.length === 1 && current[0].refreshExpiresAt instanceof Date &&
+    current[0].refreshExpiresAt > now && typeof current[0].scope === "string" &&
+    current[0].scope.split(/\s+/).includes("portal:write");
+}
+
+// Only writes the proposed approval record, never the pending change or
+// business data. Lock pending first, as in claimWithStoredApproval.
+// Existing OAuth rotation/revocation is not yet serialized at grant level;
+// recheck authority at execution and fix that lifecycle before rollout.
+export async function recordStoredApproval(db, id, authenticatedPortalUserId, renderedDigest) {
+  if (typeof id !== "string" || !id || typeof authenticatedPortalUserId !== "string" ||
+      !authenticatedPortalUserId || typeof renderedDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(renderedDigest)) return false;
+  return db.$transaction(async tx => {
+    const locked = await tx.$queryRaw`SELECT "id" FROM "McpPendingChange" WHERE "id" = ${id} FOR UPDATE`;
+    if (locked.length !== 1) return false;
+    const change = await tx.mcpPendingChange.findUnique({ where: { id } });
+    if (!change || change.status !== "pending" || change.portalUserId !== authenticatedPortalUserId) return false;
+    if (await tx.mcpHumanApproval.findUnique({ where: { changeId: id } })) return false;
+    // Read only the user-directory record and non-secret grant metadata.
+    const settings = await tx.$queryRaw`SELECT "value" FROM "PortalSetting" WHERE "key" = ${USER_KEY} FOR SHARE`;
+    const tokens = await tx.$queryRaw`SELECT "grantId", "portalUserId", "scope", "rotatedAt", "revokedAt", "refreshExpiresAt"
+      FROM "McpOAuthToken" WHERE "grantId" = ${change.grantId} ORDER BY "id" FOR SHARE`;
+    const [{ now }] = await tx.$queryRaw`SELECT clock_timestamp() AS now`;
+    if (settings.length !== 1 || !approvalAuthorityMatches(settings[0].value, tokens, change, authenticatedPortalUserId, now)) return false;
+    let digest;
+    try { digest = approvalPreviewDigest(change); } catch { return false; }
+    if (digest !== renderedDigest || now < change.createdAt || now >= change.expiresAt) return false;
+    const expiresAt = new Date(Math.min(change.expiresAt.getTime(), now.getTime() + MAX_APPROVAL_MS));
+    await tx.mcpHumanApproval.create({ data: {
+      changeId: id, approverPortalUserId: authenticatedPortalUserId, grantId: change.grantId,
+      bindingVersion: 1, digest, approvedAt: now, expiresAt,
+    } });
+    return true;
+  }, { maxWait: 10000, timeout: 20000 });
+}
