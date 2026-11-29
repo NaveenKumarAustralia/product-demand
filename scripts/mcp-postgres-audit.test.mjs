@@ -344,6 +344,63 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:atomicChange.id}})).consumedAt instanceof Date);
     assert.equal(await execute(db),null);
     assert.equal(await db.portalMessage.count(),messageBefore+1);
+    // Exercise the complete executor rather than the standalone claim.
+    async function atomicFixture(suffix, token) {
+      const target = {...expected, entityKey:"test-atomic-"+suffix, name:"Synthetic "+suffix};
+      const currentSheets = structuredClone((await read(FABRIC_MESSAGE_SHEETS_KEY)).value);
+      currentSheets[0].rows.push([target.name,"Cotton","",target.entityKey,"preserve-extra"]);
+      await db.portalSetting.update({where:{key:FABRIC_MESSAGE_SHEETS_KEY},data:{value:currentSheets}});
+      const row = await db.mcpPendingChange.create({data:{
+        id:"ci-atomic-"+suffix, grantId:token.grantId, portalUserId:token.portalUserId,
+        kind:"fabric_staff_message", payload:{expected:target,message:"Synthetic ETA?",recipients},
+        before:target, summary:"Synthetic approved fabric message", expiresAt:new Date(Date.now()+120000)
+      }});
+      assert.equal(await recordStoredApproval(db,row.id,token.portalUserId,approvalPreviewDigest(row)),true);
+      return {row,target,run:(p=principalFor(token))=>executeApprovedFabricMessage(db,row.id,p,normalize,tags)};
+    }
+    async function assertUntouched(f,before,count) {
+      assert.deepEqual(await read(FABRIC_MESSAGE_SHEETS_KEY),before);
+      assert.equal(await db.portalMessage.count(),count);
+      assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:f.row.id}}),f.row);
+      assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:f.row.id}})).consumedAt,null);
+    }
+    const stale = await atomicFixture("stale",await root("ci-atomic-stale"));
+    const edited = structuredClone((await read(FABRIC_MESSAGE_SHEETS_KEY)).value);
+    edited[0].rows.at(-1)[2]="Existing human note";
+    await db.portalSetting.update({where:{key:FABRIC_MESSAGE_SHEETS_KEY},data:{value:edited}});
+    const staleBefore = await read(FABRIC_MESSAGE_SHEETS_KEY), staleCount = await db.portalMessage.count();
+    await assert.rejects(stale.run(),/changed since preview/);
+    await assertUntouched(stale,staleBefore,staleCount);
+    for (const mode of ["revoke","narrow"]) {
+      const t=await root("ci-atomic-deny-"+mode);
+      const f=await atomicFixture("deny-"+mode,t);
+      const before=await read(FABRIC_MESSAGE_SHEETS_KEY), count=await db.portalMessage.count();
+      if(mode==="revoke") assert.equal(await revokeGrantTokens(db,t.grantId),true);
+      else {
+        assert.equal(await rotateGrantToken(db,t.grantId,t.id,replacement("ci-atomic-deny-successor","portal:read")),"rotated");
+        const successor=await db.mcpOAuthToken.findFirstOrThrow({where:{grantId:t.grantId,rotatedAt:null}});
+        assert.equal(await f.run(principalFor(successor)),null);
+      }
+      assert.equal(await f.run(),null);
+      await assertUntouched(f,before,count);
+    }
+    const duplicate=await atomicFixture("concurrent",await root("ci-atomic-concurrent"));
+    const duplicateBefore=structuredClone((await read(FABRIC_MESSAGE_SHEETS_KEY)).value);
+    const duplicateCount=await db.portalMessage.count();
+    const attempts=await Promise.allSettled(Array.from({length:8},()=>duplicate.run()));
+    const wins=attempts.filter(r=>r.status==="fulfilled" && r.value!==null);
+    assert.equal(wins.length,1);
+    for(const r of attempts.filter(r=>r.status==="rejected")) {
+      // Serializable conflicts are safe failures, never retry an unknown outcome.
+      assert.ok(r.reason.code==="P2034" || /40001/.test(String(r.reason.meta?.code)),String(r.reason));
+    }
+    duplicateBefore[0].rows.at(-1)[2]=wins[0].value.after.body;
+    assert.deepEqual((await read(FABRIC_MESSAGE_SHEETS_KEY)).value,duplicateBefore);
+    assert.equal(await db.portalMessage.count(),duplicateCount+1);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:duplicate.row.id}})).status,"done");
+    assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:duplicate.row.id}})).consumedAt instanceof Date);
+    assert.equal(await duplicate.run(),null);
+    assert.equal(await db.portalMessage.count(),duplicateCount+1);
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));
