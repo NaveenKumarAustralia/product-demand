@@ -323,7 +323,15 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.deepEqual(originals.map(m => m.userId).sort(), exactIds);
     assert.ok(originals.every(m => m.entityType === "fabric_row" && m.entityKey === "ci-fabric" &&
       m.orderId === 0 && m.field === "notes" && m.body === body && m.readAt === null && m.parentMessageId === null));
+    const successAuditWhere = {changeId:approvalId,tool:"confirm_change",outcome:"applied"};
+    const appliedAudits = await db.mcpAuditLog.findMany({where:successAuditWhere});
+    assert.equal(appliedAudits.length,1);
+    assert.equal(appliedAudits[0].portalUserId,"ci-admin");
+    assert.equal(appliedAudits[0].entityId,"ci-fabric");
+    assert.equal(appliedAudits[0].entityType,"fabric_row");
+    assert.deepEqual(appliedAudits[0].after,applied.structuredContent.fabric_message);
     assert.equal((await call("confirm_change", confirmArgs, bearer)).structuredContent.status, "already_applied");
+    assert.deepEqual(await db.mcpAuditLog.findMany({where:successAuditWhere}),appliedAudits);
     const staleResult = await call("confirm_change", { change_id: preview.structuredContent.change_id }, bearer);
     assert.equal(staleResult.isError, true);
     assert.match(staleResult.structuredContent.error, /authenticated human approval/);

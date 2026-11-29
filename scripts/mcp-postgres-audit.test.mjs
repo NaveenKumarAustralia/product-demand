@@ -311,6 +311,9 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     }});
     const atomicBefore = await read(FABRIC_MESSAGE_SHEETS_KEY);
     const messageBefore = await db.portalMessage.count();
+    const auditWhere = {changeId:atomicChange.id,tool:"confirm_change",outcome:"applied"};
+    const successAudits = () => db.mcpAuditLog.findMany({where:auditWhere});
+    assert.equal((await successAudits()).length,0);
     const execute = client => executeApprovedFabricMessage(client, atomicChange.id, atomicPrincipal, normalize, tags);
     assert.equal(await execute(db), null);
     assert.deepEqual(await read(FABRIC_MESSAGE_SHEETS_KEY), atomicBefore);
@@ -334,6 +337,25 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await db.portalMessage.count(), messageBefore);
     assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:atomicChange.id}}),atomicChange);
     assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:atomicChange.id}})).consumedAt,null);
+    assert.equal((await successAudits()).length,0);
+    // Inject failure at the final mandatory audit write, after the real
+    // note, notification, approval and outcome operations have executed.
+    const failAudit = {$transaction:(fn,opts)=>db.$transaction(tx=>fn({
+      $queryRaw:tx.$queryRaw.bind(tx), portalSetting:tx.portalSetting, portalMessage:tx.portalMessage,
+      mcpHumanApproval:tx.mcpHumanApproval, mcpPendingChange:tx.mcpPendingChange,
+      mcpAuditLog:{create:async args=>{
+        assert.equal((await tx.mcpPendingChange.findUniqueOrThrow({where:{id:atomicChange.id}})).status,"done");
+        assert.equal(await tx.portalMessage.count(),messageBefore+1);
+        await tx.mcpAuditLog.create(args);
+        throw new Error("injected audit failure");
+      }}
+    }),opts)};
+    await assert.rejects(execute(failAudit), /injected audit failure/);
+    assert.deepEqual(await read(FABRIC_MESSAGE_SHEETS_KEY),atomicBefore);
+    assert.equal(await db.portalMessage.count(),messageBefore);
+    assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:atomicChange.id}}),atomicChange);
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:atomicChange.id}})).consumedAt,null);
+    assert.equal((await successAudits()).length,0);
     const applied = await execute(db);
     assert.equal(applied.entityId,atomicExpected.entityKey);
     const atomicAfter = structuredClone(atomicSheets);
@@ -342,8 +364,19 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await db.portalMessage.count(),messageBefore+1);
     assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:atomicChange.id}})).status,"done");
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:atomicChange.id}})).consumedAt instanceof Date);
+    const audits = await successAudits();
+    assert.equal(audits.length,1);
+    assert.equal(audits[0].grantId,atomicPrincipal.grantId);
+    assert.equal(audits[0].clientId,atomicPrincipal.clientId);
+    assert.equal(audits[0].portalUserId,atomicPrincipal.portalUserId);
+    assert.equal(audits[0].entityType,"fabric_row");
+    assert.equal(audits[0].entityId,atomicExpected.entityKey);
+    assert.deepEqual(audits[0].input,atomicChange.payload);
+    assert.deepEqual(audits[0].before,atomicChange.before);
+    assert.deepEqual(audits[0].after,applied.after);
     assert.equal(await execute(db),null);
     assert.equal(await db.portalMessage.count(),messageBefore+1);
+    assert.deepEqual(await successAudits(),audits);
     // Exercise the complete executor rather than the standalone claim.
     async function atomicFixture(suffix, token) {
       const target = {...expected, entityKey:"test-atomic-"+suffix, name:"Synthetic "+suffix};
@@ -401,6 +434,7 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:duplicate.row.id}})).consumedAt instanceof Date);
     assert.equal(await duplicate.run(),null);
     assert.equal(await db.portalMessage.count(),duplicateCount+1);
+    assert.equal(await db.mcpAuditLog.count({where:{changeId:duplicate.row.id,tool:"confirm_change",outcome:"applied"}}),1);
     // Race the full approved business write against real grant changes.
     // Either lock acquisition order is legitimate; a losing execution must
     // leave the original note, notifications and approval unchanged.

@@ -88,6 +88,18 @@ export async function executeApprovedFabricMessage(db, id, principal, normalizeU
       data:{status:"done", executedAt:new Date(), result}
     });
     if (finished.count !== 1) throw new Error("Fabric outcome persistence lost; transaction rolled back");
+    // The success audit is mandatory, not a best-effort write after commit.
+    // A database failure here rolls back the note, notifications, outcome
+    // and approval consumption together. The exact preview is already bound
+    // to the independently authenticated owner by the consent claim.
+    await tx.mcpAuditLog.create({data:{
+      grantId:principal.grantId, clientId:principal.clientId,
+      portalUserId:principal.portalUserId,
+      actorName:`ChatGPT (approved by ${principal.portalUserName || principal.portalUserId})`,
+      tool:"confirm_change", kind:change.kind, changeId:id,
+      entityType:"fabric_row", entityId:result.entityId, outcome:"applied",
+      input:change.payload, before:change.before, after:result.after
+    }});
     return result;
   }, {isolationLevel:"Serializable", maxWait:10000, timeout:20000});
 }

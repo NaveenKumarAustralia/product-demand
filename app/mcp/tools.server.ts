@@ -1283,7 +1283,7 @@ const confirmTools: ToolDef[] = [
           throw new ToolInputError("Fabric message execution could not be verified. Check the change status before retrying or creating a new preview.");
         }
         if (!result) throw new ToolInputError("A current authenticated human approval is required for this exact fabric message. Nothing was sent by this request.");
-        await audit({ ctx, tool: "confirm_change", outcome: "applied", kind: change.kind, changeId: id, entityType: "fabric_row", entityId: result.entityId, input: change.payload, before: change.before, after: result.after });
+        // The executor has already committed the mandatory success audit atomically.
         return { structured: { status: "applied", change_id: id, summary: change.summary, fabric_message: result.after }, text: `Done: ${change.summary}` };
       }
       // Claim it: only one confirm can move pending → executing.
