@@ -57,8 +57,16 @@ jobs:
         if: always()
         run: npm run typecheck
       - name: Application build (no deployment)
+        id: app_build
         if: always()
         run: npm run build
+      - name: Built HTTP route and Prisma OAuth regression (isolated schema)
+        if: always() && steps.app_build.outcome == 'success'
+        env:
+          DATABASE_URL: postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=mcp_http_test
+        run: |
+          npx prisma migrate deploy
+          timeout 120s node --test scripts/mcp-http-audit.test.mjs
 
   baseline-typecheck:
     # Pin the exact main commit used for this audit; no production deployment.
