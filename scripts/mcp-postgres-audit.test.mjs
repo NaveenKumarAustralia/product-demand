@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PrismaClient } from "@prisma/client";
 import { claimPendingChange } from "../app/mcp/pending-change-claim.js";
+import { claimWithStoredApproval } from "../app/mcp/human-approval-claim.js";
+import { approvalPreviewDigest } from "../app/mcp/approval-preview-binding.js";
 import { getSampleDetail, getVisionBoardDetail } from "../app/mcp/sample-vision-detail.js";
 import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
 import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY } from "../app/mcp/fabric-staff-message-store.js";
@@ -123,6 +125,52 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal((await claimPendingChange(db, "ci-claim-valid", principal, now)).count, 0);
     const statuses = await db.mcpPendingChange.findMany({ select: { id: true, status: true }, orderBy: { id: "asc" } });
     assert.deepEqual(statuses, [{ id: "ci-claim-cancelled", status: "cancelled" }, { id: "ci-claim-expired", status: "pending" }, { id: "ci-claim-valid", status: "executing" }]);
+
+    // Stored consent prototype, not an authenticated human route. All records synthetic.
+    assert.equal(await db.mcpHumanApproval.count(), 0);
+    const consentPrincipal = { grantId: "ci-consent-grant", portalUserId: "ci-consent-user" };
+    const consentNow = new Date();
+    const consentBase = { ...consentPrincipal, kind: "ci-consent", payload: { quantity: 10 }, summary: "Synthetic consent", createdAt: new Date(consentNow.getTime()-1000), expiresAt: new Date(consentNow.getTime()+120000) };
+    async function fixture(suffix, overrides = {}) {
+      const row = await db.mcpPendingChange.create({ data: { ...consentBase, id: "ci-consent-" + suffix } });
+      if (suffix !== "missing") await db.mcpHumanApproval.create({ data: {
+        changeId: row.id, grantId: row.grantId, approverPortalUserId: row.portalUserId,
+        digest: approvalPreviewDigest(row), approvedAt: consentNow,
+        expiresAt: new Date(consentNow.getTime()+60000), ...overrides
+      } });
+      return row.id;
+    }
+    const absent = await fixture("missing");
+    const revoked = await fixture("revoked", { revokedAt: consentNow });
+    const expired = await fixture("expired", { expiresAt: consentNow });
+    const used = await fixture("used", { consumedAt: consentNow });
+    const tampered = await fixture("tampered");
+    await db.mcpPendingChange.update({ where: { id: tampered }, data: { payload: { quantity: 99 } } });
+    const cancelled = await fixture("cancelled");
+    await db.mcpPendingChange.update({ where: { id: cancelled }, data: { status: "cancelled" } });
+    const good = await fixture("good");
+    assert.equal(await claimWithStoredApproval(db, good, { ...consentPrincipal, grantId: "wrong" }), false);
+    assert.equal(await claimWithStoredApproval(db, good, { ...consentPrincipal, portalUserId: "wrong" }), false);
+    for (const id of [absent, revoked, expired, used, tampered, cancelled]) {
+      const before = await db.mcpPendingChange.findUniqueOrThrow({ where: { id } });
+      const approvalBefore = await db.mcpHumanApproval.findUnique({ where: { changeId: id } });
+      assert.equal(await claimWithStoredApproval(db, id, consentPrincipal), false);
+      assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({ where: { id } }), before);
+      assert.deepEqual(await db.mcpHumanApproval.findUnique({ where: { changeId: id } }), approvalBefore);
+    }
+    // Force a failure after the real pending status update and prove rollback.
+    const failConsume = { $transaction: (fn, opts) => db.$transaction(tx => fn({
+      $queryRaw: tx.$queryRaw.bind(tx), mcpPendingChange: tx.mcpPendingChange,
+      mcpHumanApproval: { findUnique: args => tx.mcpHumanApproval.findUnique(args), updateMany: async () => ({ count: 0 }) }
+    }), opts) };
+    await assert.rejects(claimWithStoredApproval(failConsume, good, consentPrincipal), /Approval consumption lost/);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: good } })).status, "pending");
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: good } })).consumedAt, null);
+    const consentClaims = await Promise.all(Array.from({ length: 20 }, () => claimWithStoredApproval(db, good, consentPrincipal)));
+    assert.equal(consentClaims.filter(Boolean).length, 1);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: good } })).status, "executing");
+    assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({ where: { changeId: good } })).consumedAt instanceof Date);
+    assert.equal(await claimWithStoredApproval(db, good, consentPrincipal), false);
   } finally {
     await db.$disconnect();
   }

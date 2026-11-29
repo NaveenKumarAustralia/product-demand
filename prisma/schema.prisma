@@ -453,8 +453,25 @@ model McpPendingChange {
   createdAt    DateTime  @default(now())
   executedAt   DateTime?
 
+  humanApproval McpHumanApproval?
+
   @@index([status, expiresAt])
 }
+
+// Development-only additive approval record. No route writes this table yet.
+model McpHumanApproval {
+  changeId             String    @id
+  approverPortalUserId String
+  grantId              String
+  bindingVersion       Int       @default(1)
+  digest               String
+  approvedAt           DateTime
+  expiresAt            DateTime
+  consumedAt           DateTime?
+  revokedAt            DateTime?
+  change               McpPendingChange @relation(fields: [changeId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+}
+
 
 // Detailed audit trail of every MCP write (and refused/failed attempt), with
 // before and after values.
