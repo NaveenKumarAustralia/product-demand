@@ -1,5 +1,6 @@
 import prisma from "./db.server";
-import { resolveHistoricalReplyAuthor, isActiveReplyRecipient } from "./mcp/reply-recipient-safety.js";
+import { resolveReplyRecipientsOn } from "./mcp/staff-reply-store.js";
+import type { PortalMessage } from "@prisma/client";
 
 export const PORTAL_USERS_KEY = "supplier-portal-users-v1";
 
@@ -187,52 +188,8 @@ export async function resolveReplyRecipients({
   fromUserId: string;
   body: string;
 }) {
-  const parent = await prisma.portalMessage.findUnique({ where: { id: parentMessageId } });
-  if (!parent) return null;
-
-  const usersSetting = await prisma.portalSetting.findUnique({
-    where: { key: PORTAL_USERS_KEY },
-    select: { value: true },
-  });
-  const users = normalizePortalMessageUsers(usersSetting?.value);
-  const explicitlyTagged = taggedUsersFromText(body, users);
-
-  // Walk the thread to find every participant. Thread = the parent's
-  // entityType/orderId/entityKey/field plus every message that ever
-  // referenced this parent (via parentMessageId chain).
-  const threadKey = {
-    entityType: parent.entityType,
-    orderId: parent.orderId,
-    entityKey: parent.entityKey,
-    field: parent.field,
-  };
-  const allInThread = await prisma.portalMessage.findMany({
-    where: threadKey,
-    select: { userId: true, fromName: true },
-  });
-  const participantUserIds = new Set<string>();
-  for (const m of allInThread) participantUserIds.add(m.userId);
-  // The parent message's fromName needs resolving to a userId via
-  // the user list; same for every participant's fromName.
-  const allFromNames = new Set<string>();
-  for (const m of allInThread) if (m.fromName) allFromNames.add(m.fromName.toLowerCase());
-  if (parent.fromName) allFromNames.add(parent.fromName.toLowerCase());
-  const participantsFromNames = Array.from(allFromNames)
-    .map((name) => resolveHistoricalReplyAuthor(users, name))
-    .filter(Boolean) as PortalMessageUser[];
-
-  // Union: thread participants (by userId), participants resolved
-  // from fromName, explicitly @-tagged users. Drop the sender.
-  const recipientsByUserId = new Map<string, PortalMessageUser>();
-  for (const u of explicitlyTagged) recipientsByUserId.set(u.id, u);
-  for (const u of participantsFromNames) recipientsByUserId.set(u.id, u);
-  for (const userId of participantUserIds) {
-    const found = users.find((u) => u.id === userId);
-    if (found && isActiveReplyRecipient(found)) recipientsByUserId.set(found.id, found);
-  }
-  recipientsByUserId.delete(fromUserId);
-
-  return { parent, recipientsByUserId };
+  return await resolveReplyRecipientsOn(prisma, {parentMessageId,fromUserId,body},
+    normalizePortalMessageUsers,taggedUsersFromText) as {parent:PortalMessage; recipientsByUserId:Map<string,PortalMessageUser>} | null;
 }
 
 export async function createReplyMessage({

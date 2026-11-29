@@ -13,6 +13,8 @@ import { getSampleDetail, getVisionBoardDetail } from "../app/mcp/sample-vision-
 import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
 import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY, executeApprovedFabricMessage } from "../app/mcp/fabric-staff-message-store.js";
 
+import { previewApprovedReply, executeApprovedReply } from "../app/mcp/staff-reply-store.js";
+
 const localUrl = "postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=public";
 if (process.env.CI !== "true" || process.env.MCP_DISPOSABLE_DB !== "yes" || process.env.DATABASE_URL !== localUrl) {
   throw new Error("Refusing integration test outside the disposable CI database");
@@ -484,6 +486,68 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       }
       await assertUntouched(follow, settledBefore, settledCount);
     }
+    // Atomic reply prototype: actual participant resolution and exact parent
+    // binding; no legacy payload or external staff messaging.
+    const replyToken=await root("ci-atomic-reply");
+    const replyPrincipal=principalFor(replyToken);
+    const parent=await db.portalMessage.create({data:{
+      entityType:"fabric_row",entityKey:"ci-reply-only",orderId:0,field:"notes",
+      userId:staff[0].id,userName:staff[0].name,fromName:owner.name,
+      productTitle:"Synthetic reply fabric",body:"Original question"
+    }});
+    const body="Synthetic reply";
+    const plan=await previewApprovedReply(db,parent.id,body,normalize,tags);
+    assert.deepEqual(plan.recipients.map(r=>r.id).sort(),[owner.id,staff[0].id].sort());
+    async function replyFixture(suffix){
+      return db.mcpPendingChange.create({data:{
+        id:"ci-reply-"+suffix,grantId:replyToken.grantId,portalUserId:replyToken.portalUserId,
+        kind:"staff_reply",payload:{parentMessageId:parent.id,body,recipients:plan.recipients},
+        before:plan.parent,summary:"Synthetic approved reply",expiresAt:new Date(Date.now()+120000)
+      }});
+    }
+    const reply=await replyFixture("good");
+    const runReply=(client=db)=>executeApprovedReply(client,reply.id,replyPrincipal,normalize,tags);
+    const replyCount=await db.portalMessage.count();
+    assert.equal(await runReply(),null);
+    assert.equal(await db.portalMessage.count(),replyCount);
+    assert.equal(await recordStoredApproval(db,reply.id,ownerId,approvalPreviewDigest(reply)),true);
+    const failReplyAudit={$transaction:(fn,opts)=>db.$transaction(tx=>fn({
+      $queryRaw:tx.$queryRaw.bind(tx),portalSetting:tx.portalSetting,portalMessage:tx.portalMessage,
+      mcpPendingChange:tx.mcpPendingChange,mcpHumanApproval:tx.mcpHumanApproval,
+      mcpAuditLog:{create:async args=>{
+        await tx.mcpAuditLog.create(args);
+        throw new Error("injected reply audit failure");
+      }}
+    }),opts)};
+    await assert.rejects(runReply(failReplyAudit),/injected reply audit failure/);
+    assert.equal(await db.portalMessage.count(),replyCount);
+    assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:reply.id}}),reply);
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:reply.id}})).consumedAt,null);
+    assert.equal(await db.mcpAuditLog.count({where:{changeId:reply.id}}),0);
+    const replied=await runReply();
+    assert.equal(replied.after.reply_ids.length,2);
+    const copies=await db.portalMessage.findMany({where:{parentMessageId:parent.id}});
+    assert.deepEqual(copies.map(r=>r.userId).sort(),plan.recipients.map(r=>r.id).sort());
+    assert.ok(copies.every(r=>r.body===body && r.fromName==="ChatGPT" && r.readAt===null && r.entityKey===parent.entityKey));
+    assert.deepEqual(await db.portalMessage.findUniqueOrThrow({where:{id:parent.id}}),parent);
+    assert.equal(await runReply(),null);
+    assert.equal(await db.mcpAuditLog.count({where:{changeId:reply.id,outcome:"applied"}}),1);
+    const staleReply=await replyFixture("stale");
+    assert.equal(await recordStoredApproval(db,staleReply.id,ownerId,approvalPreviewDigest(staleReply)),true);
+    // Keep body unchanged while changing the target: old code checked body only.
+    await db.portalMessage.update({where:{id:parent.id},data:{field:"different-notes"}});
+    const countAfterEdit=await db.portalMessage.count();
+    await assert.rejects(executeApprovedReply(db,staleReply.id,replyPrincipal,normalize,tags),/context or recipients changed/);
+    assert.equal(await db.portalMessage.count(),countAfterEdit);
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:staleReply.id}})).consumedAt,null);
+    await db.portalMessage.update({where:{id:parent.id},data:{field:parent.field}});
+    const staleRecipients=await replyFixture("recipient");
+    assert.equal(await recordStoredApproval(db,staleRecipients.id,ownerId,approvalPreviewDigest(staleRecipients)),true);
+    await db.portalSetting.update({where:{key:staffKey},data:{value:[{...staff[0],active:false},owner]}});
+    await assert.rejects(executeApprovedReply(db,staleRecipients.id,replyPrincipal,normalize,tags),/context or recipients changed/);
+    assert.equal(await db.portalMessage.count(),countAfterEdit);
+    assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:staleRecipients.id}})).consumedAt,null);
+    await db.portalSetting.update({where:{key:staffKey},data:{value:[...staff,owner]}});
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));
