@@ -7,7 +7,7 @@ const dbUrl = "postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?sche
 if (process.env.CI !== "true" || process.env.MCP_DISPOSABLE_DB !== "yes" ||
     process.env.DATABASE_URL !== dbUrl || process.env.SHOPIFY_API_KEY !== "synthetic-ci-key" ||
     process.env.SHOPIFY_API_SECRET !== "synthetic-ci-secret" ||
-    process.env.SHOPIFY_APP_URL !== "http://localhost:3000") {
+    process.env.SHOPIFY_APP_URL !== "http://localhost:3000" || process.env.PORTAL_BACKGROUND_JOBS !== "off") {
   throw new Error("Refusing HTTP regression outside disposable CI");
 }
 const { PrismaClient } = await import("@prisma/client");
@@ -128,6 +128,32 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     }
     assert.equal((await refresh(client, read.refresh_token, "portal:read portal:write")).status, 400);
     assert.equal((await rpc("tools/list", {}, read.access_token)).status, 200);
+    // Inject a real database revocation failure, only in this disposable schema.
+    await db.$executeRawUnsafe(`CREATE FUNCTION mcp_http_test.reject_test_revocation()
+      RETURNS trigger LANGUAGE plpgsql AS $ BEGIN
+        RAISE EXCEPTION 'synthetic revocation failure';
+      END; $`);
+    try {
+      await db.$executeRawUnsafe(`CREATE TRIGGER reject_test_revocation
+        BEFORE UPDATE OF "revokedAt" ON mcp_http_test."McpOAuthToken"
+        FOR EACH ROW EXECUTE FUNCTION mcp_http_test.reject_test_revocation()`);
+      try {
+        const failed = await post("/oauth/revoke", new URLSearchParams({ token: tokens.access_token }));
+        assert.equal(failed.status, 503, "failed revocation must not report success");
+        assert.equal(failed.headers.get("cache-control"), "no-store");
+        assert.equal(failed.headers.get("retry-after"), "5");
+        assert.equal(await failed.text(), "", "no internal details leaked");
+        assert.equal((await rpc("tools/list", {}, read.access_token)).status, 200,
+          "failed revocation rolled back; client must assume token remains active");
+        assert.equal(await db.mcpOAuthToken.count({ where: { clientId: client, revokedAt: { not: null } } }), 0);
+      } finally {
+        await db.$executeRawUnsafe(`DROP TRIGGER reject_test_revocation ON mcp_http_test."McpOAuthToken"`);
+      }
+    } finally {
+      await db.$executeRawUnsafe(`DROP FUNCTION mcp_http_test.reject_test_revocation()`);
+    }
+    assert.equal((await post("/oauth/revoke", new URLSearchParams({ token: "unknown-synthetic-token" }))).status, 200,
+      "RFC 7009 unknown tokens remain idempotent");
     const revoked = await post("/oauth/revoke", new URLSearchParams({ token: tokens.access_token }));
     assert.equal(revoked.status, 200);
     assert.equal((await rpc("tools/list", {}, read.access_token)).status, 401);

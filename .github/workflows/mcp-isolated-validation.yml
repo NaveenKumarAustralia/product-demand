@@ -64,6 +64,7 @@ jobs:
         if: always() && steps.app_build.outcome == 'success'
         env:
           DATABASE_URL: postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=mcp_http_test
+          PORTAL_BACKGROUND_JOBS: "off"
         run: |
           npx prisma migrate deploy
           timeout 120s node --test scripts/mcp-http-audit.test.mjs
