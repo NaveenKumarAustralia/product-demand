@@ -2,7 +2,7 @@ import { internalMcpRequests } from "../mcp/internal-request.server";
 import bcrypt from "bcryptjs";
 import { publicPortalUser } from "../mcp/portal-user-public";
 import { loadPortalForCurrentUser } from "../mcp/portal-loader-gate";
-import { hasProvisionedPortalStaff } from "../mcp/portal-session.server.mjs";
+import { hasProvisionedPortalStaff, normalizePortalAuthUsers, readPortalRequestIdentity, issueLockedPortalLogin, readPortalSessionToken, revokeRegisteredPortalSession, portalSessionCookie, addLockedPortalStaffAccount, replaceLockedPortalStaffAccount, removeLockedPortalStaffAccount, isSameOriginPortalMutation, isPortalSessionKeyConfigured } from "../mcp/portal-session.server.mjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -261,13 +261,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     });
     if (!hasProvisionedPortalStaff(setting?.value)) return null;
     const users = normalizePortalUsers(setting?.value);
-    let currentUser: PortalUser | null;
-    try {
-      currentUser = getCurrentPortalUser(request, users);
-    } catch (error) {
-      if (error instanceof URIError) return null;
-      throw error;
-    }
+    const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
+    const currentUser = identity ? { ...identity, passwordHash: "" } as PortalUser : null;
     return currentUser ? { users, currentUser } : null;
   }, ({ users, currentUser }) => loadAuthenticatedPortal(request, users, currentUser));
 };
@@ -1603,9 +1598,13 @@ async function notifyPreorderChange(params: {
 
 export const action = async ({ request }: ActionFunctionArgs) => {
   try {
+  const isInternal = internalMcpRequests.has(request);
+  if (!isInternal && !isSameOriginPortalMutation(request)) {
+    return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
   const form = await request.formData();
   const intent = String(form.get("intent"));
-  if (internalMcpRequests.has(request)) {
+  if (isInternal) {
     if (intent === "mcp_costing_report") return Response.json(await buildCostingReport(String(form.get("from") ?? ""), String(form.get("to") ?? "")));
     if (intent === "mcp_list_fabric_order_sheets") return Response.json(await readFabricOrderSheets());
     const gid = String(form.get("gid") ?? "");
@@ -1623,8 +1622,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (!hasProvisionedPortalStaff(usersSetting?.value)) {
     return new Response("Portal staff configuration unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
   }
+  const sessionKey = process.env.PORTAL_SESSION_SECRET;
+  if (!isPortalSessionKeyConfigured(sessionKey)) {
+    return new Response("Portal authentication unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
   const users = normalizePortalUsers(usersSetting?.value);
-  const currentUser = getCurrentPortalUser(request, users);
+  const rawUsers = usersSetting!.value as unknown as Record<string, unknown>[];
+  const identity = await readPortalRequestIdentity(prisma, request, sessionKey);
+  const currentUser = identity ? { ...identity, passwordHash: "" } as PortalUser : null;
   const canManageUsers = currentUser?.role === "superadmin" || currentUser?.role === "admin";
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
 
@@ -1633,28 +1638,34 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (intent === "portal_login") {
     const username = String(form.get("username") ?? "").trim().toLowerCase();
     const password = String(form.get("password") ?? "");
-    const user = users.find((u) => u.name.toLowerCase() === username && u.active);
-    if (!user || !user.passwordHash) return { loginError: "Invalid username or password" };
-    const valid = await bcrypt.compare(password, user.passwordHash);
-    if (!valid) return { loginError: "Invalid username or password" };
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: "/portal",
-        "Set-Cookie": `${PORTAL_USER_COOKIE}=${encodeURIComponent(user.id)}; Path=/; SameSite=Lax; Max-Age=2592000`,
-      },
-    });
+    let token: string | null;
+    try {
+      token = await issueLockedPortalLogin(prisma, username, password, (plain: string, hash: string) => bcrypt.compare(plain, hash), sessionKey);
+    } catch {
+      return new Response("Portal authentication unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+    if (!token) return { loginError: "Invalid username or password" };
+    const headers = new Headers({ Location: "/portal", "Cache-Control": "no-store" });
+    headers.append("Set-Cookie", portalSessionCookie(token));
+    headers.append("Set-Cookie", LEGACY_PORTAL_COOKIE_CLEAR);
+    return new Response(null, { status: 303, headers });
   }
 
   if (intent === "portal_logout") {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: "/portal",
-        "Set-Cookie": `${PORTAL_USER_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`,
-      },
-    });
+    const headers = new Headers({ Location: "/portal", "Cache-Control": "no-store" });
+    headers.append("Set-Cookie", portalSessionCookie("", true));
+    headers.append("Set-Cookie", LEGACY_PORTAL_COOKIE_CLEAR);
+    const token = readPortalSessionToken(request);
+    try {
+      if (token) await revokeRegisteredPortalSession(prisma.portalLoginSession, token);
+    } catch {
+      headers.delete("Location");
+      return new Response("Session revocation unavailable. Contact an administrator.", { status: 503, headers });
+    }
+    return new Response(null, { status: 303, headers });
   }
+
+  if (!currentUser) return new Response("Authentication required", { status: 401, headers: { "Cache-Control": "no-store" } });
 
   if (intent === "add_portal_user") {
     if (!canManageUsers) return null;
@@ -1667,7 +1678,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const role = allowedRoles.includes(roleRaw as PortalUserRole) ? (roleRaw as PortalUserRole) : "user";
     const passwordHash = await bcrypt.hash(password, 10);
     const isAdmin = role === "superadmin" || role === "admin";
-    await savePortalUsers([...users, { id: crypto.randomUUID(), name, username: name.toLowerCase(), passwordHash, role, admin: isAdmin, canLoadInventory: isAdmin, active: true, pageAccess: {}, preorderAccess: { manage: false, eta: false, safetyBuffer: false, notifications: false, reports: false } }]);
+    try {
+      await addLockedPortalStaffAccount(prisma, request, sessionKey, { id: crypto.randomUUID(), name, username: name.toLowerCase(), passwordHash, role, admin: isAdmin, canLoadInventory: isAdmin, active: true, pageAccess: {}, preorderAccess: { manage: false, eta: false, safetyBuffer: false, notifications: false, reports: false } });
+    } catch { return { userError: "Staff creation denied or staff settings changed. Reload and try again." }; }
     return null;
   }
 
@@ -1711,7 +1724,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (form.has("canLoadInventory")) updated.canLoadInventory = form.get("canLoadInventory") === "on";
     if (form.has("canSeeProductStatus")) updated.canSeeProductStatus = form.get("canSeeProductStatus") === "on";
-    await savePortalUsers(users.map((u) => u.id === userId ? updated : u));
+    const expected = rawUsers.find((u) => u.id === userId);
+    if (!expected) return { userError: "Staff account changed. Reload and try again." };
+    try {
+      await replaceLockedPortalStaffAccount(prisma, request, sessionKey, expected, { ...expected, ...updated });
+    } catch { return { userError: "Staff update denied or staff settings changed. Reload and try again." }; }
     return null;
   }
 
@@ -1722,21 +1739,26 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!target) return null;
     if (target.role === "superadmin" && currentUser?.role !== "superadmin") return null;
     if (target.id === currentUser?.id) return null;
-    await savePortalUsers(users.filter((u) => u.id !== userId));
+    const expected = rawUsers.find((u) => u.id === userId);
+    if (!expected) return { userError: "Staff account changed. Reload and try again." };
+    try {
+      await removeLockedPortalStaffAccount(prisma, request, sessionKey, expected);
+    } catch { return { userError: "Staff removal denied or staff settings changed. Reload and try again." }; }
     return null;
   }
 
-  // Sample delete: move before auth guard and use raw SQL to avoid Prisma
-  // column introspection failing when migration 000002 hasn't applied yet
+  // The raw SQL remains necessary for compatibility with the sample schema.
+  // Authenticate first, enforce the Samples page grant and delete atomically.
   if (intent === "delete_sample") {
+    if (currentUser.role !== "superadmin" && currentUser.pageAccess?.samples !== true) return new Response("Forbidden", { status: 403 });
     const sampleId = Number(form.get("sampleId"));
-    if (!sampleId) return null;
-    await prisma.$executeRaw`DELETE FROM "SampleIteration" WHERE "sampleId" = ${sampleId}`;
-    await prisma.$executeRaw`DELETE FROM "Sample" WHERE "id" = ${sampleId}`;
+    if (!Number.isSafeInteger(sampleId) || sampleId <= 0) return null;
+    await prisma.$transaction([
+      prisma.$executeRaw`DELETE FROM "SampleIteration" WHERE "sampleId" = ${sampleId}`,
+      prisma.$executeRaw`DELETE FROM "Sample" WHERE "id" = ${sampleId}`,
+    ]);
     return null;
   }
-
-  if (!currentUser) return null;
 
   if (intent === "create_packing_list") {
     const title = String(form.get("title") ?? "").trim() || `Shipment ${formatPortalDate(new Date())}`;
@@ -8268,7 +8290,7 @@ const DELETE_CONFIRM_SKIP_KEY = "supplier-portal-delete-confirm-skip-until";
 const PORTAL_LOGIN_REQUIRED_KEY = "supplier-portal-login-required-v1";
 const PORTAL_USERS_KEY = "supplier-portal-users-v1";
 const PORTAL_ACTIVE_USERS_KEY = "supplier-portal-active-users-v1";
-const PORTAL_USER_COOKIE = "supplier_portal_user";
+const LEGACY_PORTAL_COOKIE_CLEAR = "supplier_portal_user=; Path=/; SameSite=Lax; Max-Age=0";
 const ACTIVE_USER_WINDOW_MS = 5 * 60 * 1000;
 
 // Brand watermark — Karma East mark.
@@ -8448,44 +8470,7 @@ type ShopifySearchProduct = {
 };
 
 function normalizePortalUsers(value: unknown): PortalUser[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((item) => {
-      if (!item || typeof item !== "object") return null;
-      const user = item as Record<string, unknown>;
-      const id = String(user.id ?? "");
-      const name = String(user.name ?? "").trim();
-      if (!id || !name) return null;
-      const role = (["superadmin", "admin", "user"].includes(String(user.role)) ? user.role : "user") as PortalUserRole;
-      const isAdmin = role === "superadmin" || role === "admin";
-      return {
-        id,
-        name,
-        username: name.toLowerCase(),
-        passwordHash: String(user.passwordHash ?? ""),
-        role,
-        admin: isAdmin,
-        canLoadInventory: "canLoadInventory" in user ? Boolean(user.canLoadInventory) : isAdmin,
-        canSeeProductStatus: Boolean(user.canSeeProductStatus),
-        active: user.active !== false,
-        pageAccess: (user.pageAccess && typeof user.pageAccess === "object" && !Array.isArray(user.pageAccess))
-          ? user.pageAccess as Record<string, boolean>
-          : {},
-        preorderAccess: (() => {
-          const raw = user.preorderAccess && typeof user.preorderAccess === "object" && !Array.isArray(user.preorderAccess)
-            ? user.preorderAccess as Record<string, unknown>
-            : {};
-          return {
-            manage: Boolean(raw.manage),
-            eta: Boolean(raw.eta),
-            safetyBuffer: Boolean(raw.safetyBuffer),
-            notifications: Boolean(raw.notifications),
-            reports: Boolean(raw.reports),
-          };
-        })(),
-      };
-    })
-    .filter(Boolean) as PortalUser[];
+  return normalizePortalAuthUsers(value) as PortalUser[];
 }
 
 function normalizeBooleanSetting(value: unknown) {
@@ -10567,19 +10552,6 @@ function replaceFabricImagesWithUrls(sheets: FabricSheetData[], version: number)
   });
 }
 
-function getCookieValue(request: Request, key: string) {
-  const cookie = request.headers.get("Cookie") ?? "";
-  return cookie
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${key}=`))
-    ?.slice(key.length + 1);
-}
-
-function getCurrentPortalUser(request: Request, users: PortalUser[]) {
-  const userId = decodeURIComponent(getCookieValue(request, PORTAL_USER_COOKIE) ?? "");
-  return users.find((user) => user.id === userId && user.active) ?? null;
-}
 
 function initialsForName(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -10618,13 +10590,6 @@ async function recordAndGetActiveUsers(currentUser: PortalUser | null, users: Po
     .sort((a, b) => b.lastSeen - a.lastSeen);
 }
 
-async function savePortalUsers(users: PortalUser[]) {
-  await prisma.portalSetting.upsert({
-    where: { key: PORTAL_USERS_KEY },
-    create: { key: PORTAL_USERS_KEY, value: users },
-    update: { value: users },
-  });
-}
 
 function normalizeQtys(value: unknown): Record<string, number> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};

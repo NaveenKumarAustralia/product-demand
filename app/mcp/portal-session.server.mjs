@@ -216,3 +216,13 @@ export async function removeLockedPortalStaffAccount(db, request, key, expected)
     return { changed: true };
   });
 }
+
+// Browser mutations must originate from the same origin as the actual portal request.
+// Internal MCP dispatch has its separate in-process authentication boundary.
+export const isPortalSessionKeyConfigured = validKey;
+export function isSameOriginPortalMutation(request) {
+  try {
+    const origin = request.headers.get('origin');
+    return typeof origin === 'string' && origin !== 'null' && origin === new URL(request.url).origin;
+  } catch { return false; }
+}

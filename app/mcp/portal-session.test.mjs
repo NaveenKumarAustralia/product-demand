@@ -187,3 +187,13 @@ test('provisioning guard requires an existing unique active super administrator 
   }
   assert.equal(JSON.stringify(records), before);
 });
+
+import { isSameOriginPortalMutation, isPortalSessionKeyConfigured } from './portal-session.server.mjs';
+test('browser mutation origin and dedicated secret must be valid', () => {
+  const url = 'https://portal.example.test/portal';
+  const request = origin => new Request(url, { method: 'POST', headers: origin === undefined ? {} : { origin } });
+  assert.equal(isSameOriginPortalMutation(request('https://portal.example.test')), true);
+  for (const origin of [undefined, 'null', 'http://portal.example.test', 'https://other.example.test', 'https://portal.example.test.evil.test', 'https://portal.example.test:444']) assert.equal(isSameOriginPortalMutation(request(origin)), false);
+  assert.equal(isPortalSessionKeyConfigured(key), true);
+  for (const bad of [undefined, '', 'z'.repeat(64), 'a'.repeat(63)]) assert.equal(isPortalSessionKeyConfigured(bad), false);
+});
