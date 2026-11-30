@@ -174,3 +174,36 @@ export async function replaceLockedPortalStaffAccount(db, request, key, expected
     return { changed: true };
   });
 }
+
+// Review-only staff lifecycle. The route must construct a validated account,
+// including a server-generated ID and password hash, never forward raw form JSON.
+export async function addLockedPortalStaffAccount(db, request, key, account) {
+  return lockedStaff(db, async (tx, raw, users) => {
+    const actor = await readPortalRequestIdentity(tx, request, key);
+    if (!actor?.admin) throw new Error('Staff creation denied');
+    const candidate = normalizePortalAuthUsers([account])[0];
+    if (!validUser(candidate) || !['superadmin','admin','user'].includes(account.role) || account.active !== true) throw new Error('Invalid staff account');
+    if (candidate.role === 'superadmin' && actor.role !== 'superadmin') throw new Error('Staff creation denied');
+    if (users.some(user => user.id === candidate.id || user.username === candidate.username)) throw new Error('Duplicate staff identity');
+    // Never reattach old sessions if a historical identity were reused.
+    await revokeAllRegisteredPortalSessions(tx.portalLoginSession, candidate.id);
+    await tx.portalSetting.update({ where: { key: STAFF_KEY }, data: { value: [...raw, account] } });
+    return { changed: true };
+  });
+}
+
+export async function removeLockedPortalStaffAccount(db, request, key, expected) {
+  return lockedStaff(db, async (tx, raw, users) => {
+    const actor = await readPortalRequestIdentity(tx, request, key);
+    if (!actor?.admin) throw new Error('Staff removal denied');
+    const index = raw.findIndex(record => record.id === expected?.id);
+    if (index < 0 || !isDeepStrictEqual(raw[index], expected)) throw new Error('Staff account changed; reload before editing');
+    const target = users[index];
+    if (target.id === actor.id || (target.role === 'superadmin' && actor.role !== 'superadmin')) throw new Error('Staff removal denied');
+    const next = raw.filter((_, i) => i !== index);
+    if (!normalizePortalAuthUsers(next).some(user => user.role === 'superadmin' && validUser(user))) throw new Error('An active super administrator is required');
+    await tx.portalSetting.update({ where: { key: STAFF_KEY }, data: { value: next } });
+    await revokeAllRegisteredPortalSessions(tx.portalLoginSession, target.id);
+    return { changed: true };
+  });
+}

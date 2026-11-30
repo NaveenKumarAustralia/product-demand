@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createRegisteredPortalSession, verifyRegisteredPortalSession, revokeRegisteredPortalSession, revokeAllRegisteredPortalSessions, issueLockedPortalLogin, replaceLockedPortalStaffAccount, readPortalRequestIdentity } from '../app/mcp/portal-session.server.mjs';
+import { createRegisteredPortalSession, verifyRegisteredPortalSession, revokeRegisteredPortalSession, revokeAllRegisteredPortalSessions, issueLockedPortalLogin, replaceLockedPortalStaffAccount, readPortalRequestIdentity, addLockedPortalStaffAccount, removeLockedPortalStaffAccount } from '../app/mcp/portal-session.server.mjs';
 
 const expected = 'postgresql://portal_test:portal_test@127.0.0.1:5432/portal_session_test?schema=public';
 if (process.env.CI !== 'true' || process.env.PORTAL_DISPOSABLE_DB !== 'yes' || process.env.DATABASE_URL !== expected) {
@@ -48,7 +48,7 @@ test('persistent Prisma registry: issue, verify, revoke, isolate accounts, expir
   }
 });
 
-test('locked staff updates preserve independent edits, reject stale and unauthorized changes, and revoke sessions', async () => {
+test('locked staff lifecycle preserves independent edits, rejects stale and unauthorized changes, and revokes sessions', async () => {
   const staffKey = 'supplier-portal-users-v1';
   const root = { id: 'synthetic-root', name: 'Root', role: 'superadmin', active: true, passwordHash: 'root-test-hash' };
   const a = { ...alice, name: 'Alice', pageAccess: {} };
@@ -88,6 +88,40 @@ test('locked staff updates preserve independent edits, reject stale and unauthor
     if (racingToken) assert.equal(await readPortalRequestIdentity(db, request(racingToken), key), null);
     assert.equal(await issueLockedPortalLogin(db, 'Alice', aNext.passwordHash, check, key), null);
     assert.equal(await db.portalLoginSession.count({ where: { userId: a.id } }), 0);
+    // Account creation/removal participates in the same lock as login and updates.
+    const c = { id: 'synthetic-charlie', name: 'Charlie', role: 'user', active: true, passwordHash: 'charlie-test-hash' };
+    const d = { id: 'synthetic-delta', name: 'Delta', role: 'user', active: true, passwordHash: 'delta-test-hash' };
+    const freshBob = await issueLockedPortalLogin(db, 'Bob', bNext.passwordHash, check, key);
+    assert.ok(freshBob);
+    await assert.rejects(addLockedPortalStaffAccount(db, request(freshBob), key, { ...c, role: 'superadmin' }), /denied/);
+    await Promise.all([
+      addLockedPortalStaffAccount(db, request(rootToken), key, c),
+      addLockedPortalStaffAccount(db, request(rootToken), key, d),
+    ]);
+    const afterAdd = (await db.portalSetting.findUnique({ where: { key: staffKey } })).value;
+    assert.equal(afterAdd.length, 5);
+    assert.ok(afterAdd.some(u => u.id === c.id) && afterAdd.some(u => u.id === d.id));
+    await assert.rejects(addLockedPortalStaffAccount(db, request(rootToken), key, { ...c, id: 'another-id' }), /Duplicate/);
+    await assert.rejects(addLockedPortalStaffAccount(db, request(rootToken), key, { ...c, name: 'Other' }), /Duplicate/);
+    const cToken = await issueLockedPortalLogin(db, 'Charlie', c.passwordHash, check, key);
+    assert.ok(cToken);
+    await assert.rejects(addLockedPortalStaffAccount(db, request(cToken), key, { ...d, id: 'unauthorized' }), /denied/);
+    await assert.rejects(removeLockedPortalStaffAccount(db, request(cToken), key, d), /denied/);
+    await assert.rejects(removeLockedPortalStaffAccount(db, request(freshBob), key, root), /denied/);
+    await assert.rejects(removeLockedPortalStaffAccount(db, request(rootToken), key, root), /denied/);
+    await assert.rejects(removeLockedPortalStaffAccount(db, request(rootToken), key, { ...d, name: 'Stale' }), /reload/);
+    const [racingRemovalToken] = await Promise.all([
+      issueLockedPortalLogin(db, 'Charlie', c.passwordHash, check, key),
+      removeLockedPortalStaffAccount(db, request(rootToken), key, c),
+    ]);
+    assert.equal(await readPortalRequestIdentity(db, request(cToken), key), null);
+    if (racingRemovalToken) assert.equal(await readPortalRequestIdentity(db, request(racingRemovalToken), key), null);
+    assert.equal(await db.portalLoginSession.count({ where: { userId: c.id } }), 0);
+    assert.equal(await issueLockedPortalLogin(db, 'Charlie', c.passwordHash, check, key), null);
+    assert.equal((await readPortalRequestIdentity(db, request(freshBob), key)).id, b.id);
+    const afterRemove = (await db.portalSetting.findUnique({ where: { key: staffKey } })).value;
+    assert.equal(afterRemove.length, 4);
+    assert.ok(afterRemove.some(u => u.id === d.id) && !afterRemove.some(u => u.id === c.id));
   } finally {
     await db.portalLoginSession.deleteMany();
     await db.portalSetting.deleteMany({ where: { key: staffKey } });
