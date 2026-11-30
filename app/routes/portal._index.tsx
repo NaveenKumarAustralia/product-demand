@@ -188,6 +188,72 @@ function shipmentRowLabel(raw: string): string {
   return /^\d+$/.test(d) ? `Shipment ${d}` : d;
 }
 
+// ─── Factory Operations (Phase 1) ────────────────────────────────────────────
+// Read-only snapshot over the EXISTING production orders (SupplierOrder). No new
+// tables yet — per-department/per-size progress tracking + partial transfers land
+// in Phase 2. For now we surface every OPEN order grouped by the existing
+// supplierStatus stage so the six department tabs have real data to show.
+type FactoryOpsOrder = {
+  id: number;
+  productId: string;
+  productTitle: string;
+  productImageUrl: string | null;
+  supplier: string;
+  supplierStatus: string;
+  priority: string | null;
+  destination: string | null;
+  productionDate: string | null; // the "cut" date, set on On Order → On Production
+  eta: string | null;
+  fabricName: string | null;
+  bySize: Record<string, number>;
+  total: number;
+};
+type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string };
+
+async function buildFactoryOpsData(): Promise<FactoryOpsData> {
+  const rows = await prisma.supplierOrder.findMany({
+    where: { status: "open" },
+    select: {
+      id: true, productId: true, productTitle: true, productImageUrl: true,
+      supplier: true, supplierStatus: true, priority: true, destination: true,
+      productionDate: true, eta: true, fabricName: true,
+      lines: { select: { variantTitle: true, qtyOrdered: true } },
+    },
+    orderBy: { updatedAt: "desc" },
+  }).catch(() => [] as Array<{
+    id: number; productId: string; productTitle: string; productImageUrl: string | null;
+    supplier: string; supplierStatus: string; priority: string | null; destination: string | null;
+    productionDate: Date | null; eta: Date | null; fabricName: string | null;
+    lines: Array<{ variantTitle: string; qtyOrdered: number }>;
+  }>);
+  const orders: FactoryOpsOrder[] = rows.map((o) => {
+    const bySize: Record<string, number> = {};
+    for (const l of o.lines ?? []) {
+      const size = (l.variantTitle ?? "").trim();
+      const qty = Number(l.qtyOrdered) || 0;
+      if (!size || qty <= 0) continue;
+      bySize[size] = (bySize[size] ?? 0) + qty;
+    }
+    const total = Object.values(bySize).reduce((s, n) => s + n, 0);
+    return {
+      id: o.id,
+      productId: o.productId ?? "",
+      productTitle: o.productTitle ?? "",
+      productImageUrl: o.productImageUrl ?? null,
+      supplier: o.supplier ?? "",
+      supplierStatus: o.supplierStatus ?? "on_order",
+      priority: o.priority ?? null,
+      destination: o.destination ?? null,
+      productionDate: o.productionDate ? o.productionDate.toISOString() : null,
+      eta: o.eta ? o.eta.toISOString() : null,
+      fabricName: o.fabricName ?? null,
+      bySize,
+      total,
+    };
+  });
+  return { orders, generatedAt: new Date().toISOString() };
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
   // TEMP diagnostic: add ?perf=1 to the URL to get a timing/size breakdown of
@@ -657,6 +723,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const preorderDashboard = page === "preorders" && canViewPreorders
     ? await loadPreorderDashboardData()
     : null;
+  // Factory Operations is superadmin-only for now (menu hidden client-side; this
+  // blocks direct-URL access too). Per-department staff access comes in a later
+  // phase via tick-boxes, at which point this guard will consult pageAccess.
+  const canViewFactoryOps = Boolean(currentUser && currentUser.role === "superadmin");
+  if (page === "factory-ops" && currentUser && !canViewFactoryOps) {
+    const fallbackId = DEFAULT_NAV_ORDER.find((id) => Boolean(currentUser.pageAccess?.[id])) ?? "restock";
+    const fallbackHref = fallbackId === "restock" ? "/portal" : `/portal?page=${fallbackId}`;
+    return new Response(null, { status: 302, headers: { Location: fallbackHref } });
+  }
+  const factoryOps = page === "factory-ops" && canViewFactoryOps ? await buildFactoryOpsData() : null;
   // JJ-only supplier lockdown: a non-admin user whose ONLY granted page is
   // "jj-restock" can never leave that page (nav already hides everything
   // else; this blocks direct-URL access too). Deliberately narrow so it
@@ -1410,6 +1486,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     perf,
     orders,
     productionCuts,
+    factoryOps,
     preorderByOrderId,
     sizes: allSizes,
     productGroups,
@@ -5139,8 +5216,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
               const prevOrderStatus = prevOrder?.supplierStatus ?? null;
               await prisma.supplierOrder.update({ where: { id: oid }, data: { supplierStatus: statusNow } }).catch(() => {});
               await reconcileOrderFabricConsumption(oid);
-              const isOnOrderToOnProduction = statusNow === "on_production" && (prevOrderStatus === "on_order" || !prevOrderStatus);
-              await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { allowCreate: isOnOrderToOnProduction });
+              // A cut is logged when the order ENTERS a production stage (On
+              // Production / Ready / In Shipment) from a non-production one — so a
+              // collection product moved to production here records the cut, even if
+              // it skips straight to Ready. Already-in-production re-saves don't.
+              const enteringProduction = FABRIC_CONSUMED_STATUSES.has(statusNow) && !FABRIC_CONSUMED_STATUSES.has(prevOrderStatus ?? "");
+              await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { allowCreate: enteringProduction });
             }
           }
         }
@@ -6521,7 +6602,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           // Seed the existing-product restock sheet with this order (once), so its
           // quantities can be split to destinations there.
           try {
-            const rid = await seedRestockOrderFromCollectionRow(session.shop, session.accessToken, res.productId, row);
+            const rid = await seedRestockOrderFromCollectionRow(session.shop, session.accessToken, res.productId, row, currentUser?.name ?? null);
             if (rid) restockOrderId = String(rid);
           } catch (e) {
             console.warn(`[collection push] row ${idx} restock seed failed:`, e);
@@ -7156,8 +7237,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // A cut is CREATED only on a genuine On Order → On Production transition;
       // any other status change just syncs/removes, never logs a new cut.
       const newStatusForCut = String(form.get("value") ?? "");
-      const isOnOrderToOnProduction = newStatusForCut === "on_production" && (prevSupplierStatusForCut === "on_order" || !prevSupplierStatusForCut);
-      await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { allowCreate: isOnOrderToOnProduction });
+      // Log a cut when the order ENTERS a production stage (On Production / Ready /
+      // In Shipment) from a non-production one — not only on the exact On Order →
+      // On Production step, so a product sent straight to Ready is still counted.
+      const enteringProduction = FABRIC_CONSUMED_STATUSES.has(newStatusForCut) && !FABRIC_CONSUMED_STATUSES.has(prevSupplierStatusForCut ?? "");
+      await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { allowCreate: enteringProduction });
       // NOTE: entering "In Shipment" does NOT auto-select a packing list — the
       // user picks the shipment manually via the Status-cell dropdown (an order
       // is only put into a list when that list is explicitly chosen). This avoids
@@ -8155,6 +8239,7 @@ const ALL_NAV_ITEMS = [
   { id: "jj-new-products", label: "JJ New Products", href: "/portal?page=jj-new-products" },
   { id: "reorder", label: "Reorder Planner", href: "/portal?page=reorder" },
   { id: "production-cuts", label: "Production Cuts", href: "/portal?page=production-cuts" },
+  { id: "factory-ops", label: "Factory Operations", href: "/portal?page=factory-ops", superadminOnly: true },
   { id: "preorders", label: "Pre-order + Back in Stock", href: "/portal?page=preorders" },
   { id: "fabric", label: "Fabric in stock", href: "/portal?page=fabric" },
   { id: "packing", label: "Packing Lists", href: "/portal?page=packing" },
@@ -8166,7 +8251,7 @@ const ALL_NAV_ITEMS = [
   { id: "ai", label: "AI Assistant", href: "/portal?page=ai" },
 ] as const;
 type NavItemId = typeof ALL_NAV_ITEMS[number]["id"];
-const DEFAULT_NAV_ORDER: NavItemId[] = ["restock", "jj-restock", "jj-new-products", "reorder", "production-cuts", "preorders", "fabric", "packing", "productinfo", "samples", "visionboard", "collections", "dropbox", "ai"];
+const DEFAULT_NAV_ORDER: NavItemId[] = ["restock", "jj-restock", "jj-new-products", "reorder", "production-cuts", "factory-ops", "preorders", "fabric", "packing", "productinfo", "samples", "visionboard", "collections", "dropbox", "ai"];
 // Pre-orders sub-tabs — rendered as a dropdown submenu under "Pre-orders" in the
 // sidebar (open while the Pre-orders page is showing). Must match the tab ids in
 // portal-preorders.tsx (PreordersDashboard).
@@ -12940,7 +13025,7 @@ async function linkJJOrderToCreatedProduct(shop: string, accessToken: string, or
 // existing-product restock sheet with the row's ordered quantities (destination
 // blank = held at factory). Staff then split it to destinations there.
 // Returns the new SupplierOrder id, or null if there was nothing to seed.
-async function seedRestockOrderFromCollectionRow(shop: string, accessToken: string, productId: string, row: Record<string, string>): Promise<number | null> {
+async function seedRestockOrderFromCollectionRow(shop: string, accessToken: string, productId: string, row: Record<string, string>, actorName: string | null = null): Promise<number | null> {
   const orderedSizes: Array<{ label: string; qty: number }> = [];
   const fs = Number(row.freeSize) || 0;
   if (fs > 0) orderedSizes.push({ label: "Free Size", qty: fs });
@@ -12988,6 +13073,14 @@ async function seedRestockOrderFromCollectionRow(shop: string, accessToken: stri
     },
     select: { id: true },
   });
+  // If the collection row was already in a production stage, this brand-new order
+  // ENTERS production at creation time — no "On Order → On Production" status
+  // change will ever fire for it, so record the cut here. Keeps Production Cuts in
+  // parity with the restock page (which logs the cut on that transition).
+  const seededStatus = (row.status ?? "").trim() || "on_order";
+  if (FABRIC_CONSUMED_STATUSES.has(seededStatus)) {
+    await reconcileProductionCutRecord(created.id, actorName, { allowCreate: true });
+  }
   return created.id;
 }
 
@@ -13500,6 +13593,7 @@ export default function PortalDashboard() {
   const {
     perf,
     orders,
+    factoryOps,
     sizes,
     productGroups,
     selectedProductGroup,
@@ -14013,6 +14107,7 @@ export default function PortalDashboard() {
     : page === "preorders" ? "Pre-orders"
     : page === "usa-stock" ? "USA Stock"
     : page === "production-cuts" ? "Production Cuts"
+    : page === "factory-ops" ? "Factory Operations"
     : page === "notes" ? "All Notes"
     : page === "search" ? "Search"
     : page === "dropbox" ? "Dropbox"
@@ -14794,6 +14889,8 @@ export default function PortalDashboard() {
             search={jjSearch}
             inboxCollectionId={jjInboxCollectionId}
           />
+        ) : page === "factory-ops" ? (
+          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} />
         ) : !isRestockPage ? (
           <div style={s.empty}>{activePageTitle} will be set up here.</div>
         ) : (
@@ -35201,6 +35298,247 @@ function usaAdminProductUrl(productId: string, shopDomain: string | null): strin
   // store.myshopify.com/admin lets Shopify resolve the correct store itself.
   return domain ? `https://${domain}/admin/products/${numeric}` : `https://admin.shopify.com/store/products/${numeric}`;
 }
+// ─── Factory Operations (Phase 1) ────────────────────────────────────────────
+// Superadmin-only module to run the Pushkar factory. Phase 1 is a read-only lens
+// over the EXISTING open production orders (SupplierOrder), grouped by the
+// existing supplierStatus stage. Overview + Fabric & Cutting + Packing show real
+// data; the middle departments (Tailoring/Finishing/Checking) show a "tracking
+// coming in Phase 2" state with the in-production count for context. No writes.
+const FACTORY_TABS = [
+  { id: "overview", label: "Overview" },
+  { id: "cutting", label: "Fabric & Cutting" },
+  { id: "tailoring", label: "Tailoring" },
+  { id: "finishing", label: "Finishing" },
+  { id: "checking", label: "Checking" },
+  { id: "packing", label: "Packing" },
+] as const;
+type FactoryTabId = typeof FACTORY_TABS[number]["id"];
+
+const FACTORY_SIZE_ORDER = ["Free Size", "XS", "S", "M", "L", "XL", "2XL", "3XL", "S/M", "M/L", "L/XL"];
+function factorySortSizes(bySize: Record<string, number>): string[] {
+  const idx = (v: string) => { const i = FACTORY_SIZE_ORDER.findIndex((p) => p.toUpperCase() === v.toUpperCase()); return i < 0 ? 999 : i; };
+  return Object.keys(bySize).sort((a, b) => idx(a) - idx(b) || a.localeCompare(b));
+}
+function factoryStartOfToday(): number { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); }
+function factoryIsOverdue(o: FactoryOpsOrder): boolean {
+  if (!o.eta) return false;
+  if (o.supplierStatus === "in_shipment" || o.supplierStatus === "cancelled") return false;
+  const t = new Date(o.eta).getTime();
+  return Number.isFinite(t) && t < factoryStartOfToday();
+}
+function factoryFmtDate(iso: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "—";
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "2-digit" });
+}
+
+const fo = {
+  wrap: { padding: "4px 2px 48px" } as React.CSSProperties,
+  tabBar: { display: "flex", gap: 2, flexWrap: "wrap", borderBottom: "1px solid #e5e7eb", marginBottom: 18 } as React.CSSProperties,
+  tabBtn: { border: "none", background: "transparent", font: "inherit", fontSize: 14, fontWeight: 700, color: "#6b7280", padding: "10px 16px", cursor: "pointer", borderBottom: "2px solid transparent", marginBottom: -1 } as React.CSSProperties,
+  tabBtnActive: { color: "#0f766e", borderBottom: "2px solid #0d9488" } as React.CSSProperties,
+  statGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 22 } as React.CSSProperties,
+  statCard: { border: "1px solid #e5e7eb", borderRadius: 12, padding: "14px 16px", background: "#fff", display: "flex", flexDirection: "column", gap: 4 } as React.CSSProperties,
+  statLabel: { fontSize: 12, fontWeight: 600, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.3 } as React.CSSProperties,
+  statValue: { fontSize: 26, fontWeight: 800, color: "#111827", lineHeight: 1.1 } as React.CSSProperties,
+  statSub: { fontSize: 12, color: "#9ca3af", fontWeight: 600 } as React.CSSProperties,
+  sectionTitle: { fontSize: 15, fontWeight: 800, color: "#111827", margin: "4px 0 10px" } as React.CSSProperties,
+  sectionNote: { fontSize: 13, color: "#6b7280", margin: "0 0 14px", maxWidth: 680, lineHeight: 1.5 } as React.CSSProperties,
+  banner: { border: "1px solid #fcd34d", background: "#fffbeb", borderRadius: 12, padding: "14px 16px", marginBottom: 18, color: "#78350f", fontSize: 13.5, lineHeight: 1.55, maxWidth: 720 } as React.CSSProperties,
+  table: { width: "100%", borderCollapse: "collapse", fontSize: 13 } as React.CSSProperties,
+  th: { textAlign: "left", fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.3, padding: "8px 10px", borderBottom: "1px solid #e5e7eb", whiteSpace: "nowrap" } as React.CSSProperties,
+  td: { padding: "10px", borderBottom: "1px solid #f1f5f9", verticalAlign: "middle" } as React.CSSProperties,
+  thumb: { width: 40, height: 40, objectFit: "cover", borderRadius: 8, background: "#f3f4f6", cursor: "pointer" } as React.CSSProperties,
+  thumbNone: { width: 40, height: 40, borderRadius: 8, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#cbd5e1" } as React.CSSProperties,
+  chip: { display: "inline-block", padding: "2px 8px", borderRadius: 999, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" } as React.CSSProperties,
+  sizeStrip: { display: "flex", gap: 6, flexWrap: "wrap" } as React.CSSProperties,
+  sizeCol: { minWidth: 30, textAlign: "center", border: "1px solid #eef2f7", borderRadius: 6, padding: "2px 4px" } as React.CSSProperties,
+  sizeLabel: { fontSize: 10, fontWeight: 700, color: "#9ca3af" } as React.CSSProperties,
+  sizeQty: { fontSize: 13, fontWeight: 700, color: "#111827" } as React.CSSProperties,
+  empty: { padding: "48px 0", textAlign: "center", color: "#9ca3af", fontSize: 14 } as React.CSSProperties,
+};
+
+function FactoryStatCard({ label, value, sub, accent }: { label: string; value: React.ReactNode; sub?: string; accent?: string }) {
+  return (
+    <div style={{ ...fo.statCard, ...(accent ? { borderColor: accent } : {}) }}>
+      <span style={fo.statLabel}>{label}</span>
+      <span style={{ ...fo.statValue, ...(accent ? { color: accent } : {}) }}>{value}</span>
+      {sub ? <span style={fo.statSub}>{sub}</span> : null}
+    </div>
+  );
+}
+
+function FactoryOrderTable({
+  orders, restockSettings, shopDomain, emptyText,
+}: {
+  orders: FactoryOpsOrder[];
+  restockSettings: RestockSettings;
+  shopDomain: string | null;
+  emptyText: string;
+}) {
+  if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
+  const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
+  const priorityOpt = (v: string | null) => (v ? restockSettings.priorityOptions.find((o) => o.value === v) : undefined);
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <table style={fo.table}>
+        <thead>
+          <tr>
+            <th style={fo.th}></th>
+            <th style={fo.th}>Product</th>
+            <th style={fo.th}>Fabric</th>
+            <th style={fo.th}>Sizes</th>
+            <th style={{ ...fo.th, textAlign: "right" }}>Total</th>
+            <th style={fo.th}>Priority</th>
+            <th style={fo.th}>Stage</th>
+            <th style={fo.th}>ETA</th>
+          </tr>
+        </thead>
+        <tbody>
+          {orders.map((o) => {
+            const sizes = factorySortSizes(o.bySize);
+            const so = statusOpt(o.supplierStatus);
+            const po = priorityOpt(o.priority);
+            const overdue = factoryIsOverdue(o);
+            const adminUrl = o.productId ? usaAdminProductUrl(o.productId, shopDomain) : "";
+            return (
+              <tr key={o.id}>
+                <td style={fo.td}>
+                  {o.productImageUrl
+                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={fo.thumb} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
+                    : <div style={fo.thumbNone}>—</div>}
+                </td>
+                <td style={fo.td}>
+                  <div style={{ fontWeight: 700, color: "#111827" }}>
+                    {adminUrl ? <a href={adminUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "none" }} title="Open in Shopify admin">{o.productTitle || "(untitled)"}</a> : (o.productTitle || "(untitled)")}
+                  </div>
+                  {o.supplier ? <div style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600 }}>{o.supplier}</div> : null}
+                </td>
+                <td style={{ ...fo.td, color: o.fabricName ? "#374151" : "#cbd5e1" }}>{o.fabricName || "—"}</td>
+                <td style={fo.td}>
+                  <div style={fo.sizeStrip}>
+                    {sizes.length === 0 ? <span style={{ color: "#cbd5e1" }}>—</span> : sizes.map((k) => (
+                      <div key={k} style={fo.sizeCol}>
+                        <div style={fo.sizeLabel}>{k}</div>
+                        <div style={fo.sizeQty}>{o.bySize[k]}</div>
+                      </div>
+                    ))}
+                  </div>
+                </td>
+                <td style={{ ...fo.td, textAlign: "right", fontWeight: 800 }}>{o.total}</td>
+                <td style={fo.td}>
+                  {po ? <span style={{ ...fo.chip, background: po.bg, color: po.color }}>{po.label}</span> : <span style={{ color: "#cbd5e1" }}>—</span>}
+                </td>
+                <td style={fo.td}>
+                  {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span>}
+                </td>
+                <td style={{ ...fo.td, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
+                  {factoryFmtDate(o.eta)}{overdue ? " ⚠" : ""}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function FactoryOperationsPanel({
+  data, restockSettings, shopDomain,
+}: {
+  data: FactoryOpsData | null;
+  restockSettings: RestockSettings;
+  shopDomain: string | null;
+}) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get("factoryTab") ?? "overview";
+  const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "overview") as FactoryTabId;
+  const setTab = (next: FactoryTabId) => {
+    const p = new URLSearchParams(searchParams);
+    p.set("factoryTab", next);
+    setSearchParams(p, { preventScrollReset: true });
+  };
+
+  const all = useMemo(() => (data?.orders ?? []).filter((o) => o.supplierStatus !== "cancelled"), [data]);
+  const byStage = useMemo(() => {
+    const g: Record<string, FactoryOpsOrder[]> = { on_order: [], on_production: [], ready: [], in_shipment: [], other: [] };
+    for (const o of all) (g[o.supplierStatus] ?? g.other).push(o);
+    return g;
+  }, [all]);
+  const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
+  const overdue = useMemo(() => all.filter(factoryIsOverdue), [all]);
+  const urgent = useMemo(() => all.filter((o) => o.priority === "urgent" || o.priority === "high"), [all]);
+  const attention = useMemo(() => {
+    const seen = new Set<number>();
+    const list: FactoryOpsOrder[] = [];
+    const rank = (o: FactoryOpsOrder) => (o.priority === "urgent" ? 0 : o.priority === "high" ? 1 : 2);
+    for (const o of [...urgent, ...overdue]) { if (!seen.has(o.id)) { seen.add(o.id); list.push(o); } }
+    return list.sort((a, b) => rank(a) - rank(b) || b.total - a.total);
+  }, [urgent, overdue]);
+
+  if (!data) {
+    return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
+  }
+
+  return (
+    <div style={fo.wrap}>
+      <div style={fo.tabBar} role="tablist">
+        {FACTORY_TABS.map((t) => {
+          const active = t.id === tab;
+          let badge = 0;
+          if (t.id === "cutting") badge = byStage.on_order.length;
+          else if (t.id === "packing") badge = byStage.ready.length + byStage.in_shipment.length;
+          return (
+            <button key={t.id} type="button" role="tab" aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(active ? fo.tabBtnActive : {}) }}>
+              {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {tab === "overview" ? (
+        <div>
+          <div style={fo.statGrid}>
+            <FactoryStatCard label="Open orders" value={all.length} sub={`${pieces(all)} pcs in the factory`} />
+            <FactoryStatCard label="To cut" value={byStage.on_order.length} sub={`${pieces(byStage.on_order)} pcs`} />
+            <FactoryStatCard label="In production" value={byStage.on_production.length} sub={`${pieces(byStage.on_production)} pcs`} />
+            <FactoryStatCard label="Ready to pack" value={byStage.ready.length} sub={`${pieces(byStage.ready)} pcs`} />
+            <FactoryStatCard label="In shipment" value={byStage.in_shipment.length} sub={`${pieces(byStage.in_shipment)} pcs`} />
+            <FactoryStatCard label="Urgent / high" value={urgent.length} sub="priority flagged" accent={urgent.length ? "#dc2626" : undefined} />
+            <FactoryStatCard label="Overdue" value={overdue.length} sub="past ETA, not shipped" accent={overdue.length ? "#b91c1c" : undefined} />
+          </div>
+          <div style={fo.sectionTitle}>Needs attention</div>
+          <p style={fo.sectionNote}>Urgent or high-priority orders and anything past its ETA that hasn&rsquo;t shipped. Per-department, per-size progress tracking (how many cut, stitched, checked, packed) arrives in the next phase — for now this reads the live production orders.</p>
+          <FactoryOrderTable orders={attention} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="Nothing urgent or overdue right now. 🎉" />
+        </div>
+      ) : tab === "cutting" ? (
+        <div>
+          <div style={fo.sectionTitle}>Fabric &amp; Cutting — waiting to be cut</div>
+          <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
+          <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." />
+        </div>
+      ) : tab === "packing" ? (
+        <div>
+          <div style={fo.sectionTitle}>Packing — ready &amp; in shipment</div>
+          <p style={fo.sectionNote}>Orders at &ldquo;Ready&rdquo; (finished, ready to pack) and &ldquo;In Shipment&rdquo;. Detailed packing is managed on the Packing Lists page; this tab will gain direct packing progress in a later phase.</p>
+          <FactoryOrderTable orders={[...byStage.ready, ...byStage.in_shipment]} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="Nothing ready to pack or in shipment." />
+        </div>
+      ) : (
+        <div>
+          <div style={fo.banner}>
+            <strong>{FACTORY_TABS.find((t) => t.id === tab)?.label} tracking is coming in the next phase.</strong><br />
+            Right now the portal doesn&rsquo;t store a separate {tab} stage — all in-progress work sits under one &ldquo;On Production&rdquo; status. The next phase adds per-order, per-size tracking (received → done → passed on) with partial transfers and full history, which will make this tab live. Below is everything currently in production, for context.
+          </div>
+          <div style={fo.sectionTitle}>Currently in production</div>
+          <FactoryOrderTable orders={byStage.on_production} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="Nothing in production right now." />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function UsaStockPanel({ orders, shopDomain, search = "" }: { orders: Order[]; shopDomain: string | null; search?: string }) {
   const [cols, setCols] = useState<number>(() => {
     if (typeof window === "undefined") return 6;
