@@ -16,6 +16,7 @@ import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSA
 import { previewApprovedReply, executeApprovedReply } from "../app/mcp/staff-reply-store.js";
 import { previewApprovedOrderAmendment, executeApprovedOrderAmendment } from "../app/mcp/order-amendment-store.js";
 import { updateManualRestockQuantity } from "../app/mcp/manual-restock-quantity.js";
+import { transitionManualRestockStatus } from "../app/mcp/manual-restock-status.js";
 
 const localUrl = "postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=public";
 if (process.env.CI !== "true" || process.env.MCP_DISPOSABLE_DB !== "yes" || process.env.DATABASE_URL !== localUrl) {
@@ -634,7 +635,7 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.deepEqual(await orderActivity(),activityAfter);
     // Concurrent writer regression: the staff-side transaction holds the
     // parent row while the connector begins its serializable transaction.
-    // Quantity exercises the actual manual portal helper; status still models a cooperative writer.
+    // Quantity uses the actual manual portal helper; status uses the review-only status/cut helper.
     for (const mode of ["quantity", "status"]) {
       const concurrentOrder = await db.supplierOrder.create({data:{
         shop,supplier:"Karma East",productId:"ci-concurrent-"+mode,
@@ -667,10 +668,9 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
             orderId:concurrentOrder.id,expectedOrder:concurrentOrder,size:"S",
             equivalents:["S"],qtyOrdered:12,matchingVariant:null
           }).then(previous=>assert.equal(previous,10))
-        : heldDb.$transaction(async tx=>{
-            await tx.$queryRaw`SELECT "id" FROM "SupplierOrder" WHERE "id"=${concurrentOrder.id} FOR UPDATE`;
-            await tx.supplierOrder.update({where:{id:concurrentOrder.id},data:{supplierStatus:"in_shipment"}});
-          },{maxWait:10000,timeout:20000})
+        : transitionManualRestockStatus(heldDb,{
+            orderId:concurrentOrder.id,expectedShop:shop,newStatus:"in_shipment",actorName:"Synthetic staff"
+          }).then(result=>assert.equal(result.previousStatus,"on_order"))
       ).then(()=>({ok:true}),error=>({ok:false,error}));
       let attempt;
       try {
@@ -706,6 +706,12 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       assert.equal(current.totalQty,mode==="quantity"?22:20);
       assert.deepEqual(current.lines.map(l=>l.qtyOrdered),mode==="quantity"?[12,10]:[10,10]);
       assert.equal(current.supplierStatus,mode==="status"?"in_shipment":"on_order");
+      const concurrentCut=await db.productionCutRecord.findUnique({where:{supplierOrderId:concurrentOrder.id}});
+      if(mode==="status"){
+        assert.equal(concurrentCut.qty,20);
+        assert.equal(concurrentCut.createdByName,"Synthetic staff");
+        assert.deepEqual(concurrentCut.productionDate,current.productionDate);
+      } else assert.equal(concurrentCut,null);
       assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:pending.id}}),pending);
       assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:pending.id}})).consumedAt,null);
       assert.equal(await db.mcpAuditLog.count({where:{changeId:pending.id}}),0);
@@ -739,6 +745,50 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(combined.totalQty,30);
     assert.deepEqual(combined.lines.map(l=>l.qtyOrdered),[15,0,10,5]);
     assert.equal(combined.lines[3].sku,"NEW");
+    // Review-only status helper: real PostgreSQL rollback, direct Ready entry,
+    // same-status idempotency, date preservation, and manual-fabric semantics.
+    const statusOrder=await db.supplierOrder.create({data:{
+      shop,supplier:"Karma East",productId:"ci-status-helper",productTitle:"Synthetic status helper",
+      totalQty:12,fabricConsumed:false,lines:{create:[
+        {variantId:"ci-status-small",variantTitle:"S",qtyOrdered:12}
+      ]}
+    }});
+    const statusRead=()=>db.supplierOrder.findUniqueOrThrow({where:{id:statusOrder.id}});
+    const cutRead=()=>db.productionCutRecord.findUnique({where:{supplierOrderId:statusOrder.id}});
+    const statusArgs={orderId:statusOrder.id,expectedShop:shop,newStatus:"ready",actorName:"Synthetic staff"};
+    const beforeStatus=await statusRead();
+    await assert.rejects(transitionManualRestockStatus(db,{...statusArgs,expectedShop:"wrong-shop"}),/shop mismatch/);
+    assert.deepEqual(await statusRead(),beforeStatus);
+    const failingCutDb={$transaction:(fn,opts)=>db.$transaction(tx=>fn({
+      $queryRaw:(strings,...values)=>tx.$queryRaw(strings,...values),
+      supplierOrder:tx.supplierOrder,productionCutRecord:{
+        findUnique:(args)=>tx.productionCutRecord.findUnique(args),
+        create:async(args)=>{await tx.productionCutRecord.create(args);throw new Error("injected cut failure");}
+      }
+    }),opts)};
+    await assert.rejects(transitionManualRestockStatus(failingCutDb,statusArgs),/injected cut failure/);
+    assert.deepEqual(await statusRead(),beforeStatus);
+    assert.equal(await cutRead(),null);
+    assert.equal((await transitionManualRestockStatus(db,statusArgs)).previousStatus,"on_order");
+    const firstCut=await cutRead();
+    assert.equal(firstCut.qty,12);
+    assert.equal((await statusRead()).supplierStatus,"ready");
+    assert.deepEqual((await statusRead()).productionDate,firstCut.productionDate);
+    assert.equal((await statusRead()).fabricConsumed,false);
+    assert.equal((await statusRead()).fabricConsumedMeters,beforeStatus.fabricConsumedMeters);
+    await transitionManualRestockStatus(db,statusArgs);
+    await transitionManualRestockStatus(db,{...statusArgs,newStatus:"in_shipment"});
+    const sameCut=await cutRead();
+    assert.equal(sameCut.id,firstCut.id);
+    assert.deepEqual(sameCut.productionDate,firstCut.productionDate);
+    // Existing reversal behavior tested only on the disposable synthetic order.
+    await transitionManualRestockStatus(db,{...statusArgs,newStatus:"on_order"});
+    assert.equal(await cutRead(),null);
+    assert.equal((await statusRead()).productionDate,null);
+    // Already-in-production orders with no cut are not silently backfilled.
+    await db.supplierOrder.update({where:{id:statusOrder.id},data:{supplierStatus:"ready"}});
+    await transitionManualRestockStatus(db,{...statusArgs,newStatus:"in_shipment"});
+    assert.equal(await cutRead(),null);
     // Fresh previews after success; stale changes must preserve external edits.
     for(const mode of ["quantity","shipment","cut"]){
       const fresh=await previewApprovedOrderAmendment(db,shop,order.id,[{size:"XL",add:5}]);
