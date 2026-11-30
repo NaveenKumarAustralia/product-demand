@@ -91,3 +91,85 @@ test('registry expiry, identity mismatch and unavailable storage fail closed', a
   await assert.rejects(createRegisteredPortalSession(broken, user, key, now));
   await assert.rejects(revokeRegisteredPortalSession(broken, a));
 });
+
+import { readPortalSessionToken, normalizePortalAuthUsers, readPortalRequestIdentity } from './portal-session.server.mjs';
+const requestWithCookie = cookie => new Request('https://portal.example.test/portal', { headers: { cookie } });
+function requestFixture() {
+  const { store } = fixture();
+  let accounts = [{ ...user, name: 'Synthetic User', pageAccess: { fabric: true, packing: false }, preorderAccess: { eta: true } }];
+  let reads = 0;
+  const db = {
+    portalLoginSession: store,
+    portalSetting: { async findUnique({ where, select }) {
+      assert.deepEqual(where, { key: 'supplier-portal-users-v1' });
+      assert.deepEqual(select, { value: true });
+      reads++;
+      return { value: accounts };
+    } },
+  };
+  return { db, store, setAccounts: a => { accounts = a; }, getReads: () => reads };
+}
+test('request boundary ignores unsigned identity cookies and rejects duplicate or malformed new cookies', async () => {
+  const f = requestFixture();
+  for (const cookie of [
+    'supplier_portal_user=synthetic-user', 'portal_user_id=synthetic-user',
+    'supplier_portal_session=synthetic-user',
+    'supplier_portal_session=%broken',
+    'supplier_portal_session=' + token + '; supplier_portal_session=' + token,
+  ]) {
+    assert.equal(readPortalSessionToken(requestWithCookie(cookie)), null);
+    assert.equal(await readPortalRequestIdentity(f.db, requestWithCookie(cookie), key, now), null);
+  }
+  assert.equal(f.getReads(), 0);
+});
+test('request boundary requires a registered session and returns no password hash', async () => {
+  const f = requestFixture();
+  const registered = await createRegisteredPortalSession(f.store, user, key, now);
+  const req = requestWithCookie('supplier_portal_user=untrusted; supplier_portal_session=' + registered);
+  assert.equal(readPortalSessionToken(req), registered);
+  const identity = await readPortalRequestIdentity(f.db, req, key, now);
+  assert.equal(identity.id, user.id);
+  assert.equal(identity.admin, true);
+  assert.equal(identity.pageAccess.fabric, true);
+  assert.equal(identity.preorderAccess.eta, true);
+  assert.equal(identity.preorderAccess.manage, false);
+  assert.equal(Object.hasOwn(identity, 'passwordHash'), false);
+  assert.equal(await readPortalRequestIdentity(f.db, requestWithCookie('supplier_portal_session=' + token), key, now), null);
+  assert.equal(await readPortalRequestIdentity(f.db, req, '', now), null);
+});
+test('request boundary reads current permissions and rejects removed, disabled and password-changed accounts', async () => {
+  const f = requestFixture();
+  const registered = await createRegisteredPortalSession(f.store, user, key, now);
+  const req = requestWithCookie('supplier_portal_session=' + registered);
+  const account = { ...user, name: 'Synthetic User' };
+  f.setAccounts([{ ...account, role: 'user', admin: true, pageAccess: { fabric: false, packing: 'true' } }]);
+  const identity = await readPortalRequestIdentity(f.db, req, key, now);
+  assert.equal(identity.admin, false);
+  assert.deepEqual(identity.pageAccess, { fabric: false, packing: false });
+  for (const records of [[], [{ ...account, active: false }], [{ ...account, passwordHash: 'changed' }], [account, account]]) {
+    f.setAccounts(records);
+    assert.equal(await readPortalRequestIdentity(f.db, req, key, now), null);
+  }
+  f.setAccounts([account]);
+  await revokeRegisteredPortalSession(f.store, registered);
+  assert.equal(await readPortalRequestIdentity(f.db, req, key, now), null);
+});
+test('request boundary fails closed when account storage or registry fails', async () => {
+  const f = requestFixture();
+  const registered = await createRegisteredPortalSession(f.store, user, key, now);
+  const req = requestWithCookie('supplier_portal_session=' + registered);
+  f.store.findUnique = async () => { throw new Error('synthetic registry outage'); };
+  assert.equal(await readPortalRequestIdentity(f.db, req, key, now), null);
+  f.db.portalSetting.findUnique = async () => { throw new Error('synthetic account outage'); };
+  assert.equal(await readPortalRequestIdentity(f.db, req, key, now), null);
+});
+test('staff normalization derives admin from role, denies malformed permission flags and allows legacy omitted active flag', () => {
+  const [record] = normalizePortalAuthUsers([{ id: 'legacy', name: ' Legacy ', passwordHash: 'synthetic', admin: true, role: 'user', pageAccess: { fabric: 1 }, preorderAccess: { manage: 'false' } }]);
+  assert.equal(record.name, 'Legacy');
+  assert.equal(record.active, true);
+  assert.equal(record.admin, false);
+  assert.equal(record.canLoadInventory, false);
+  assert.equal(record.pageAccess.fabric, false);
+  assert.equal(record.preorderAccess.manage, false);
+  assert.deepEqual(normalizePortalAuthUsers([{ ...record }, { ...record }]), []);
+});

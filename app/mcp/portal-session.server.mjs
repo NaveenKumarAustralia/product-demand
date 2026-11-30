@@ -66,3 +66,60 @@ export async function revokeAllRegisteredPortalSessions(store, userId) {
   if (typeof userId !== 'string' || !userId) throw new Error('Invalid portal user');
   await store.deleteMany({ where: { userId } });
 }
+
+// Shared request identity boundary for portal and auxiliary routes.
+// Does not authorize a department, record or operation; callers must do that.
+export const PORTAL_SESSION_COOKIE_NAME = 'supplier_portal_session';
+export function readPortalSessionToken(request) {
+  const header = request.headers.get('cookie') ?? '';
+  const matches = [];
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index >= 0 && part.slice(0, index).trim() === PORTAL_SESSION_COOKIE_NAME) {
+      matches.push(part.slice(index + 1).trim());
+    }
+  }
+  // Reject ambiguity and never accept the old unsigned identity cookies.
+  return matches.length === 1 && plausibleToken(matches[0]) ? matches[0] : null;
+}
+const permissionMap = raw => raw && typeof raw === 'object' && !Array.isArray(raw)
+  ? Object.fromEntries(Object.entries(raw).map(([k,v]) => [k, v === true])) : {};
+export function normalizePortalAuthUsers(value) {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set(), normalized = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const id = typeof raw.id === 'string' ? raw.id : '';
+    const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+    if (!id || !name) continue;
+    // Duplicate identities are a corrupt/ambiguous staff setting. Fail closed.
+    if (ids.has(id)) return [];
+    ids.add(id);
+    const role = ['superadmin','admin','user'].includes(raw.role) ? raw.role : 'user';
+    const admin = role === 'superadmin' || role === 'admin';
+    const preorder = permissionMap(raw.preorderAccess);
+    normalized.push({
+      id, name, username: name.toLowerCase(), role, admin,
+      active: raw.active === undefined || raw.active === true,
+      passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : '',
+      canLoadInventory: 'canLoadInventory' in raw ? raw.canLoadInventory === true : admin,
+      canSeeProductStatus: raw.canSeeProductStatus === true,
+      pageAccess: permissionMap(raw.pageAccess),
+      preorderAccess: Object.fromEntries(['manage','eta','safetyBuffer','notifications','reports'].map(k => [k, Object.hasOwn(preorder,k) && preorder[k] === true])),
+    });
+  }
+  return normalized;
+}
+export async function readPortalRequestIdentity(db, request, key, now = Date.now()) {
+  const token = readPortalSessionToken(request);
+  if (!token || !validKey(key)) return null;
+  try {
+    const setting = await db.portalSetting.findUnique({
+      where: { key: 'supplier-portal-users-v1' }, select: { value: true },
+    });
+    const user = await verifyRegisteredPortalSession(db.portalLoginSession, token, normalizePortalAuthUsers(setting?.value), key, now);
+    if (!user) return null;
+    const { passwordHash: _credential, ...identity } = user;
+    return identity;
+  } catch { return null; }
+}
