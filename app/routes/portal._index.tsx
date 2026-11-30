@@ -16405,10 +16405,8 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
         ref={buttonRef}
         type="button"
         onClick={() => setOpen((current) => !current)}
-        // The shake animation pulls the user's eye when there are
-        // unread messages. Subtle but persistent so they notice
-        // without being annoyed; pauses while the dropdown is open.
-        className={visibleMessages.length && !open ? "portal-msg-bell-shake" : undefined}
+        // Bell no longer shakes/wiggles for unread messages (user found it
+        // distracting) — the unread count badge + active styling are enough.
         style={visibleMessages.length ? s.messagesButtonActive : s.messagesButton}
         title="Messages"
         aria-label={visibleMessages.length ? `${visibleMessages.length} unread messages` : "Messages"}
