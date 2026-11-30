@@ -1,6 +1,7 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
 import bcrypt from "bcryptjs";
 import { publicPortalUser } from "../mcp/portal-user-public";
+import { loadPortalForCurrentUser } from "../mcp/portal-loader-gate";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -250,6 +251,26 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  return loadPortalForCurrentUser(async () => {
+    // Check the existing portal identity before loading any business data.
+    // Bootstrap remains in the login action, not on signed-out page reads.
+    const setting = await prisma.portalSetting.findUnique({
+      where: { key: PORTAL_USERS_KEY },
+      select: { value: true },
+    });
+    const users = normalizePortalUsers(setting?.value);
+    let currentUser: PortalUser | null;
+    try {
+      currentUser = getCurrentPortalUser(request, users);
+    } catch (error) {
+      if (error instanceof URIError) return null;
+      throw error;
+    }
+    return currentUser ? { users, currentUser } : null;
+  }, ({ users, currentUser }) => loadAuthenticatedPortal(request, users, currentUser));
+};
+
+async function loadAuthenticatedPortal(request: Request, usersWithSeed: PortalUser[], currentUser: PortalUser) {
   const url = new URL(request.url);
   // TEMP diagnostic: add ?perf=1 to the URL to get a timing/size breakdown of
   // the loader (shown in a small on-page box). Remove once the slow page is fixed.
@@ -327,7 +348,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // PRODUCT_INFO_KEY is fetched separately (image-stripped in Postgres) — it
     // can be tens of MB of embedded style images that the cost lookup never
     // needs. See productInfoValuePromise below.
-    PORTAL_USERS_KEY,
     PORTAL_ACTIVE_USERS_KEY,
     PORTAL_NAV_ORDER_KEY,
     COLLECTION_HIDDEN_KEY,
@@ -435,7 +455,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       return row?.value ?? null;
     }
   })();
-  const usersSetting = wrap(PORTAL_USERS_KEY);
   const activeUsersSetting = wrap(PORTAL_ACTIVE_USERS_KEY);
   const navOrderSetting = wrap(PORTAL_NAV_ORDER_KEY);
   const samples = page === "samples"
@@ -695,7 +714,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const collectionShipmentDetailByProductId = shipmentData.shipDetail;
   const collectionRestockStatusByProductId = shipmentData.restockStatus;
   // activityLogs is fetched in the initial Promise.all above (parallel).
-  const users = normalizePortalUsers(usersSetting?.value);
   const customColumns = normalizeTableCustomColumns(customColumnsSetting?.value);
   const customCells = normalizeTableCustomCells(customCellsSetting?.value);
   const rowHeights = normalizeTableRowHeights(rowHeightsSetting?.value);
@@ -703,8 +721,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
   const productInfo = normalizeProductInfo(await productInfoValuePromise);
-  const usersWithSeed = await ensureSuperAdmin(users);
-  const currentUser = getCurrentPortalUser(request, usersWithSeed);
   // Pre-orders uses the portal's existing per-page permission model. The menu
   // is hidden client-side for users without pageAccess.preorders, and this
   // server-side redirect also blocks direct URL access. Only the superadmin
@@ -1496,12 +1512,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     productResults,
     restockProductResults,
     users: usersWithSeed.map(publicPortalUser),
-    currentUser: currentUser ? publicPortalUser(currentUser) : null,
+    currentUser: publicPortalUser(currentUser),
     activeUsers: activeUsers.map(publicPortalUser),
     messages,
     allNotes,
     messageOrderId,
-    loginBlocked: !currentUser,
+    loginBlocked: false as const,
     activityLogs,
     navOrder,
     preorderDashboard,
@@ -1530,7 +1546,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     console.error("Portal loader error:", error);
     throw new Response("Failed to load portal data. Please refresh the page.", { status: 503 });
   }
-};
+}
 
 // Return a raw JSON Response (bypasses React Router's single-fetch turbo-stream
 // encoding) so plain `fetch()` callers can JSON.parse the body. useFetcher
@@ -8305,7 +8321,7 @@ type PortalUser = {
   id: string;
   name: string;
   username: string;
-  passwordHash?: string; // Server-side stored users only; omitted from browser DTOs.
+  passwordHash: string;
   role: PortalUserRole;
   admin: boolean; // derived: true for superadmin/admin
   active: boolean;
@@ -13663,8 +13679,8 @@ function handleTableGridKeyDown(event: React.KeyboardEvent<HTMLTableElement>) {
 
 // ─── Main component ───────────────────────────────────────────────────────────
 
-type Order = Awaited<ReturnType<typeof loader>>["orders"][number];
-type PortalMessageItem = Awaited<ReturnType<typeof loader>>["messages"][number];
+type Order = Awaited<ReturnType<typeof loadAuthenticatedPortal>>["orders"][number];
+type PortalMessageItem = Awaited<ReturnType<typeof loadAuthenticatedPortal>>["messages"][number];
 type RowMenuAction = {
   label: string;
   onClick?: () => void;
@@ -13686,6 +13702,12 @@ type PortalUndoEntry = {
 };
 
 export default function PortalDashboard() {
+  const { loginBlocked } = useLoaderData<typeof loader>();
+  // Keep the login form separate from dashboard hooks that require business data.
+  return loginBlocked ? <PortalLogin /> : <AuthenticatedPortalDashboard />;
+}
+
+function AuthenticatedPortalDashboard() {
   const {
     perf,
     orders,
@@ -13743,7 +13765,6 @@ export default function PortalDashboard() {
     messages,
     allNotes,
     messageOrderId,
-    loginBlocked,
     activityLogs,
     navOrder,
     preorderDashboard,
@@ -13767,7 +13788,7 @@ export default function PortalDashboard() {
     jjInboxCollectionId,
     jjTabs,
     fabricStockIndex,
-  } = useLoaderData<typeof loader>();
+  } = useLoaderData<typeof loadAuthenticatedPortal>();
   // Both the Karma East ("restock") and JJ ("jj-restock") pages render the
   // shared restock table; the loader has already scoped `orders` to the
   // right vendor. Behaviour below keys off this instead of a single page id.
@@ -14220,10 +14241,6 @@ export default function PortalDashboard() {
       if ((item as { superadminOnly?: boolean }).superadminOnly) return currentUser?.role === "superadmin";
       return currentUser?.role === "superadmin" || Boolean(currentUser?.pageAccess[item!.id]);
     }) as typeof ALL_NAV_ITEMS[number][];
-
-  if (loginBlocked) {
-    return <PortalLogin />;
-  }
 
   const startResize = (columnId: string, event: React.MouseEvent<HTMLSpanElement>) => {
     event.preventDefault();
@@ -28978,7 +28995,9 @@ async function reconcileProductionCutRecord(orderId: number, actorName: string |
       } else if (opts.allowCreate) {
         // First-time cut (On Order → On Production). Stamp the cut date + log it.
         const productionDate = order.productionDate ?? new Date();
-        if (!order.productionDate) await prisma.supplierOrder.update({ where: { id: orderId }, data: { productionDate } });
+        // Auto ETA: 30 days after the cut date (staff can still edit it afterwards).
+        const eta = new Date(productionDate.getTime() + 30 * 24 * 60 * 60 * 1000);
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: order.productionDate ? { eta } : { productionDate, eta } });
         await prisma.productionCutRecord.create({
           data: {
             shop: order.shop, supplierOrderId: orderId, productId: order.productId ?? null,
@@ -29456,7 +29475,7 @@ function formatAudCurrency(value: number) {
 // ─── Nav Order Section ────────────────────────────────────────────────────────
 
 function NavOrderSection({ canManageUsers, settingsFetcher }: { canManageUsers: boolean; settingsFetcher: ReturnType<typeof useFetcher> }) {
-  const { navOrder } = useLoaderData<typeof import("./portal._index").loader>();
+  const { navOrder } = useLoaderData<typeof loadAuthenticatedPortal>();
   const [order, setOrder] = useState<NavItemId[]>(navOrder);
   const dragId = useRef<NavItemId | null>(null);
 
@@ -30172,7 +30191,7 @@ function ActivityLogPanel({
   );
 }
 
-type PackingListWithLines = Awaited<ReturnType<typeof loader>>["packingLists"][number];
+type PackingListWithLines = Awaited<ReturnType<typeof loadAuthenticatedPortal>>["packingLists"][number];
 
 function PackingListsPanel({
   packingLists,
