@@ -53,6 +53,17 @@ export async function executeApprovedOrderAmendment(db,id,principal,shop) {
       lines:plan.before.lines.map(l=>({...l,qtyOrdered:plan.updates.find(u=>u.lineId===l.id)?.after??l.qtyOrdered}))};
     if(!isDeepStrictEqual(after,expected) || await tx.productionCutRecord.findUnique({where:{supplierOrderId:p.orderId}}))
       throw new Error("Unexpected order or cut change; amendment rolled back");
+    // Match normal portal activity history, but make it part of the same
+    // transaction as the amendment, approval and connector audit.
+    const actorName=`ChatGPT (approved by ${principal.portalUserName || principal.portalUserId})`;
+    for (const u of plan.updates) {
+      const size=u.size.trim().toUpperCase().replace(/\s*[-/]\s*/g,"/");
+      await tx.activityLog.create({data:{
+        userName:actorName,action:"Updated",entity:"Restock Order",
+        entityId:String(p.orderId),entityName:after.productTitle,
+        field:`Qty (${size})`,toValue:String(u.after)
+      }});
+    }
     const result={entityId:String(p.orderId),after};
     const finished=await tx.mcpPendingChange.updateMany({
       where:{id,status:"executing",grantId:principal.grantId,portalUserId:principal.portalUserId},
@@ -61,7 +72,7 @@ export async function executeApprovedOrderAmendment(db,id,principal,shop) {
     if(finished.count!==1) throw new Error("Order amendment outcome persistence lost");
     await tx.mcpAuditLog.create({data:{
       grantId:principal.grantId,clientId:principal.clientId,portalUserId:principal.portalUserId,
-      actorName:`ChatGPT (approved by ${principal.portalUserName || principal.portalUserId})`,
+      actorName,
       tool:"confirm_change",kind:"amend_quantities",changeId:id,entityType:"supplier_order",
       entityId:result.entityId,outcome:"applied",input:p,before:change.before,after
     }});

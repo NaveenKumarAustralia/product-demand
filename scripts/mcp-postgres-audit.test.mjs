@@ -563,6 +563,8 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     }});
     const orderRead=()=>db.supplierOrder.findUniqueOrThrow({where:{id:order.id},include:{lines:{orderBy:{id:"asc"}}}});
     const orderBefore=await orderRead();
+    const orderActivity=()=>db.activityLog.findMany({where:{entity:"Restock Order",entityId:String(order.id)},orderBy:{id:"asc"}});
+    const activityBefore=await orderActivity();
     const changes=[{size:"S/M",add:5},{size:"L",setTo:20}];
     const amendPlan=await previewApprovedOrderAmendment(db,shop,order.id,changes);
     assert.equal(amendPlan.totalAfter,45);
@@ -580,10 +582,10 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await runAmend(),null);
     assert.deepEqual(await orderRead(),orderBefore);
     assert.equal(await recordStoredApproval(db,amend.id,ownerId,approvalPreviewDigest(amend)),true);
-    // Inject a failure AFTER real SQL update of the second size, or AFTER audit.
-    // The transaction must undo the first size, second size, totals and consent.
-    for(const mode of ["line","audit"]){
-      let count=0;
+    // Inject failures AFTER a real second size, second portal activity or audit write.
+    // Roll back every quantity, both histories, outcome and consent.
+    for(const mode of ["line","activity","audit"]){
+      let count=0, activityCount=0;
       const failAmend={$transaction:(fn,opts)=>db.$transaction(tx=>fn({
         $queryRaw:tx.$queryRaw.bind(tx),portalSetting:tx.portalSetting,
         mcpPendingChange:tx.mcpPendingChange,mcpHumanApproval:tx.mcpHumanApproval,
@@ -591,6 +593,11 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
         orderLine:{updateMany:async args=>{
           const result=await tx.orderLine.updateMany(args);
           if(++count===2 && mode==="line") throw new Error("injected amendment line failure");
+          return result;
+        }},
+        activityLog:{create:async args=>{
+          const result=await tx.activityLog.create(args);
+          if(++activityCount===2 && mode==="activity") throw new Error("injected amendment activity failure");
           return result;
         }},
         mcpAuditLog:{create:async args=>{
@@ -604,6 +611,7 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:amend.id}}),amend);
       assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:amend.id}})).consumedAt,null);
       assert.equal(await db.mcpAuditLog.count({where:{changeId:amend.id}}),0);
+      assert.deepEqual(await orderActivity(),activityBefore);
     }
     const amended=await runAmend();
     assert.equal(amended.after.totalQty,45);
@@ -614,6 +622,15 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await runAmend(),null);
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:amend.id}})).consumedAt);
     assert.equal(await db.mcpAuditLog.count({where:{changeId:amend.id,outcome:"applied"}}),1);
+    const activityAfter=await orderActivity();
+    assert.deepEqual(activityAfter.slice(0,activityBefore.length),activityBefore);
+    assert.deepEqual(activityAfter.slice(activityBefore.length).map(({id,createdAt,...row})=>row),
+      [{field:"Qty (S/M)",toValue:"15"},{field:"Qty (L)",toValue:"20"}].map(row=>({
+        ...row,userName:`ChatGPT (approved by ${amendPrincipal.portalUserName || amendPrincipal.portalUserId})`,
+        action:"Updated",entity:"Restock Order",entityId:String(order.id),entityName:order.productTitle
+      })));
+    assert.equal(await runAmend(),null);
+    assert.deepEqual(await orderActivity(),activityAfter);
     // Fresh previews after success; stale changes must preserve external edits.
     for(const mode of ["quantity","shipment","cut"]){
       const fresh=await previewApprovedOrderAmendment(db,shop,order.id,[{size:"XL",add:5}]);
@@ -636,6 +653,7 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       assert.deepEqual(await orderRead(),external);
       assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:row.id}})).consumedAt,null);
       assert.equal(await db.mcpAuditLog.count({where:{changeId:row.id}}),0);
+      assert.deepEqual(await orderActivity(),activityAfter);
       if(mode==="shipment") await db.supplierOrder.update({where:{id:order.id},data:{supplierStatus:"on_order"}});
     }
     const replay = await root("ci-lifecycle-replay");
