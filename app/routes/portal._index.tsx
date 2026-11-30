@@ -1626,6 +1626,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const form = await request.formData();
   const intent = String(form.get("intent"));
   if (internalMcpRequests.has(request)) {
+    if (intent === "mcp_costing_report") return Response.json(await buildCostingReport(String(form.get("from") ?? ""), String(form.get("to") ?? "")));
     if (intent === "mcp_list_fabric_order_sheets") return Response.json(await readFabricOrderSheets());
     const gid = String(form.get("gid") ?? "");
     const name = String(form.get("name") ?? "");
@@ -9235,6 +9236,97 @@ function normalizeProductInfo(value: unknown): ProductInfo {
   return categories.length
     ? { gridColumns, categories, titleStyleOverrides, titleFabricOverrides, titlePriceOverrides }
     : { ...structuredClone(DEFAULT_PRODUCT_INFO), titleStyleOverrides, titleFabricOverrides, titlePriceOverrides };
+}
+
+// ── Costing report (for Aisling Equation's real profit) ─────────────────────
+// For every shipment (packing list, hidden ones included) whose date falls in
+// [from, to], works out each line's price to Karma East and Aisling's
+// variable cost per piece with the SAME formula the packing list page shows:
+//   price    = manual Price ₹ on the line, else the auto cost (title override
+//              or style + fabric formula, rounded to ₹10)
+//   variable = fabric (meters × rate + 5% wastage) + stitching + zip/buttons
+//              + lining/trim   (what the factory actually pays per piece)
+// Lines whose variable cost can't be worked out are listed under `missing`
+// with the reason, so the gaps can be filled in Product Information / Fabric.
+// Bags, pouches, scarves and jewellery are not garments: Aisling doesn't count
+// them in its piece quantity, so the report keeps them apart.
+const NON_GARMENT_RE = /\b(bags?|pouch(es)?|pauch(es)?|scarf|scarfs|scarves|earrings?|jewell?e?ry|necklaces?|bracelets?|scrunchies?|hair ?clips?)\b/i;
+async function buildCostingReport(from: string, to: string) {
+  const isDate = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
+  if (!isDate(from) || !isDate(to)) return { ok: false, error: "from and to must be YYYY-MM-DD" };
+  const start = new Date(`${from}T00:00:00Z`);
+  const end = new Date(`${to}T23:59:59Z`);
+  const productInfo = await loadProductInfoForAction();
+  const manualFabricSheets = await loadManualFabricSheetsForAction();
+  const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(manualFabricSheets)));
+  const lists = await prisma.packingList.findMany({
+    where: { OR: [
+      { shipmentDate: { gte: start, lte: end } },
+      { shipmentDate: null, expectedLeaveFactoryDate: { gte: start, lte: end } },
+    ] },
+    orderBy: [{ shipmentDate: "asc" }, { id: "asc" }],
+    select: { id: true, title: true, invoiceNumber: true, shipmentDate: true, expectedLeaveFactoryDate: true, status: true, hiddenAt: true,
+      lines: { select: { productTitle: true, qtys: true, priceRupees: true, isCustom: true } } },
+  });
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const totals = { pieces: 0, pricedPieces: 0, costedPieces: 0, sales: 0, variable: 0, salesOfCosted: 0, garmentPieces: 0, otherPieces: 0, otherSales: 0 };
+  const missing = new Map<string, { title: string; pieces: number; reason: string }>();
+  const shipments = lists.map((list) => {
+    const t = { pieces: 0, pricedPieces: 0, costedPieces: 0, sales: 0, variable: 0, salesOfCosted: 0, garmentPieces: 0, otherPieces: 0, otherSales: 0 };
+    for (const line of list.lines) {
+      const qtys = (line.qtys && typeof line.qtys === "object" && !Array.isArray(line.qtys)) ? line.qtys as Record<string, unknown> : {};
+      const pieces = Object.values(qtys).reduce<number>((a, v) => a + (Number.isFinite(Number(v)) ? Number(v) : 0), 0);
+      if (!(pieces > 0)) continue;
+      t.pieces += pieces;
+      const title = line.productTitle;
+      const price = (line.priceRupees ?? 0) > 0 ? Number(line.priceRupees) : lookup.costForTitle(title);
+      if (NON_GARMENT_RE.test(title)) {
+        // Not a garment: counted apart, never in the variable-cost share or the missing list.
+        t.otherPieces += pieces;
+        if (price > 0) { t.pricedPieces += pieces; t.sales += price * pieces; t.otherSales += price * pieces; }
+        continue;
+      }
+      t.garmentPieces += pieces;
+      const b = lookup.fabricBreakdownForTitle(title);
+      const variable = b ? b.fabricCost + b.stitching + b.zipButtons + b.liningTrim : 0;
+      if (price > 0) { t.pricedPieces += pieces; t.sales += price * pieces; }
+      if (variable > 0 && price > 0) { t.costedPieces += pieces; t.variable += variable * pieces; t.salesOfCosted += price * pieces; }
+      else {
+        const key = title.trim().toLowerCase();
+        const reason = price > 0 && !(variable > 0)
+          ? "Has a price but no fabric/stitching breakdown (manual price, or style/fabric not resolved)"
+          : (lookup.blockerForTitle(title).detail || "No price could be worked out");
+        const m = missing.get(key) ?? { title, pieces: 0, reason };
+        m.pieces += pieces;
+        missing.set(key, m);
+      }
+    }
+    for (const k of Object.keys(totals) as (keyof typeof totals)[]) totals[k] += t[k];
+    return {
+      id: list.id, title: list.title, invoice: list.invoiceNumber, status: list.status, hidden: !!list.hiddenAt,
+      date: (list.shipmentDate ?? list.expectedLeaveFactoryDate)?.toISOString().slice(0, 10) ?? null,
+      pieces: t.pieces, garment_pieces: t.garmentPieces, non_garment_pieces: t.otherPieces,
+      priced_pieces: t.pricedPieces, costed_pieces: t.costedPieces,
+      sales_rupees: round2(t.sales), non_garment_sales_rupees: round2(t.otherSales), variable_rupees: round2(t.variable),
+    };
+  });
+  // Share of the sale price that is variable cost, measured on lines where both are known.
+  const variableShare = totals.salesOfCosted > 0 ? totals.variable / totals.salesOfCosted : null;
+  return {
+    ok: true, from, to,
+    pieces: totals.pieces,
+    garment_pieces: totals.garmentPieces,
+    non_garment_pieces: totals.otherPieces,
+    non_garment_sales_rupees: round2(totals.otherSales),
+    priced_pieces: totals.pricedPieces,
+    costed_pieces: totals.costedPieces,
+    sales_rupees: round2(totals.sales),
+    variable_rupees_on_costed: round2(totals.variable),
+    sales_rupees_on_costed: round2(totals.salesOfCosted),
+    variable_share: variableShare == null ? null : Math.round(variableShare * 10000) / 10000,
+    shipments,
+    missing: Array.from(missing.values()).sort((a, b) => b.pieces - a.pieces),
+  };
 }
 
 async function loadProductInfoForAction() {

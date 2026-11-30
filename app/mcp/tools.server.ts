@@ -26,7 +26,7 @@ import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
 import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
-import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
+import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
 import {
   appendNote,
   compactForModel,
@@ -713,6 +713,19 @@ const readTools: ToolDef[] = [
       });
       if (!list) throw new ToolInputError(`Shipment ${id} not found`);
       return { structured: compactForModel(list) };
+    },
+  },
+  {
+    name: "costing_report",
+    title: "Costing report",
+    description: "For shipments dated between from and to (YYYY-MM-DD): pieces, sales to Karma East (₹) and Aisling's variable cost (fabric + 5% wastage + stitching + zip/buttons + lining/trim), worked out with the same formula as the packing list page, plus the products whose cost can't be worked out and why.",
+    inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"], additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const from = String(args.from ?? ""), to = String(args.to ?? "");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) throw new ToolInputError("from and to must be YYYY-MM-DD");
+      return { structured: await readCostingReport(from, to) as Record<string, unknown> };
     },
   },
   {

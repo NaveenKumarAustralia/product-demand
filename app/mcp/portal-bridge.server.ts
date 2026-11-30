@@ -88,6 +88,18 @@ export async function readFabric(params: { title?: string; pending?: boolean }):
   return res instanceof Response ? res.json() : res;
 }
 
+/** Costing report (price vs Aisling's variable cost) for shipments dated from..to. */
+export async function readCostingReport(from: string, to: string): Promise<unknown> {
+  const request = new Request("http://portal.internal/portal", {
+    method: "POST",
+    body: new URLSearchParams({ intent: "mcp_costing_report", from, to }),
+  });
+  internalMcpRequests.add(request);
+  const response = await portalAction({ request, params: {}, context: {} } as Parameters<typeof portalAction>[0]);
+  if (!(response instanceof Response) || !response.ok) throw new Error("The costing report failed");
+  return response.json();
+}
+
 async function callFabricOrderAction(intent: string, fields: Record<string, string> = {}) {
   const request = new Request("http://portal.internal/portal", {
     method: "POST",
