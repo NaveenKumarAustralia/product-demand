@@ -9216,6 +9216,9 @@ function normalizeProductInfo(value: unknown): ProductInfo {
 //              + lining/trim   (what the factory actually pays per piece)
 // Lines whose variable cost can't be worked out are listed under `missing`
 // with the reason, so the gaps can be filled in Product Information / Fabric.
+// Bags, pouches, scarves and jewellery are not garments: Aisling doesn't count
+// them in its piece quantity, so the report keeps them apart.
+const NON_GARMENT_RE = /\b(bags?|pouch(es)?|pauch(es)?|scarf|scarfs|scarves|earrings?|jewell?e?ry|necklaces?|bracelets?|scrunchies?|hair ?clips?)\b/i;
 async function buildCostingReport(from: string, to: string) {
   const isDate = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
   if (!isDate(from) || !isDate(to)) return { ok: false, error: "from and to must be YYYY-MM-DD" };
@@ -9234,10 +9237,10 @@ async function buildCostingReport(from: string, to: string) {
       lines: { select: { productTitle: true, qtys: true, priceRupees: true, isCustom: true } } },
   });
   const round2 = (n: number) => Math.round(n * 100) / 100;
-  const totals = { pieces: 0, pricedPieces: 0, costedPieces: 0, sales: 0, variable: 0, salesOfCosted: 0 };
+  const totals = { pieces: 0, pricedPieces: 0, costedPieces: 0, sales: 0, variable: 0, salesOfCosted: 0, garmentPieces: 0, otherPieces: 0, otherSales: 0 };
   const missing = new Map<string, { title: string; pieces: number; reason: string }>();
   const shipments = lists.map((list) => {
-    const t = { pieces: 0, pricedPieces: 0, costedPieces: 0, sales: 0, variable: 0, salesOfCosted: 0 };
+    const t = { pieces: 0, pricedPieces: 0, costedPieces: 0, sales: 0, variable: 0, salesOfCosted: 0, garmentPieces: 0, otherPieces: 0, otherSales: 0 };
     for (const line of list.lines) {
       const qtys = (line.qtys && typeof line.qtys === "object" && !Array.isArray(line.qtys)) ? line.qtys as Record<string, unknown> : {};
       const pieces = Object.values(qtys).reduce<number>((a, v) => a + (Number.isFinite(Number(v)) ? Number(v) : 0), 0);
@@ -9245,6 +9248,13 @@ async function buildCostingReport(from: string, to: string) {
       t.pieces += pieces;
       const title = line.productTitle;
       const price = (line.priceRupees ?? 0) > 0 ? Number(line.priceRupees) : lookup.costForTitle(title);
+      if (NON_GARMENT_RE.test(title)) {
+        // Not a garment: counted apart, never in the variable-cost share or the missing list.
+        t.otherPieces += pieces;
+        if (price > 0) { t.pricedPieces += pieces; t.sales += price * pieces; t.otherSales += price * pieces; }
+        continue;
+      }
+      t.garmentPieces += pieces;
       const b = lookup.fabricBreakdownForTitle(title);
       const variable = b ? b.fabricCost + b.stitching + b.zipButtons + b.liningTrim : 0;
       if (price > 0) { t.pricedPieces += pieces; t.sales += price * pieces; }
@@ -9263,8 +9273,9 @@ async function buildCostingReport(from: string, to: string) {
     return {
       id: list.id, title: list.title, invoice: list.invoiceNumber, status: list.status, hidden: !!list.hiddenAt,
       date: (list.shipmentDate ?? list.expectedLeaveFactoryDate)?.toISOString().slice(0, 10) ?? null,
-      pieces: t.pieces, priced_pieces: t.pricedPieces, costed_pieces: t.costedPieces,
-      sales_rupees: round2(t.sales), variable_rupees: round2(t.variable),
+      pieces: t.pieces, garment_pieces: t.garmentPieces, non_garment_pieces: t.otherPieces,
+      priced_pieces: t.pricedPieces, costed_pieces: t.costedPieces,
+      sales_rupees: round2(t.sales), non_garment_sales_rupees: round2(t.otherSales), variable_rupees: round2(t.variable),
     };
   });
   // Share of the sale price that is variable cost, measured on lines where both are known.
@@ -9272,6 +9283,9 @@ async function buildCostingReport(from: string, to: string) {
   return {
     ok: true, from, to,
     pieces: totals.pieces,
+    garment_pieces: totals.garmentPieces,
+    non_garment_pieces: totals.otherPieces,
+    non_garment_sales_rupees: round2(totals.otherSales),
     priced_pieces: totals.pricedPieces,
     costed_pieces: totals.costedPieces,
     sales_rupees: round2(totals.sales),
