@@ -98,6 +98,24 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       { id: "ci-other-staff", name: "Other Recipient", role: "user", active: true, passwordHash }
     ];
     await db.portalSetting.create({ data: { key: userKey, value: users } });
+    // Real built portal action: a signed-out request cannot delete a sample.
+    // Only disposable synthetic rows; never call a production URL.
+    const sample = await db.sample.create({ data: { name: "Synthetic sample", iterations: { create: { version: 1 } } } });
+    const sampleForm = () => new URLSearchParams({ intent: "delete_sample", sampleId: String(sample.id) });
+    await post("/portal", sampleForm());
+    assert.equal(await db.sample.count({ where: { id: sample.id } }), 1, "signed-out deletion denied");
+    assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 1);
+    const signedIn = await post("/portal", new URLSearchParams({ intent: "portal_login", username: "Synthetic Admin", password }));
+    assert.equal(signedIn.status, 303);
+    const portalCookie = signedIn.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(portalCookie);
+    await handle(new Request(origin + "/portal", { method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie },
+      body: sampleForm()
+    }));
+    assert.equal(await db.sample.count({ where: { id: sample.id } }), 0, "existing signed-in workflow preserved");
+    assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 0);
+
     assert.equal((await rpc("tools/list", {}, null)).status, 401);
     await connect("Synthetic Staff", password);
     assert.equal(await db.mcpOAuthToken.count(), 0);

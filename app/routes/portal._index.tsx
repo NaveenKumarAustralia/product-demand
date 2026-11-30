@@ -1745,17 +1745,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return null;
   }
 
-  // Sample delete: move before auth guard and use raw SQL to avoid Prisma
-  // column introspection failing when migration 000002 hasn't applied yet
+  if (!currentUser) return null;
+
+  // Preserve the existing raw SQL compatibility path, but require the portal
+  // user guard and make both deletions atomic. Session integrity is a separate audit item.
   if (intent === "delete_sample") {
     const sampleId = Number(form.get("sampleId"));
-    if (!sampleId) return null;
-    await prisma.$executeRaw`DELETE FROM "SampleIteration" WHERE "sampleId" = ${sampleId}`;
-    await prisma.$executeRaw`DELETE FROM "Sample" WHERE "id" = ${sampleId}`;
+    if (!Number.isSafeInteger(sampleId) || sampleId <= 0) return null;
+    await prisma.$transaction([
+      prisma.$executeRaw`DELETE FROM "SampleIteration" WHERE "sampleId" = ${sampleId}`,
+      prisma.$executeRaw`DELETE FROM "Sample" WHERE "id" = ${sampleId}`,
+    ]);
     return null;
   }
-
-  if (!currentUser) return null;
 
   if (intent === "create_packing_list") {
     const title = String(form.get("title") ?? "").trim() || `Shipment ${formatPortalDate(new Date())}`;
