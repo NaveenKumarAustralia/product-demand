@@ -1,5 +1,6 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
 import bcrypt from "bcryptjs";
+import { publicPortalUser } from "../mcp/portal-user-public";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -1494,9 +1495,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     packingSearchLineId,
     productResults,
     restockProductResults,
-    users: usersWithSeed,
-    currentUser,
-    activeUsers,
+    users: usersWithSeed.map(publicPortalUser),
+    currentUser: currentUser ? publicPortalUser(currentUser) : null,
+    activeUsers: activeUsers.map(publicPortalUser),
     messages,
     allNotes,
     messageOrderId,
@@ -8304,7 +8305,7 @@ type PortalUser = {
   id: string;
   name: string;
   username: string;
-  passwordHash: string;
+  passwordHash?: string; // Server-side stored users only; omitted from browser DTOs.
   role: PortalUserRole;
   admin: boolean; // derived: true for superadmin/admin
   active: boolean;
