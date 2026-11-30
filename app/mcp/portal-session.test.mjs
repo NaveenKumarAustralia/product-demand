@@ -197,3 +197,19 @@ test('browser mutation origin and dedicated secret must be valid', () => {
   assert.equal(isPortalSessionKeyConfigured(key), true);
   for (const bad of [undefined, '', 'z'.repeat(64), 'a'.repeat(63)]) assert.equal(isPortalSessionKeyConfigured(bad), false);
 });
+
+import { canReadPortalPage, canReadPortalThreadPage } from './portal-session.server.mjs';
+test('auxiliary page policy requires explicit current page grants, never stored admin flags', () => {
+  const staff = { active: true, role: 'admin', admin: true, pageAccess: { fabric: true, collections: false, restock: true, samples: false, preorders: false } };
+  assert.equal(canReadPortalThreadPage(staff, 'fabric_row', 'notes'), true);
+  assert.equal(canReadPortalThreadPage(staff, 'collection_row', 'notes'), false);
+  assert.equal(canReadPortalThreadPage(staff, 'supplier_order', 'notes'), true);
+  assert.equal(canReadPortalThreadPage(staff, 'supplier_order', 'sample_notes'), false);
+  assert.equal(canReadPortalThreadPage(staff, 'unmapped', 'notes'), false);
+  assert.equal(canReadPortalPage(staff, 'preorders'), false);
+  assert.equal(canReadPortalPage({ ...staff, pageAccess: { preorders: true } }, 'preorders'), true);
+  assert.equal(canReadPortalPage({ ...staff, pageAccess: { preorders: 'true' } }, 'preorders'), false);
+  assert.equal(canReadPortalPage({ ...staff, role: 'superadmin' }, 'preorders'), true);
+  assert.equal(canReadPortalPage({ ...staff, active: false }, 'fabric'), false);
+  assert.equal(canReadPortalPage(null, 'fabric'), false);
+});

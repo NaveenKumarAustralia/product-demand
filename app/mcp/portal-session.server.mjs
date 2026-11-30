@@ -226,3 +226,19 @@ export function isSameOriginPortalMutation(request) {
     return typeof origin === 'string' && origin !== 'null' && origin === new URL(request.url).origin;
   } catch { return false; }
 }
+
+// Page checks mirror the portal menu: admin is not an implicit page grant.
+export function canReadPortalPage(identity, page) {
+  return !!identity && identity.active === true && (identity.role === 'superadmin' || identity.pageAccess?.[page] === true);
+}
+// Only mapped thread types may be read; unknown types fail closed. The
+// legacy sample-note field is stored as a supplier_order message.
+export function canReadPortalThreadPage(identity, entityType, field) {
+  if (entityType === 'supplier_order') {
+    if (field === 'sample_notes') return canReadPortalPage(identity, 'samples');
+    return canReadPortalPage(identity, 'restock');
+  }
+  if (entityType === 'collection_row') return canReadPortalPage(identity, 'collections');
+  if (entityType === 'fabric_row') return canReadPortalPage(identity, 'fabric');
+  return false;
+}

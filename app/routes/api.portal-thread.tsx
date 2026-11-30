@@ -1,30 +1,9 @@
-import type { LoaderFunctionArgs } from "react-router";
+import type { LoaderFunctionArgs, ActionFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
+import { readPortalRequestIdentity, canReadPortalThreadPage, isSameOriginPortalMutation } from "../mcp/portal-session.server.mjs";
 
 // Threads a user has marked "handled". Single settings row: { [threadKey]: {by, at} }.
 export const THREADS_RESOLVED_KEY = "portal-threads-resolved-v1";
-
-const PORTAL_USER_COOKIE = "portal_user_id";
-function getCookieValue(request: Request, name: string): string | null {
-  const cookie = request.headers.get("cookie") ?? "";
-  for (const part of cookie.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return rest.join("=");
-  }
-  return null;
-}
-async function currentUserIdFor(request: Request): Promise<string | null> {
-  const userId = decodeURIComponent(getCookieValue(request, PORTAL_USER_COOKIE) ?? "");
-  if (!userId) return null;
-  const setting = await prisma.portalSetting.findUnique({
-    where: { key: PORTAL_USERS_KEY },
-    select: { value: true },
-  });
-  const users = normalizePortalMessageUsers(setting?.value);
-  const found = users.find((u) => u.id === userId && u.active !== false);
-  return found?.id ?? null;
-}
 
 // Returns the full thread for a cell — top-level mention + every
 // reply — ordered chronologically. The thread side panel calls this
@@ -32,11 +11,15 @@ async function currentUserIdFor(request: Request): Promise<string | null> {
 //
 // Query params:
 //   thread (required): "<entityType>:<entityId>:<entityKey>:<field>"
-//   markRead=1: also mark every unread message in this thread for
-//     the current user as read.
+// POST (same origin): return the thread and mark only the authenticated user’s copies read.
+// GET is read-only.
 //
 // Response: { messages: PortalMessage[] }
-export const loader = async ({ request }: LoaderFunctionArgs) => {
+async function readThread(request: Request, markRead: boolean) {
+  const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
+  if (!identity) return new Response("Unauthorized", { status: 401, headers: { "Cache-Control": "no-store" } });
+  if (markRead && !isSameOriginPortalMutation(request)) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+  const currentUserId = identity.id;
   const url = new URL(request.url);
   const thread = url.searchParams.get("thread")?.trim();
   if (!thread) return Response.json({ messages: [] });
@@ -45,7 +28,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const [entityType, entityIdRaw, entityKey, ...fieldParts] = parts;
   const field = fieldParts.join(":");
   const entityId = Number(entityIdRaw);
-  if (!entityType || !field || !Number.isFinite(entityId)) return Response.json({ messages: [] });
+  if (!entityType || !field || !Number.isSafeInteger(entityId) || entityId < 0) return new Response("Invalid thread", { status: 400, headers: { "Cache-Control": "no-store" } });
+  if (!canReadPortalThreadPage(identity, entityType, field)) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
 
   const where = {
     entityType,
@@ -53,7 +37,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     entityKey: entityKey ? entityKey : null,
     field,
   };
-  const currentUserId = await currentUserIdFor(request).catch(() => null);
   const rawMessages = await prisma.portalMessage.findMany({
     where,
     orderBy: { createdAt: "asc" },
@@ -99,12 +82,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     if (r) { resolved = true; resolvedBy = r.by ?? null; resolvedAt = r.at ?? null; }
   } catch { /* best-effort */ }
 
-  if (url.searchParams.get("markRead") === "1" && currentUserId) {
+  if (markRead) {
     await prisma.portalMessage.updateMany({
       where: { ...where, userId: currentUserId, readAt: null },
       data: { readAt: new Date() },
     });
   }
 
-  return Response.json({ messages, resolved, resolvedBy, resolvedAt });
-};
+  return Response.json({ messages, resolved, resolvedBy, resolvedAt }, { headers: { "Cache-Control": "no-store" } });
+}
+export const loader = ({ request }: LoaderFunctionArgs) => readThread(request, false);
+export const action = ({ request }: ActionFunctionArgs) => request.method === "POST"
+  ? readThread(request, true)
+  : new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST", "Cache-Control": "no-store" } });

@@ -15492,7 +15492,7 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
     setOptimisticReplies([]);
     setEditingOriginal(false);
     setResolveFor(null);
-    threadFetcher.load(`/api/portal-thread?thread=${encodeURIComponent(threadKey)}&markRead=1`);
+    threadFetcher.submit({}, { method: "post", action: `/api/portal-thread?thread=${encodeURIComponent(threadKey)}` });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadKey]);
   // Refetch / close drawer after the original-note action completes.

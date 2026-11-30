@@ -1,27 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
-
-const PORTAL_USER_COOKIE = "portal_user_id";
-function getCookieValue(request: Request, name: string): string | null {
-  const cookie = request.headers.get("cookie") ?? "";
-  for (const part of cookie.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return rest.join("=");
-  }
-  return null;
-}
-async function currentUserIdFor(request: Request): Promise<string | null> {
-  const userId = decodeURIComponent(getCookieValue(request, PORTAL_USER_COOKIE) ?? "");
-  if (!userId) return null;
-  const setting = await prisma.portalSetting.findUnique({
-    where: { key: PORTAL_USERS_KEY },
-    select: { value: true },
-  });
-  const users = normalizePortalMessageUsers(setting?.value);
-  const found = users.find((u) => u.id === userId && u.active !== false);
-  return found?.id ?? null;
-}
+import { readPortalRequestIdentity, canReadPortalThreadPage } from "../mcp/portal-session.server.mjs";
 
 // Returns total + per-user-unread message counts grouped by thread
 // key for a given entityType (and optionally entityId). Used by the
@@ -34,14 +13,19 @@ async function currentUserIdFor(request: Request): Promise<string | null> {
 // Response: { counts: Array<{ key, total, unread }> }
 // key = `<entityType>:<orderId>:<entityKey || "">:<field>`
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
+  if (!identity) return new Response("Unauthorized", { status: 401, headers: { "Cache-Control": "no-store" } });
   const url = new URL(request.url);
   const entityType = url.searchParams.get("entityType")?.trim();
-  if (!entityType) return Response.json({ counts: [] });
+  if (!entityType) return Response.json({ counts: [] }, { headers: { "Cache-Control": "no-store" } });
+  if (!canReadPortalThreadPage(identity, entityType)) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
   const entityIdRaw = url.searchParams.get("entityId");
   const entityId = entityIdRaw ? Number(entityIdRaw) : null;
 
   const where: Record<string, unknown> = { entityType };
-  if (Number.isFinite(entityId)) where.orderId = entityId;
+  if (entityType === "supplier_order" && !canReadPortalThreadPage(identity, entityType, "sample_notes")) where.field = { not: "sample_notes" };
+  if (entityIdRaw !== null && (!Number.isSafeInteger(entityId) || Number(entityId) < 0 || !entityIdRaw.trim())) return new Response("Invalid entity", { status: 400, headers: { "Cache-Control": "no-store" } });
+  if (entityId !== null) where.orderId = entityId;
 
   const totals = await prisma.portalMessage.groupBy({
     by: ["orderId", "entityKey", "field"],
@@ -52,7 +36,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // Pull the current user's unread tally per group so the badge can
   // show "3 / 5" (3 unread of 5 total) inline.
   let unreadMap = new Map<string, number>();
-  const currentUserId = await currentUserIdFor(request).catch(() => null);
+  const currentUserId = identity.id;
   if (currentUserId) {
     const unread = await prisma.portalMessage.groupBy({
       by: ["orderId", "entityKey", "field"],
@@ -70,5 +54,5 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       unread: unreadMap.get(localKey) ?? 0,
     };
   });
-  return Response.json({ counts });
+  return Response.json({ counts }, { headers: { "Cache-Control": "no-store" } });
 };
