@@ -14,6 +14,7 @@ import { commitFabricSnapshot } from "../app/mcp/fabric-snapshot-store.js";
 import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSAGE_SHEETS_KEY, executeApprovedFabricMessage } from "../app/mcp/fabric-staff-message-store.js";
 
 import { previewApprovedReply, executeApprovedReply } from "../app/mcp/staff-reply-store.js";
+import { previewApprovedOrderAmendment, executeApprovedOrderAmendment } from "../app/mcp/order-amendment-store.js";
 
 const localUrl = "postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=public";
 if (process.env.CI !== "true" || process.env.MCP_DISPOSABLE_DB !== "yes" || process.env.DATABASE_URL !== localUrl) {
@@ -548,6 +549,95 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await db.portalMessage.count(),countAfterEdit);
     assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:staleRecipients.id}})).consumedAt,null);
     await db.portalSetting.update({where:{key:staffKey},data:{value:[...staff,owner]}});
+    // Synthetic, pre-cut order amendment only. No portal runtime caller yet.
+    const amendToken=await root("ci-order-amend");
+    const amendPrincipal=principalFor(amendToken);
+    const shop="ci-order-shop";
+    const order=await db.supplierOrder.create({data:{
+      shop,supplier:"Karma East",productId:"ci-product",productTitle:"Synthetic order",
+      totalQty:30,lines:{create:[
+        {variantId:"ci-small",variantTitle:"S-M",sku:"KEEP-S",barcode:"KEEP-B",costPrice:3.5,qtyOrdered:10},
+        {variantId:"ci-large",variantTitle:"L",sku:"KEEP-L",costPrice:4,qtyOrdered:10},
+        {variantId:"ci-xl",variantTitle:"XL",sku:"KEEP-XL",qtyOrdered:10}
+      ]}
+    }});
+    const orderRead=()=>db.supplierOrder.findUniqueOrThrow({where:{id:order.id},include:{lines:{orderBy:{id:"asc"}}}});
+    const orderBefore=await orderRead();
+    const changes=[{size:"S/M",add:5},{size:"L",setTo:20}];
+    const amendPlan=await previewApprovedOrderAmendment(db,shop,order.id,changes);
+    assert.equal(amendPlan.totalAfter,45);
+    assert.deepEqual(await orderRead(),orderBefore);
+    await assert.rejects(previewApprovedOrderAmendment(db,"other-shop",order.id,changes),/authorized shop/);
+    async function amendmentFixture(suffix){
+      return db.mcpPendingChange.create({data:{
+        id:"ci-order-amend-"+suffix,grantId:amendToken.grantId,portalUserId:amendToken.portalUserId,
+        kind:"amend_quantities",payload:{orderId:order.id,changes,updates:amendPlan.updates,totalAfter:amendPlan.totalAfter},
+        before:amendPlan.before,summary:"Synthetic order amendment",expiresAt:new Date(Date.now()+120000)
+      }});
+    }
+    const amend=await amendmentFixture("good");
+    const runAmend=(client=db)=>executeApprovedOrderAmendment(client,amend.id,amendPrincipal,shop);
+    assert.equal(await runAmend(),null);
+    assert.deepEqual(await orderRead(),orderBefore);
+    assert.equal(await recordStoredApproval(db,amend.id,ownerId,approvalPreviewDigest(amend)),true);
+    // Inject a failure AFTER real SQL update of the second size, or AFTER audit.
+    // The transaction must undo the first size, second size, totals and consent.
+    for(const mode of ["line","audit"]){
+      let count=0;
+      const failAmend={$transaction:(fn,opts)=>db.$transaction(tx=>fn({
+        $queryRaw:tx.$queryRaw.bind(tx),portalSetting:tx.portalSetting,
+        mcpPendingChange:tx.mcpPendingChange,mcpHumanApproval:tx.mcpHumanApproval,
+        supplierOrder:tx.supplierOrder,productionCutRecord:tx.productionCutRecord,
+        orderLine:{updateMany:async args=>{
+          const result=await tx.orderLine.updateMany(args);
+          if(++count===2 && mode==="line") throw new Error("injected amendment line failure");
+          return result;
+        }},
+        mcpAuditLog:{create:async args=>{
+          const result=await tx.mcpAuditLog.create(args);
+          if(mode==="audit") throw new Error("injected amendment audit failure");
+          return result;
+        }}
+      }),opts)};
+      await assert.rejects(runAmend(failAmend),/injected amendment/);
+      assert.deepEqual(await orderRead(),orderBefore);
+      assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:amend.id}}),amend);
+      assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:amend.id}})).consumedAt,null);
+      assert.equal(await db.mcpAuditLog.count({where:{changeId:amend.id}}),0);
+    }
+    const amended=await runAmend();
+    assert.equal(amended.after.totalQty,45);
+    const changedOrder=await orderRead();
+    assert.deepEqual(changedOrder.lines.map(l=>l.qtyOrdered),[15,20,10]);
+    assert.deepEqual(changedOrder.lines.map(({qtyOrdered,...l})=>l),orderBefore.lines.map(({qtyOrdered,...l})=>l));
+    assert.equal(await db.productionCutRecord.count({where:{supplierOrderId:order.id}}),0);
+    assert.equal(await runAmend(),null);
+    assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:amend.id}})).consumedAt);
+    assert.equal(await db.mcpAuditLog.count({where:{changeId:amend.id,outcome:"applied"}}),1);
+    // Fresh previews after success; stale changes must preserve external edits.
+    for(const mode of ["quantity","shipment","cut"]){
+      const fresh=await previewApprovedOrderAmendment(db,shop,order.id,[{size:"XL",add:5}]);
+      const row=await db.mcpPendingChange.create({data:{
+        id:"ci-order-amend-stale-"+mode,grantId:amendToken.grantId,portalUserId:amendToken.portalUserId,
+        kind:"amend_quantities",payload:{orderId:order.id,changes:[{size:"XL",add:5}],updates:fresh.updates,totalAfter:fresh.totalAfter},
+        before:fresh.before,summary:"Synthetic stale amendment",expiresAt:new Date(Date.now()+120000)
+      }});
+      assert.equal(await recordStoredApproval(db,row.id,ownerId,approvalPreviewDigest(row)),true);
+      if(mode==="quantity") await db.$transaction([
+        db.orderLine.update({where:{id:changedOrder.lines[0].id},data:{qtyOrdered:{increment:1}}}),
+        db.supplierOrder.update({where:{id:order.id},data:{totalQty:{increment:1}}})
+      ]);
+      if(mode==="shipment") await db.supplierOrder.update({where:{id:order.id},data:{supplierStatus:"in_shipment"}});
+      if(mode==="cut") await db.productionCutRecord.create({data:{
+        shop,supplierOrderId:order.id,productTitle:order.productTitle,qty:46,productionDate:new Date()
+      }});
+      const external=await orderRead();
+      await assert.rejects(executeApprovedOrderAmendment(db,row.id,amendPrincipal,shop),/changed since preview|manual amendment/);
+      assert.deepEqual(await orderRead(),external);
+      assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:row.id}})).consumedAt,null);
+      assert.equal(await db.mcpAuditLog.count({where:{changeId:row.id}}),0);
+      if(mode==="shipment") await db.supplierOrder.update({where:{id:order.id},data:{supplierStatus:"on_order"}});
+    }
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));
