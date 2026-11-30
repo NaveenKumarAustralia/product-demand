@@ -631,6 +631,81 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       })));
     assert.equal(await runAmend(),null);
     assert.deepEqual(await orderActivity(),activityAfter);
+    // Concurrent writer regression: the staff-side transaction holds the
+    // parent row while the connector begins its serializable transaction.
+    // This models a cooperative parent-first writer, not the current portal
+    // route (which still requires a separate integration fix).
+    for (const mode of ["quantity", "status"]) {
+      const concurrentOrder = await db.supplierOrder.create({data:{
+        shop,supplier:"Karma East",productId:"ci-concurrent-"+mode,
+        productTitle:"Synthetic concurrent "+mode,totalQty:20,
+        lines:{create:[
+          {variantId:"ci-concurrent-small-"+mode,variantTitle:"S",qtyOrdered:10},
+          {variantId:"ci-concurrent-large-"+mode,variantTitle:"L",qtyOrdered:10}
+        ]}
+      },include:{lines:{orderBy:{id:"asc"}}}});
+      const requested=[{size:"L",add:5}];
+      const preview=await previewApprovedOrderAmendment(db,shop,concurrentOrder.id,requested);
+      const pending=await db.mcpPendingChange.create({data:{
+        id:"ci-order-concurrent-"+mode,grantId:amendToken.grantId,portalUserId:amendToken.portalUserId,
+        kind:"amend_quantities",payload:{orderId:concurrentOrder.id,changes:requested,updates:preview.updates,totalAfter:preview.totalAfter},
+        before:preview.before,summary:"Synthetic concurrent amendment",expiresAt:new Date(Date.now()+120000)
+      }});
+      assert.equal(await recordStoredApproval(db,pending.id,ownerId,approvalPreviewDigest(pending)),true);
+      let staffReady,releaseStaff,connectorAtParent;
+      const ready=new Promise(resolve=>{staffReady=resolve;});
+      const release=new Promise(resolve=>{releaseStaff=resolve;});
+      const atParent=new Promise(resolve=>{connectorAtParent=resolve;});
+      const staffWrite=db.$transaction(async tx=>{
+        await tx.$queryRaw`SELECT "id" FROM "SupplierOrder" WHERE "id"=${concurrentOrder.id} FOR UPDATE`;
+        if(mode==="quantity"){
+          await tx.orderLine.update({where:{id:concurrentOrder.lines[0].id},data:{qtyOrdered:12}});
+          await tx.supplierOrder.update({where:{id:concurrentOrder.id},data:{totalQty:22}});
+        } else {
+          await tx.supplierOrder.update({where:{id:concurrentOrder.id},data:{supplierStatus:"in_shipment"}});
+        }
+        staffReady();
+        await release;
+      },{maxWait:10000,timeout:20000}).then(()=>({ok:true}),error=>({ok:false,error}));
+      let attempt;
+      try {
+        const start=await Promise.race([ready.then(()=>true),staffWrite.then(()=>false)]);
+        assert.equal(start,true,"staff transaction must acquire and hold parent lock");
+        const observed={$transaction:(fn,opts)=>db.$transaction(tx=>fn({
+          $queryRaw:(strings,...values)=>{
+            if(strings.join("").includes('FROM "SupplierOrder"')) connectorAtParent();
+            return tx.$queryRaw(strings,...values);
+          },
+          portalSetting:tx.portalSetting,mcpPendingChange:tx.mcpPendingChange,
+          mcpHumanApproval:tx.mcpHumanApproval,supplierOrder:tx.supplierOrder,
+          productionCutRecord:tx.productionCutRecord,orderLine:tx.orderLine,
+          activityLog:tx.activityLog,mcpAuditLog:tx.mcpAuditLog
+        }),opts)};
+        attempt=executeApprovedOrderAmendment(observed,pending.id,amendPrincipal,shop)
+          .then(value=>({ok:true,value}),error=>({ok:false,error}));
+        const reached=await Promise.race([atParent.then(()=>true),attempt.then(()=>false)]);
+        assert.equal(reached,true,"connector must reach parent lock while staff holds it");
+      } finally {
+        releaseStaff();
+        await staffWrite;
+        if(attempt) await attempt;
+      }
+      const staffResult=await staffWrite;
+      assert.equal(staffResult.ok,true,staffResult.error?.message);
+      const rejected=await attempt;
+      assert.equal(rejected.ok,false,"stale concurrent amendment must reject");
+      assert.ok(rejected.error?.code==="P2034" ||
+        /could not serialize access|changed since preview|manual amendment/i.test(rejected.error?.message??""),
+        rejected.error?.message);
+      const current=await db.supplierOrder.findUniqueOrThrow({where:{id:concurrentOrder.id},include:{lines:{orderBy:{id:"asc"}}}});
+      assert.equal(current.totalQty,mode==="quantity"?22:20);
+      assert.deepEqual(current.lines.map(l=>l.qtyOrdered),mode==="quantity"?[12,10]:[10,10]);
+      assert.equal(current.supplierStatus,mode==="status"?"in_shipment":"on_order");
+      assert.deepEqual(await db.mcpPendingChange.findUniqueOrThrow({where:{id:pending.id}}),pending);
+      assert.equal((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:pending.id}})).consumedAt,null);
+      assert.equal(await db.mcpAuditLog.count({where:{changeId:pending.id}}),0);
+      assert.equal(await db.activityLog.count({where:{entity:"Restock Order",entityId:String(concurrentOrder.id)}}),0);
+    }
     // Fresh previews after success; stale changes must preserve external edits.
     for(const mode of ["quantity","shipment","cut"]){
       const fresh=await previewApprovedOrderAmendment(db,shop,order.id,[{size:"XL",add:5}]);
