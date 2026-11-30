@@ -111,6 +111,15 @@ export function normalizePortalAuthUsers(value) {
   }
   return normalized;
 }
+// Normal web requests must never create or restore privileged accounts.
+// Missing, ambiguous or unprovisioned staff data requires an approved
+// offline recovery procedure, not an automatic default credential.
+export function hasProvisionedPortalStaff(value) {
+  const users = normalizePortalAuthUsers(value);
+  if (!Array.isArray(value) || !value.length || users.length !== value.length) return false;
+  const usernames = new Set(users.map(user => user.username));
+  return usernames.size === users.length && users.some(user => user.role === 'superadmin' && validUser(user));
+}
 export async function readPortalRequestIdentity(db, request, key, now = Date.now()) {
   const token = readPortalSessionToken(request);
   if (!token || !validKey(key)) return null;

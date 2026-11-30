@@ -2,6 +2,7 @@ import { internalMcpRequests } from "../mcp/internal-request.server";
 import bcrypt from "bcryptjs";
 import { publicPortalUser } from "../mcp/portal-user-public";
 import { loadPortalForCurrentUser } from "../mcp/portal-loader-gate";
+import { hasProvisionedPortalStaff } from "../mcp/portal-session.server.mjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -253,11 +254,12 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   return loadPortalForCurrentUser(async () => {
     // Check the existing portal identity before loading any business data.
-    // Bootstrap remains in the login action, not on signed-out page reads.
+    // Missing or corrupt staff settings require approved offline recovery.
     const setting = await prisma.portalSetting.findUnique({
       where: { key: PORTAL_USERS_KEY },
       select: { value: true },
     });
+    if (!hasProvisionedPortalStaff(setting?.value)) return null;
     const users = normalizePortalUsers(setting?.value);
     let currentUser: PortalUser | null;
     try {
@@ -1618,8 +1620,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     where: { key: PORTAL_USERS_KEY },
     select: { value: true },
   });
-  const rawUsers = normalizePortalUsers(usersSetting?.value);
-  const users = await ensureSuperAdmin(rawUsers);
+  if (!hasProvisionedPortalStaff(usersSetting?.value)) {
+    return new Response("Portal staff configuration unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const users = normalizePortalUsers(usersSetting?.value);
   const currentUser = getCurrentPortalUser(request, users);
   const canManageUsers = currentUser?.role === "superadmin" || currentUser?.role === "admin";
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
@@ -8489,7 +8493,7 @@ function normalizeBooleanSetting(value: unknown) {
 }
 
 function canPortalUserLoadPackingInventory(users: PortalUser[], currentUser: PortalUser | null) {
-  if (users.length === 0) return true;
+  if (users.length === 0) return false;
   return Boolean(currentUser?.canLoadInventory);
 }
 
@@ -10620,26 +10624,6 @@ async function savePortalUsers(users: PortalUser[]) {
     create: { key: PORTAL_USERS_KEY, value: users },
     update: { value: users },
   });
-}
-
-async function ensureSuperAdmin(users: PortalUser[]) {
-  if (users.some((u) => u.role === "superadmin")) return users;
-  const passwordHash = await bcrypt.hash("Koku", 10);
-  const seed: PortalUser = {
-    id: crypto.randomUUID(),
-    name: "Koku",
-    username: "koku",
-    passwordHash,
-    role: "superadmin",
-    admin: true,
-    active: true,
-    canLoadInventory: true,
-    pageAccess: {},
-    preorderAccess: { manage: true, eta: true, safetyBuffer: true, notifications: true, reports: true },
-  };
-  const next = [...users, seed];
-  await savePortalUsers(next);
-  return next;
 }
 
 function normalizeQtys(value: unknown): Record<string, number> {

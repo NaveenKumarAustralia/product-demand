@@ -173,3 +173,17 @@ test('staff normalization derives admin from role, denies malformed permission f
   assert.equal(record.preorderAccess.manage, false);
   assert.deepEqual(normalizePortalAuthUsers([{ ...record }, { ...record }]), []);
 });
+
+import { hasProvisionedPortalStaff } from './portal-session.server.mjs';
+test('provisioning guard requires an existing unique active super administrator and never writes accounts', () => {
+  const admin = { id: 'synthetic-owner', name: 'Synthetic Owner', role: 'superadmin', active: true, passwordHash: 'synthetic' };
+  const employee = { id: 'synthetic-worker', name: 'Synthetic Worker', role: 'user', active: true, passwordHash: 'synthetic' };
+  const records = [admin, employee];
+  const before = JSON.stringify(records);
+  assert.equal(hasProvisionedPortalStaff(records), true);
+  assert.equal(hasProvisionedPortalStaff([{ ...admin, active: undefined }]), true);
+  for (const invalid of [undefined, null, {}, [], [employee], [{ ...admin, active: false }], [{ ...admin, passwordHash: '' }], [admin, admin], [admin, { ...employee, name: ' SYNTHETIC OWNER ' }], [admin, null]]) {
+    assert.equal(hasProvisionedPortalStaff(invalid), false);
+  }
+  assert.equal(JSON.stringify(records), before);
+});
