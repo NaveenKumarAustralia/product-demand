@@ -28977,7 +28977,9 @@ async function reconcileProductionCutRecord(orderId: number, actorName: string |
       } else if (opts.allowCreate) {
         // First-time cut (On Order → On Production). Stamp the cut date + log it.
         const productionDate = order.productionDate ?? new Date();
-        if (!order.productionDate) await prisma.supplierOrder.update({ where: { id: orderId }, data: { productionDate } });
+        // Auto ETA: 30 days after the cut date (staff can still edit it afterwards).
+        const eta = new Date(productionDate.getTime() + 30 * 24 * 60 * 60 * 1000);
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: order.productionDate ? { eta } : { productionDate, eta } });
         await prisma.productionCutRecord.create({
           data: {
             shop: order.shop, supplierOrderId: orderId, productId: order.productId ?? null,
