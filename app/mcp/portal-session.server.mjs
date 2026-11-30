@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createHmac, timingSafeEqual, randomBytes, createHash } from 'node:crypto';
 
 export const SESSION_TTL_SECONDS = 12 * 60 * 60;
@@ -122,4 +123,54 @@ export async function readPortalRequestIdentity(db, request, key, now = Date.now
     const { passwordHash: _credential, ...identity } = user;
     return identity;
   } catch { return null; }
+}
+
+/* Review-only transaction primitives. All staff-setting writers and login
+ * issuance must use the same lock before this can protect actual routes. */
+const STAFF_KEY = 'supplier-portal-users-v1';
+async function lockedStaff(db, operation) {
+  return db.$transaction(async tx => {
+    const rows = await tx.$queryRaw`SELECT "value" FROM "PortalSetting" WHERE "key" = ${STAFF_KEY} FOR UPDATE`;
+    const raw = rows[0]?.value;
+    const users = normalizePortalAuthUsers(raw);
+    if (!Array.isArray(raw) || !raw.length || users.length !== raw.length) throw new Error('Staff settings unavailable');
+    return operation(tx, raw, users);
+  }, { isolationLevel: 'ReadCommitted', timeout: 10000 });
+}
+
+// The password must be verified by a server-side callback under the lock.
+// Never supply a client-controlled callback or return a token before commit.
+export async function issueLockedPortalLogin(db, username, password, checkPassword, key) {
+  return lockedStaff(db, async (tx, raw, users) => {
+    const name = typeof username === 'string' ? username.trim().toLowerCase() : '';
+    const matches = users.filter(user => user.username === name);
+    if (matches.length !== 1 || !validUser(matches[0])) return null;
+    const user = matches[0];
+    if (await checkPassword(password, user.passwordHash) !== true) return null;
+    return createRegisteredPortalSession(tx.portalLoginSession, user, key);
+  });
+}
+
+// expected and replacement are full server-side records, not client data.
+// The route must build/validate the replacement using its field-level policy.
+// Compare only the target record so independent staff edits do not collide.
+export async function replaceLockedPortalStaffAccount(db, request, key, expected, replacement) {
+  return lockedStaff(db, async (tx, raw, users) => {
+    const actor = await readPortalRequestIdentity(tx, request, key);
+    if (!actor?.admin) throw new Error('Staff update denied');
+    const index = raw.findIndex(record => record.id === expected?.id);
+    if (index < 0 || !isDeepStrictEqual(raw[index], expected)) throw new Error('Staff account changed; reload before editing');
+    if (replacement?.id !== expected.id) throw new Error('Staff identity cannot change');
+    const next = raw.map((record, i) => i === index ? replacement : record);
+    const normalized = normalizePortalAuthUsers(next);
+    const target = users[index], updated = normalized[index];
+    if (normalized.length !== next.length || !updated || !updated.passwordHash || !['superadmin','admin','user'].includes(replacement.role)) throw new Error('Invalid staff account');
+    if ((target.role === 'superadmin' || updated.role === 'superadmin') && actor.role !== 'superadmin') throw new Error('Staff update denied');
+    if (!normalized.some(user => user.role === 'superadmin' && validUser(user))) throw new Error('An active super administrator is required');
+    if (normalized.some(user => user.id !== updated.id && user.username === updated.username)) throw new Error('Duplicate staff username');
+    if (isDeepStrictEqual(expected, replacement)) return { changed: false };
+    await tx.portalSetting.update({ where: { key: STAFF_KEY }, data: { value: next } });
+    await revokeAllRegisteredPortalSessions(tx.portalLoginSession, target.id);
+    return { changed: true };
+  });
 }

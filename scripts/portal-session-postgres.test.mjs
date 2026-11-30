@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createRegisteredPortalSession, verifyRegisteredPortalSession, revokeRegisteredPortalSession, revokeAllRegisteredPortalSessions } from '../app/mcp/portal-session.server.mjs';
+import { createRegisteredPortalSession, verifyRegisteredPortalSession, revokeRegisteredPortalSession, revokeAllRegisteredPortalSessions, issueLockedPortalLogin, replaceLockedPortalStaffAccount, readPortalRequestIdentity } from '../app/mcp/portal-session.server.mjs';
 
 const expected = 'postgresql://portal_test:portal_test@127.0.0.1:5432/portal_session_test?schema=public';
 if (process.env.CI !== 'true' || process.env.PORTAL_DISPOSABLE_DB !== 'yes' || process.env.DATABASE_URL !== expected) {
@@ -44,6 +44,53 @@ test('persistent Prisma registry: issue, verify, revoke, isolate accounts, expir
     await revokeRegisteredPortalSession(store, b);
     assert.equal(await store.count(), 0);
   } finally {
+    await db.portalLoginSession.deleteMany();
+  }
+});
+
+test('locked staff updates preserve independent edits, reject stale and unauthorized changes, and revoke sessions', async () => {
+  const staffKey = 'supplier-portal-users-v1';
+  const root = { id: 'synthetic-root', name: 'Root', role: 'superadmin', active: true, passwordHash: 'root-test-hash' };
+  const a = { ...alice, name: 'Alice', pageAccess: {} };
+  const b = { ...bob, name: 'Bob', pageAccess: {} };
+  const check = async (password, hash) => password === hash;
+  const request = token => new Request('https://synthetic.invalid/portal', { headers: { cookie: 'supplier_portal_session=' + token } });
+  try {
+    assert.equal(await db.portalSetting.count({ where: { key: staffKey } }), 0);
+    await db.portalSetting.create({ data: { key: staffKey, value: [root, a, b] } });
+    const rootToken = await issueLockedPortalLogin(db, 'Root', root.passwordHash, check, key);
+    const aToken = await issueLockedPortalLogin(db, 'Alice', a.passwordHash, check, key);
+    const bToken = await issueLockedPortalLogin(db, 'Bob', b.passwordHash, check, key);
+    assert.ok(rootToken && aToken && bToken);
+    assert.equal(await issueLockedPortalLogin(db, 'Alice', 'wrong', check, key), null);
+    const aNext = { ...a, pageAccess: { cutting: true } };
+    const bNext = { ...b, pageAccess: { finishing: true } };
+    await assert.rejects(replaceLockedPortalStaffAccount(db, request(aToken), key, b, bNext), /denied/);
+    await assert.rejects(replaceLockedPortalStaffAccount(db, request(bToken), key, root, { ...root, role: 'user' }), /denied/);
+    const results = await Promise.all([
+      replaceLockedPortalStaffAccount(db, request(rootToken), key, a, aNext),
+      replaceLockedPortalStaffAccount(db, request(rootToken), key, b, bNext),
+    ]);
+    assert.deepEqual(results, [{ changed: true }, { changed: true }]);
+    const saved = await db.portalSetting.findUnique({ where: { key: staffKey } });
+    assert.deepEqual(saved.value, [root, aNext, bNext]);
+    await assert.rejects(replaceLockedPortalStaffAccount(db, request(rootToken), key, a, { ...a, name: 'Stale edit' }), /reload/);
+    assert.equal(await readPortalRequestIdentity(db, request(aToken), key), null);
+    assert.equal(await readPortalRequestIdentity(db, request(bToken), key), null);
+    assert.equal((await readPortalRequestIdentity(db, request(rootToken), key)).id, root.id);
+    await assert.rejects(replaceLockedPortalStaffAccount(db, request(rootToken), key, root, { ...root, active: false }), /active super administrator/);
+    // Concurrent issuance and disable: issuance either sees the disabled user
+    // or commits first and its token is revoked by the subsequent change.
+    const [racingToken] = await Promise.all([
+      issueLockedPortalLogin(db, 'Alice', aNext.passwordHash, check, key),
+      replaceLockedPortalStaffAccount(db, request(rootToken), key, aNext, { ...aNext, active: false }),
+    ]);
+    if (racingToken) assert.equal(await readPortalRequestIdentity(db, request(racingToken), key), null);
+    assert.equal(await issueLockedPortalLogin(db, 'Alice', aNext.passwordHash, check, key), null);
+    assert.equal(await db.portalLoginSession.count({ where: { userId: a.id } }), 0);
+  } finally {
+    await db.portalLoginSession.deleteMany();
+    await db.portalSetting.deleteMany({ where: { key: staffKey } });
     await db.$disconnect();
   }
 });
