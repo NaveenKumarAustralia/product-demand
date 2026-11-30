@@ -5180,8 +5180,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
               const prevOrderStatus = prevOrder?.supplierStatus ?? null;
               await prisma.supplierOrder.update({ where: { id: oid }, data: { supplierStatus: statusNow } }).catch(() => {});
               await reconcileOrderFabricConsumption(oid);
-              const isOnOrderToOnProduction = statusNow === "on_production" && (prevOrderStatus === "on_order" || !prevOrderStatus);
-              await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { allowCreate: isOnOrderToOnProduction });
+              // A cut is logged when the order ENTERS a production stage (On
+              // Production / Ready / In Shipment) from a non-production one — so a
+              // collection product moved to production here records the cut, even if
+              // it skips straight to Ready. Already-in-production re-saves don't.
+              const enteringProduction = FABRIC_CONSUMED_STATUSES.has(statusNow) && !FABRIC_CONSUMED_STATUSES.has(prevOrderStatus ?? "");
+              await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { allowCreate: enteringProduction });
             }
           }
         }
@@ -6562,7 +6566,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           // Seed the existing-product restock sheet with this order (once), so its
           // quantities can be split to destinations there.
           try {
-            const rid = await seedRestockOrderFromCollectionRow(session.shop, session.accessToken, res.productId, row);
+            const rid = await seedRestockOrderFromCollectionRow(session.shop, session.accessToken, res.productId, row, currentUser?.name ?? null);
             if (rid) restockOrderId = String(rid);
           } catch (e) {
             console.warn(`[collection push] row ${idx} restock seed failed:`, e);
@@ -7201,8 +7205,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // A cut is CREATED only on a genuine On Order → On Production transition;
       // any other status change just syncs/removes, never logs a new cut.
       const newStatusForCut = String(form.get("value") ?? "");
-      const isOnOrderToOnProduction = newStatusForCut === "on_production" && (prevSupplierStatusForCut === "on_order" || !prevSupplierStatusForCut);
-      await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { allowCreate: isOnOrderToOnProduction });
+      // Log a cut when the order ENTERS a production stage (On Production / Ready /
+      // In Shipment) from a non-production one — not only on the exact On Order →
+      // On Production step, so a product sent straight to Ready is still counted.
+      const enteringProduction = FABRIC_CONSUMED_STATUSES.has(newStatusForCut) && !FABRIC_CONSUMED_STATUSES.has(prevSupplierStatusForCut ?? "");
+      await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { allowCreate: enteringProduction });
       // NOTE: entering "In Shipment" does NOT auto-select a packing list — the
       // user picks the shipment manually via the Status-cell dropdown (an order
       // is only put into a list when that list is explicitly chosen). This avoids
@@ -13011,7 +13018,7 @@ async function linkJJOrderToCreatedProduct(shop: string, accessToken: string, or
 // existing-product restock sheet with the row's ordered quantities (destination
 // blank = held at factory). Staff then split it to destinations there.
 // Returns the new SupplierOrder id, or null if there was nothing to seed.
-async function seedRestockOrderFromCollectionRow(shop: string, accessToken: string, productId: string, row: Record<string, string>): Promise<number | null> {
+async function seedRestockOrderFromCollectionRow(shop: string, accessToken: string, productId: string, row: Record<string, string>, actorName: string | null = null): Promise<number | null> {
   const orderedSizes: Array<{ label: string; qty: number }> = [];
   const fs = Number(row.freeSize) || 0;
   if (fs > 0) orderedSizes.push({ label: "Free Size", qty: fs });
@@ -13059,6 +13066,14 @@ async function seedRestockOrderFromCollectionRow(shop: string, accessToken: stri
     },
     select: { id: true },
   });
+  // If the collection row was already in a production stage, this brand-new order
+  // ENTERS production at creation time — no "On Order → On Production" status
+  // change will ever fire for it, so record the cut here. Keeps Production Cuts in
+  // parity with the restock page (which logs the cut on that transition).
+  const seededStatus = (row.status ?? "").trim() || "on_order";
+  if (FABRIC_CONSUMED_STATUSES.has(seededStatus)) {
+    await reconcileProductionCutRecord(created.id, actorName, { allowCreate: true });
+  }
   return created.id;
 }
 
