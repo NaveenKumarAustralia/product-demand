@@ -15,6 +15,7 @@ import { commitNewFabricStaffMessage, previewNewFabricStaffMessage, FABRIC_MESSA
 
 import { previewApprovedReply, executeApprovedReply } from "../app/mcp/staff-reply-store.js";
 import { previewApprovedOrderAmendment, executeApprovedOrderAmendment } from "../app/mcp/order-amendment-store.js";
+import { updateManualRestockQuantity } from "../app/mcp/manual-restock-quantity.js";
 
 const localUrl = "postgresql://mcp_test:mcp_test@127.0.0.1:5432/mcp_audit_test?schema=public";
 if (process.env.CI !== "true" || process.env.MCP_DISPOSABLE_DB !== "yes" || process.env.DATABASE_URL !== localUrl) {
@@ -633,8 +634,7 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.deepEqual(await orderActivity(),activityAfter);
     // Concurrent writer regression: the staff-side transaction holds the
     // parent row while the connector begins its serializable transaction.
-    // This models a cooperative parent-first writer, not the current portal
-    // route (which still requires a separate integration fix).
+    // Quantity exercises the actual manual portal helper; status still models a cooperative writer.
     for (const mode of ["quantity", "status"]) {
       const concurrentOrder = await db.supplierOrder.create({data:{
         shop,supplier:"Karma East",productId:"ci-concurrent-"+mode,
@@ -656,17 +656,22 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       const ready=new Promise(resolve=>{staffReady=resolve;});
       const release=new Promise(resolve=>{releaseStaff=resolve;});
       const atParent=new Promise(resolve=>{connectorAtParent=resolve;});
-      const staffWrite=db.$transaction(async tx=>{
-        await tx.$queryRaw`SELECT "id" FROM "SupplierOrder" WHERE "id"=${concurrentOrder.id} FOR UPDATE`;
-        if(mode==="quantity"){
-          await tx.orderLine.update({where:{id:concurrentOrder.lines[0].id},data:{qtyOrdered:12}});
-          await tx.supplierOrder.update({where:{id:concurrentOrder.id},data:{totalQty:22}});
-        } else {
-          await tx.supplierOrder.update({where:{id:concurrentOrder.id},data:{supplierStatus:"in_shipment"}});
-        }
+      const heldDb={$transaction:(fn,opts)=>db.$transaction(async tx=>{
+        const result=await fn(tx);
         staffReady();
         await release;
-      },{maxWait:10000,timeout:20000}).then(()=>({ok:true}),error=>({ok:false,error}));
+        return result;
+      },opts)};
+      const staffWrite=(mode==="quantity"
+        ? updateManualRestockQuantity(heldDb,{
+            orderId:concurrentOrder.id,expectedOrder:concurrentOrder,size:"S",
+            equivalents:["S"],qtyOrdered:12,matchingVariant:null
+          }).then(previous=>assert.equal(previous,10))
+        : heldDb.$transaction(async tx=>{
+            await tx.$queryRaw`SELECT "id" FROM "SupplierOrder" WHERE "id"=${concurrentOrder.id} FOR UPDATE`;
+            await tx.supplierOrder.update({where:{id:concurrentOrder.id},data:{supplierStatus:"in_shipment"}});
+          },{maxWait:10000,timeout:20000})
+      ).then(()=>({ok:true}),error=>({ok:false,error}));
       let attempt;
       try {
         const start=await Promise.race([ready.then(()=>true),staffWrite.then(()=>false)]);
@@ -706,6 +711,34 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       assert.equal(await db.mcpAuditLog.count({where:{changeId:pending.id}}),0);
       assert.equal(await db.activityLog.count({where:{entity:"Restock Order",entityId:String(concurrentOrder.id)}}),0);
     }
+    // Actual manual helper: alias merge, metadata, new size and stale identity.
+    const manualOrder=await db.supplierOrder.create({data:{
+      shop,supplier:"Karma East",productId:"ci-manual",productTitle:"Synthetic manual order",
+      totalQty:20,lines:{create:[
+        {variantId:"ci-manual-slash",variantTitle:"S/M",sku:"KEEP",barcode:"KEEP-B",costPrice:3,qtyOrdered:8},
+        {variantId:"ci-manual-hyphen",variantTitle:"S-M",qtyOrdered:2},
+        {variantId:"ci-manual-large",variantTitle:"L",qtyOrdered:10}
+      ]}
+    }});
+    const manualRead=()=>db.supplierOrder.findUniqueOrThrow({where:{id:manualOrder.id},include:{lines:{orderBy:{id:"asc"}}}});
+    const argsManual={orderId:manualOrder.id,expectedOrder:manualOrder,size:"S/M",equivalents:["S/M","S-M"],qtyOrdered:13,matchingVariant:null};
+    assert.equal(await updateManualRestockQuantity(db,argsManual),8);
+    const afterManual=await manualRead();
+    assert.equal(afterManual.totalQty,23);
+    assert.deepEqual(afterManual.lines.map(l=>l.qtyOrdered),[13,0,10]);
+    assert.equal(afterManual.lines[0].sku,"KEEP");
+    assert.equal(afterManual.lines[0].barcode,"KEEP-B");
+    assert.equal(afterManual.lines[0].costPrice,3);
+    await assert.rejects(updateManualRestockQuantity(db,{...argsManual,expectedOrder:{...manualOrder,productId:"stale"}}),/product changed/);
+    assert.deepEqual(await manualRead(),afterManual);
+    await Promise.all([
+      updateManualRestockQuantity(db,{...argsManual,qtyOrdered:15}),
+      updateManualRestockQuantity(db,{...argsManual,size:"XL",equivalents:["XL"],qtyOrdered:5,matchingVariant:{id:"ci-manual-xl",sku:"NEW"}})
+    ]);
+    const combined=await manualRead();
+    assert.equal(combined.totalQty,30);
+    assert.deepEqual(combined.lines.map(l=>l.qtyOrdered),[15,0,10,5]);
+    assert.equal(combined.lines[3].sku,"NEW");
     // Fresh previews after success; stale changes must preserve external edits.
     for(const mode of ["quantity","shipment","cut"]){
       const fresh=await previewApprovedOrderAmendment(db,shop,order.id,[{size:"XL",add:5}]);

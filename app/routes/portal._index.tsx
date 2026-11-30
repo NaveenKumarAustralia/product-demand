@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
 import { isRouteErrorResponse, useActionData, useFetcher, useLoaderData, useRouteError, useSearchParams, useSubmit } from "react-router";
 import prisma from "../db.server";
+import { updateManualRestockQuantity } from "../mcp/manual-restock-quantity.js";
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
 import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessage, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
 import {
@@ -7150,56 +7151,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const matchingVariant = orderForVariant
       ? matchingVariantForSize(await getShopifyProductVariants(orderForVariant.shop, orderForVariant.productId), size)
       : null;
-    const existingLines = await prisma.orderLine.findMany({
-      where: { orderId, variantTitle: { in: restockSizeEquivalents(size) } },
-      orderBy: { id: "asc" },
-      select: { id: true, variantId: true, qtyOrdered: true },
-    });
-
-    const previousQty = existingLines.length ? existingLines[0].qtyOrdered : 0;
-
-    await prisma.$transaction(async (tx) => {
-      const lines = existingLines;
-
-      if (!lines.length) {
-        await tx.orderLine.create({
-          data: {
-            orderId,
-            variantId: matchingVariant?.id ?? `${orderId}:${size}`,
-            variantTitle: size,
-            sku: matchingVariant?.sku ?? null,
-            qtyOrdered,
-          },
-        });
-      } else {
-        await tx.orderLine.update({
-          where: { id: lines[0].id },
-          data: {
-            qtyOrdered,
-            variantTitle: size,
-            ...(matchingVariant ? {
-              variantId: matchingVariant.id,
-              sku: matchingVariant.sku,
-            } : {}),
-          },
-        });
-
-        if (lines.length > 1) {
-          await tx.orderLine.updateMany({
-            where: { id: { in: lines.slice(1).map((line) => line.id) } },
-            data: { qtyOrdered: 0 },
-          });
-        }
-      }
-
-      const allLines = await tx.orderLine.findMany({
-        where: { orderId },
-        select: { qtyOrdered: true },
-      });
-      await tx.supplierOrder.update({
-        where: { id: orderId },
-        data: { totalQty: allLines.reduce((sum, line) => sum + line.qtyOrdered, 0) },
-      });
+    const previousQty = await updateManualRestockQuantity(prisma, {
+      orderId, expectedOrder: orderForVariant, size, equivalents: restockSizeEquivalents(size),
+      qtyOrdered, matchingVariant,
     });
 
     if (qtyOrdered !== previousQty) {
