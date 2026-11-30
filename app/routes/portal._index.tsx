@@ -7314,6 +7314,16 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   // make the upload feel like it "didn't come up". The small write persists in
   // the background.
   if (intent === "update_product_style_image") return false;
+  // Product Information structural edits — rename/costs, delete, hide, unhide a
+  // style — are applied optimistically in ProductInformationPanel (local
+  // product-info copy). The blob is large and its revalidation is slow and can
+  // land STALE, which was clobbering the optimistic change via the panel's
+  // useEffect — so renames/deletes "didn't stick" / reverted. The small writes
+  // persist server-side; skip the heavy reload so the optimistic state stands.
+  if (intent === "update_product_style_details"
+    || intent === "delete_product_style"
+    || intent === "hide_product_style"
+    || intent === "unhide_product_style") return false;
   // Linking a restock row to a packing list updates one column on one
   // row — local optimistic state handles the badge.
   if (intent === "update_packing_list_link") return false;
@@ -26334,19 +26344,28 @@ function ProductInformationPanel({
     const categoryId = categoryIdForStyle(style);
     if (!categoryId) return;
     submitProductInfo({ intent: "delete_product_style", categoryId, styleId: style.id });
+    // Optimistically drop the tile. The product-info blob is large, so the loader
+    // revalidation is slow and can land STALE — relying on it made deletes "not
+    // stick" (the tile reappeared). The server write persists; revalidation is
+    // skipped for this intent (see shouldRevalidate).
+    setProductInfo((cur) => ({
+      ...cur,
+      categories: cur.categories.map((c) => c.id !== categoryId ? c : { ...c, styles: c.styles.filter((st) => st.id !== style.id) }),
+    }));
   };
 
-  const hideStyle = (style: ProductInfoStyle) => {
+  const setStyleHidden = (style: ProductInfoStyle, hidden: boolean) => {
     const categoryId = categoryIdForStyle(style);
     if (!categoryId) return;
-    submitProductInfo({ intent: "hide_product_style", categoryId, styleId: style.id });
+    submitProductInfo({ intent: hidden ? "hide_product_style" : "unhide_product_style", categoryId, styleId: style.id });
+    // Optimistic — same reason as delete above.
+    setProductInfo((cur) => ({
+      ...cur,
+      categories: cur.categories.map((c) => c.id !== categoryId ? c : { ...c, styles: c.styles.map((st) => st.id !== style.id ? st : { ...st, hidden }) }),
+    }));
   };
-
-  const unhideStyle = (style: ProductInfoStyle) => {
-    const categoryId = categoryIdForStyle(style);
-    if (!categoryId) return;
-    submitProductInfo({ intent: "unhide_product_style", categoryId, styleId: style.id });
-  };
+  const hideStyle = (style: ProductInfoStyle) => setStyleHidden(style, true);
+  const unhideStyle = (style: ProductInfoStyle) => setStyleHidden(style, false);
 
   const updateStyleImage = (style: ProductInfoStyle, imageUrl: string) => {
     const categoryId = categoryIdForStyle(style);
@@ -26433,17 +26452,29 @@ function ProductInformationPanel({
       ...cur,
       categories: cur.categories.map((c) => c.id !== categoryId ? c : {
         ...c,
-        styles: c.styles.map((st) => st.id !== styleId ? st : {
-          ...st,
-          ...((draft.name ?? "").trim() ? { name: draft.name.trim() } : {}),
-          averageMeters: num(draft.averageMeters),
-          averageTrimMeters: num(draft.averageTrimMeters),
-          stitchingCost: num(draft.stitchingCost),
-          zipButtonsCost: num(draft.zipButtonsCost),
-          liningTrimCost: num(draft.liningTrimCost),
-          sheetCount: num(draft.sheetCount),
-          zipButtonType: (draft.zipButtonType ?? "").trim(),
-          costingNotes: (draft.costingNotes ?? "").trim(),
+        styles: c.styles.map((st) => {
+          if (st.id !== styleId) return st;
+          // Mirror the server's field writes + totalCost recompute exactly, so the
+          // optimistic copy is complete — this intent now skips the heavy
+          // revalidation (see shouldRevalidate), so any field left out here would
+          // look stale until a full page reload.
+          const stitchingCost = num(draft.stitchingCost);
+          const zipButtonsCost = num(draft.zipButtonsCost);
+          const liningTrimCost = num(draft.liningTrimCost);
+          const factoryCost = num(draft.factoryCost);
+          const factoryProfit = num(draft.factoryProfit);
+          const totalCost = (stitchingCost ?? 0) + (st.fabricCost ?? 0) + (zipButtonsCost ?? 0) + (liningTrimCost ?? 0) + (factoryCost ?? 0) + (factoryProfit ?? 0);
+          return {
+            ...st,
+            ...((draft.name ?? "").trim() ? { name: draft.name.trim() } : {}),
+            averageMeters: num(draft.averageMeters),
+            averageTrimMeters: num(draft.averageTrimMeters),
+            stitchingCost, zipButtonsCost, liningTrimCost, factoryCost, factoryProfit,
+            sheetCount: num(draft.sheetCount),
+            zipButtonType: (draft.zipButtonType ?? "").trim(),
+            costingNotes: (draft.costingNotes ?? "").trim(),
+            totalCost,
+          };
         }),
       }),
     }));
