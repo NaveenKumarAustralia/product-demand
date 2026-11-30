@@ -1,7 +1,7 @@
 import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
 import { syncCollectionRowsForProduct } from "../collections-sync.server";
-import { notifyBackInStockForProduct } from "../preorder/preorder-storefront-state.server";
+import { queueBackInStockCheck } from "../preorder/backinstock-maintenance.server";
 
 // products/update → keep LOCKED collection rows in sync with Shopify. Fires the
 // moment a product is saved in Shopify admin; updates the descriptive fields +
@@ -21,7 +21,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     .catch((error) => { console.error(`[collections sync] ${topic} failed for ${shop}:`, error instanceof Error ? error.message : error); });
   // Back in stock: if this product has waiting notify-me signups and a variant
   // has returned to (at least) the threshold stock, auto-fire the Klaviyo event.
-  void notifyBackInStockForProduct(shop, productId)
-    .catch((error) => { console.error(`[backinstock] ${topic} failed for ${shop}:`, error instanceof Error ? error.message : error); });
+  // Queued (one check at a time) so a burst of product saves can't exhaust the DB pool.
+  queueBackInStockCheck(shop, productId);
   return new Response(null, { status: 200 });
 };
