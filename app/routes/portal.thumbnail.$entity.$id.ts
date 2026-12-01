@@ -92,7 +92,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 
   // The cache-buster (?v=) means whenever the underlying image changes the
   // URL changes, so we can safely cache forever.
-  return new Response(binary, {
+  return new Response(new Uint8Array(binary), {
     status: 200,
     headers: {
       "Content-Type": mimeType,

@@ -19,7 +19,7 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
   const { bytes, mimeType } = rows[0];
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes as unknown as ArrayBuffer);
   void request;
-  return new Response(buf, {
+  return new Response(new Uint8Array(buf), {
     headers: {
       "Content-Type": mimeType || "application/octet-stream",
       "Content-Length": String(buf.length),

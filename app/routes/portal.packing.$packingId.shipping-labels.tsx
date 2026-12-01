@@ -164,7 +164,7 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
     .replace(/[^a-z0-9-]+/gi, "-")
     .replace(/^-+|-+$/g, "")
     .toLowerCase() || `packing-${list.id}`;
-  return new Response(pdfBuffer, {
+  return new Response(new Uint8Array(pdfBuffer), {
     headers: {
       "Content-Type": "application/pdf",
       "Content-Disposition": `attachment; filename="shipping-labels-${safeName}.pdf"`,
