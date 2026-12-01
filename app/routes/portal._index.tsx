@@ -14989,6 +14989,7 @@ export default function PortalDashboard() {
               <MessagesMenu messages={messages} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
+              <ColourPrintsModal />
               <div style={s.activeUsers} title="Currently active">
                 <span style={s.activeUsersLabel}>Active</span>
                 {activeUsers.length ? activeUsers.map((user) => (
@@ -16716,6 +16717,7 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
       if (pt) hp.set("hubname", String(pt));
       return `/portal?${hp.toString()}`;
     }
+    if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
     const threadKey = `${entityType}:${m.orderId}:${entityKey}:${m.field}`;
     const page = entityType === "collection_row" ? "collections"
       : entityType === "sample_iteration" ? "samples"
@@ -16820,6 +16822,7 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
 type AllNoteItem = { id: number; fromName: string | null; userName: string; body: string; productTitle: string | null; entityType: string; orderId: number; entityKey: string | null; field: string; createdAt: string; readAt: string | null };
 function noteThreadHref(n: AllNoteItem): string {
   const entityType = n.entityType || "supplier_order";
+  if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
   const threadKey = `${entityType}:${n.orderId}:${n.entityKey ?? ""}:${n.field}`;
   const page = entityType === "collection_row" ? "collections"
     : entityType === "sample_iteration" ? "samples"
@@ -22665,6 +22668,9 @@ function CollectionSpreadsheetPage({
           {!hidePhotoShootToggle && (
             <button type="button" onClick={goToPhotoShoot} style={{ padding: "8px 20px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", color: "#475569", cursor: "pointer" }}>Photo Shoot</button>
           )}
+          <button type="button" onClick={() => { const n = new URLSearchParams(sheetSearchParams); n.set("colourprints", "1"); setSheetSearchParams(n, { replace: true }); }}
+            title="Our colour & print names in plain words (for alt text / SEO)"
+            style={{ padding: "8px 14px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", color: "#475569", cursor: "pointer" }}>🎨 Colours &amp; Prints</button>
           <div style={{ position: "relative" }}>
             <button
               type="button"
@@ -24369,6 +24375,109 @@ function isoToLocalInput(iso: string | undefined): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+// ── Colours & Prints list (opened with ?colourprints=1) ────────────────────
+// Karma East names → plain words for alt text/SEO ("Ganache" → "chocolate
+// brown", "Nila" → "white base with a dense blue folk floral print"). New names
+// are added automatically from the product editor as "Needs checking" and Jani
+// is notified; anyone can edit, approve, delete or add.
+type ColourPrintEntryClient = { name: string; kind: "colour" | "print"; description: string; status: "pending" | "approved"; source: "auto" | "manual"; createdAt: string; productName?: string; imageUrl?: string; approvedBy?: string };
+function ColourPrintsModal() {
+  const [sp, setSp] = useSearchParams();
+  const open = sp.get("colourprints") === "1";
+  const [entries, setEntries] = useState<ColourPrintEntryClient[] | null>(null);
+  const [filter, setFilter] = useState<"all" | "pending" | "colour" | "print">("all");
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [newRow, setNewRow] = useState({ name: "", kind: "print", description: "" });
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const load = () => fetch("/api/colour-print").then((r) => r.json()).then((j) => setEntries(j.entries ?? [])).catch(() => setEntries([]));
+  useEffect(() => { if (open) { setEntries(null); void load(); } }, [open]);
+  const post = async (body: Record<string, string>) => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/colour-print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const j = await r.json() as { ok?: boolean; entries?: ColourPrintEntryClient[]; error?: string };
+      if (!j.ok) window.alert(j.error || "Couldn't save."); else if (j.entries) setEntries(j.entries);
+    } finally { setBusy(false); }
+  };
+  const close = () => { const n = new URLSearchParams(sp); n.delete("colourprints"); setSp(n, { replace: true }); };
+  if (!open || typeof document === "undefined") return null;
+  const list = (entries ?? [])
+    .filter((e) => filter === "all" || (filter === "pending" ? e.status === "pending" : e.kind === filter))
+    .filter((e) => !q.trim() || `${e.name} ${e.description} ${e.productName ?? ""}`.toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a, b) => (a.status === b.status ? a.name.localeCompare(b.name) : a.status === "pending" ? -1 : 1));
+  const pendingCount = (entries ?? []).filter((e) => e.status === "pending").length;
+  const inp: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 7, padding: "6px 9px", fontSize: 14.5, fontFamily: "inherit", width: "100%", boxSizing: "border-box" };
+  return createPortal(
+    <div className="ke-text-font" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+      style={{ position: "fixed", inset: 0, zIndex: 1450, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "3vh 2vw" }}>
+      <div style={{ width: "min(1100px, 96vw)", maxHeight: "92vh", background: "#fff", borderRadius: 14, display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 24px 70px rgba(0,0,0,0.35)" }}>
+        <div style={{ padding: "14px 20px", borderBottom: "1px solid #e5e7eb", display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ fontSize: 19, fontWeight: 800, flex: 1 }}>🎨 Colours &amp; Prints {pendingCount > 0 && <span style={{ fontSize: 13, fontWeight: 700, background: "#fef3c7", color: "#92400e", borderRadius: 999, padding: "2px 10px", marginLeft: 8 }}>{pendingCount} need checking</span>}</div>
+          <button type="button" onClick={close} style={{ border: "none", background: "transparent", fontSize: 24, color: "#6b7280", cursor: "pointer", lineHeight: 1 }}>×</button>
+        </div>
+        <div style={{ padding: "10px 20px", fontSize: 14, color: "#475569", background: "#f8fafc", borderBottom: "1px solid #eef2f7" }}>
+          Our colour &amp; print names in plain words, used for alt text and SEO (e.g. <b>Ganache</b> → “chocolate brown”). New names are added automatically when a product is opened in ✏️ Edit and marked <b>Needs checking</b> — please check the wording and press Approve.
+        </div>
+        <div style={{ padding: "10px 20px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", borderBottom: "1px solid #eef2f7" }}>
+          {(["all", "pending", "colour", "print"] as const).map((f) => (
+            <button key={f} type="button" onClick={() => setFilter(f)} style={{ padding: "5px 12px", borderRadius: 999, border: "1px solid #cbd5e1", background: filter === f ? "#0f766e" : "#fff", color: filter === f ? "#fff" : "#334155", fontSize: 13.5, fontWeight: 700, cursor: "pointer" }}>
+              {f === "all" ? "All" : f === "pending" ? "Needs checking" : f === "colour" ? "Colours" : "Prints"}
+            </button>
+          ))}
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search…" style={{ ...inp, width: 220, marginLeft: "auto" }} />
+        </div>
+        <div style={{ flex: 1, overflowY: "auto", padding: "4px 20px 12px" }}>
+          {entries === null ? <div style={{ padding: 20, color: "#6b7280" }}>Loading…</div> : (
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14.5 }}>
+              <thead><tr style={{ textAlign: "left", color: "#64748b", fontSize: 13 }}>
+                <th style={{ padding: "8px 6px", width: 60 }}></th><th style={{ padding: "8px 6px", width: 170 }}>Name</th><th style={{ padding: "8px 6px", width: 110 }}>Type</th><th style={{ padding: "8px 6px" }}>Plain description</th><th style={{ padding: "8px 6px", width: 190 }}>Status</th><th style={{ width: 40 }}></th>
+              </tr></thead>
+              <tbody>
+                {list.map((e) => {
+                  const key = e.name.toLowerCase();
+                  const draft = edits[key] ?? e.description;
+                  return (
+                    <tr key={key} style={{ borderTop: "1px solid #f1f5f9", background: e.status === "pending" ? "#fffbeb" : undefined }}>
+                      <td style={{ padding: 6 }}>{e.imageUrl ? <img src={e.imageUrl} alt="" style={{ width: 46, height: 46, objectFit: "cover", borderRadius: 6 }} /> : null}</td>
+                      <td style={{ padding: 6, fontWeight: 700 }}>{e.name}{e.productName && <div style={{ fontSize: 12, color: "#94a3b8", fontWeight: 500 }}>{e.productName}</div>}</td>
+                      <td style={{ padding: 6 }}>
+                        <select value={e.kind} disabled={busy} onChange={(ev) => void post({ intent: "update", name: e.name, kind: ev.target.value })} style={{ ...inp, padding: "5px 6px" }}>
+                          <option value="colour">Colour</option><option value="print">Print</option>
+                        </select>
+                      </td>
+                      <td style={{ padding: 6 }}>
+                        <input value={draft} onChange={(ev) => setEdits((m) => ({ ...m, [key]: ev.target.value }))}
+                          onBlur={() => { if (draft.trim() !== e.description) void post({ intent: "update", name: e.name, description: draft }); }} style={inp} />
+                      </td>
+                      <td style={{ padding: 6 }}>
+                        {e.status === "pending"
+                          ? <button type="button" disabled={busy} onClick={() => void post({ intent: "approve", name: e.name })} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "6px 12px", fontSize: 13.5, fontWeight: 700, cursor: "pointer" }}>✓ Approve</button>
+                          : <span style={{ fontSize: 13, color: "#15803d", fontWeight: 700 }}>✓ Approved{e.approvedBy ? ` · ${e.approvedBy}` : ""}</span>}
+                        {e.source === "auto" && <div style={{ fontSize: 12, color: "#94a3b8" }}>added automatically</div>}
+                      </td>
+                      <td style={{ padding: 6 }}><button type="button" title="Delete" disabled={busy} onClick={() => { if (window.confirm(`Delete "${e.name}"?`)) void post({ intent: "delete", name: e.name }); }} style={{ border: "none", background: "transparent", color: "#b91c1c", fontSize: 17, cursor: "pointer" }}>🗑</button></td>
+                    </tr>
+                  );
+                })}
+                {!list.length && <tr><td colSpan={6} style={{ padding: 20, color: "#6b7280" }}>Nothing here yet.</td></tr>}
+              </tbody>
+            </table>
+          )}
+        </div>
+        <div style={{ padding: "12px 20px", borderTop: "1px solid #e5e7eb", display: "grid", gridTemplateColumns: "170px 120px 1fr auto", gap: 8, alignItems: "center", background: "#f8fafc" }}>
+          <input value={newRow.name} onChange={(e) => setNewRow((r) => ({ ...r, name: e.target.value }))} placeholder="Name (e.g. Ganache)" style={inp} />
+          <select value={newRow.kind} onChange={(e) => setNewRow((r) => ({ ...r, kind: e.target.value }))} style={inp}><option value="colour">Colour</option><option value="print">Print</option></select>
+          <input value={newRow.description} onChange={(e) => setNewRow((r) => ({ ...r, description: e.target.value }))} placeholder="Plain description (e.g. chocolate brown)" style={inp} />
+          <button type="button" disabled={busy || !newRow.name.trim()} onClick={() => { void post({ intent: "add", ...newRow }).then(() => setNewRow({ name: "", kind: newRow.kind, description: "" })); }}
+            style={{ background: "#111827", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>+ Add</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function ProductEditorModal({
   row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud, templateSuffixes,
 }: {
@@ -24455,6 +24564,23 @@ function ProductEditorModal({
     set(k, lines.join("\n").replace(/\n+$/, ""));
   };
 
+  // Colour / print name (the words after the style, e.g. "Nila") → make sure it
+  // is on the Colours & Prints list (auto-added + Jani notified if new).
+  const [cpEntry, setCpEntry] = useState<null | { name: string; kind: string; description: string; status: string }>(null);
+  useEffect(() => {
+    const nm = (row.name ?? "").trim();
+    const words = nm.split(/\s+/);
+    const tagStyle = (row.tags ?? "").split(",").map((t) => t.trim()).filter((t) => t.split(/\s+/).length >= 2 && nm.toLowerCase().startsWith(t.toLowerCase() + " "))
+      .sort((a, b) => b.length - a.length)[0];
+    const printName = tagStyle ? nm.slice(tagStyle.length).trim() : (words.length > 2 ? words[words.length - 1] : "");
+    if (!printName) return;
+    const firstImg = (() => { try { const a = JSON.parse(row.modelPicture || "[]"); const x = Array.isArray(a) ? a[0] : null; return typeof x === "string" ? x : String(x?.thumb ?? ""); } catch { return ""; } })();
+    let alive = true;
+    fetch("/api/colour-print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ intent: "ensure", name: printName, productName: nm, imageUrl: firstImg, description: row.description ?? "" }) })
+      .then((r) => r.json()).then((j) => { if (alive && j?.entry) setCpEntry(j.entry); }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [pubs, setPubs] = useState<null | { ok: boolean; list: Array<{ id: string; name: string }> }>(null);
   // Judge.me stats + the style tag Judge.me groups on (e.g. "Frankie Dress" for
   // "Frankie Dress Nila") — the tag-based product group shares reviews per style.
@@ -24546,6 +24672,11 @@ function ProductEditorModal({
           <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
             <div style={card}>
               {field("name", "Title", { placeholder: "Short sleeve t-shirt" })}
+              {cpEntry && (
+                <span style={{ ...hint, marginTop: -6 }}>
+                  {cpEntry.kind === "colour" ? "Colour" : "Print"} <b>{cpEntry.name}</b>: “{cpEntry.description}” {cpEntry.status === "pending" ? <span style={{ color: "#92400e" }}>· needs checking</span> : <span style={{ color: "#15803d" }}>· approved</span>}
+                </span>
+              )}
               <div style={lbl}>
                 Description
                 <ProductEditorRichText html={draft.description} readOnly={readOnly} resetKey={locked ? "l" : "u"} onChange={(v) => set("description", v)} collectionId={collectionId} />
