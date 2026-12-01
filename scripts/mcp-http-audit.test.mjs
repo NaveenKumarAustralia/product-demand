@@ -162,6 +162,63 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(read.scope, "portal:read");
     assert.equal((await rpc("tools/list", {}, tokens.access_token)).status, 401);
     assert.equal((await call("list_staff_users", {}, read.access_token)).isError, false);
+    // Read-only sample / design details, using actual disposable Prisma records.
+    const designBearer = read.access_token;
+    const fixtureSample = await db.sample.create({data:{name:"CI detail sample",iterations:{create:[
+      {version:1,name:"Earlier",notes:"earlier note",images:["CI-PRIVATE-IMAGE"],taggedUsers:["CI-PRIVATE-TAG"]},
+      {version:2,name:"Latest",notes:"x".repeat(2100),factoryCost:"12.50",images:["CI-PRIVATE-IMAGE"],thumbnail:"CI-PRIVATE-THUMB"}
+    ]}}});
+    const boardV1 = await db.visionBoard.create({data:{name:"CI board v1",items:{create:[
+      {name:"Second",sortOrder:2,notes:"second note",fields:["CI-PRIVATE-FIELD"]},
+      {name:"First",sortOrder:1,images:["CI-PRIVATE-IMAGE"]}
+    ]}}});
+    const boardV2 = await db.visionBoardV2.create({data:{name:"CI board v2",items:{create:[
+      {name:"Second v2",sortOrder:2,notes:"y".repeat(2100),fields:["CI-PRIVATE-FIELD"]},
+      {name:"First v2",sortOrder:1,status:"under_consideration",thumbnail:"CI-PRIVATE-THUMB"}
+    ]}}});
+    const designSnapshot = async () => ({
+      samples:await db.sample.findMany({orderBy:{id:"asc"},include:{iterations:{orderBy:{id:"asc"}}}}),
+      boards:await db.visionBoard.findMany({orderBy:{id:"asc"},include:{items:{orderBy:{id:"asc"}}}}),
+      boardsV2:await db.visionBoardV2.findMany({orderBy:{id:"asc"},include:{items:{orderBy:{id:"asc"}}}}),
+      pending:await db.mcpPendingChange.count(),messages:await db.portalMessage.count()
+    });
+    const beforeDesign = await designSnapshot();
+    const designList = await rpc("tools/list",{},designBearer);
+    assert.equal(designList.status,200);
+    const designTools = (await designList.json()).result.tools;
+    for(const name of ["get_sample_detail","get_vision_board_detail"]){
+      assert.equal(designTools.find(t=>t.name===name)?.annotations?.readOnlyHint,true,name);
+      assert.equal((await rpc("tools/call",{name,arguments:{}},null)).status,401);
+    }
+    const checkRead = async(name,args)=>{
+      const detail=await call(name,args,designBearer);
+      assert.equal(detail.isError,false,name);
+      assert.doesNotMatch(JSON.stringify(detail),/CI-PRIVATE-|taggedUsers|thumbnail|"images"|"fields"/);
+      return detail.structuredContent;
+    };
+    const firstSample=await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1});
+    assert.equal(firstSample.sample.id,fixtureSample.id);
+    assert.equal(firstSample.iterations[0].version,2);
+    assert.equal(firstSample.iterations[0].notes,"x".repeat(2000)+" [truncated]");
+    assert.equal(firstSample.next_offset,1);
+    const secondSample=await checkRead("get_sample_detail",{sample_id:fixtureSample.id,offset:1,limit:1});
+    assert.equal(secondSample.iterations[0].version,1);
+    assert.equal(secondSample.next_offset,null);
+    for(const [version,board,expected] of [[1,boardV1,"First"],[2,boardV2,"First v2"]]){
+      const first=await checkRead("get_vision_board_detail",{board_id:board.id,version,limit:1});
+      assert.equal(first.version,version);
+      assert.equal(first.board.id,board.id);
+      assert.equal(first.items[0].name,expected);
+      assert.equal(first.next_offset,1);
+      if(version===2) assert.equal(first.items[0].status,"under_consideration");
+      const second=await checkRead("get_vision_board_detail",{board_id:board.id,version,offset:1,limit:1});
+      assert.equal(second.next_offset,null);
+      assert.equal(second.items[0].name,version===1?"Second":"Second v2");
+      if(version===2) assert.equal(second.items[0].notes,"y".repeat(2000)+" [truncated]");
+    }
+    assert.equal((await call("get_sample_detail",{sample_id:2147483647},designBearer)).isError,true);
+    assert.equal((await call("get_vision_board_detail",{board_id:2147483647,version:2},designBearer)).isError,true);
+    assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
     for (const name of ["preview_send_staff_message", "preview_send_fabric_staff_message", "preview_staff_thread_reply",
       "preview_create_production_order", "confirm_change", "cancel_change"]) {
       const denied = await call(name, {}, read.access_token);
