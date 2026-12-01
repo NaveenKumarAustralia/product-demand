@@ -12485,23 +12485,13 @@ async function fetchDuplicateFieldsFromProduct(shop: string, accessToken: string
   // user edits the print wording manually, so we must not alter it here. (Was
   // previously AI-rewritten to swap the print name, which dropped bullet lists.)
   const description = String(product.descriptionHtml ?? "");
-  // A duplicate is a NEW print, so the source's own tags (its print name,
-  // best-seller, sale/BFCM, New Arrivals, release codes…) must not carry over.
-  // Keep ONLY: the product-type tag (e.g. "Short Sleeve Dresses") and the style
-  // tag (e.g. "Frankie Dress" — also what Judge.me groups reviews on).
-  const srcTitle = String(product.title ?? "").trim().toLowerCase();
-  const srcType = String(product.productType ?? "").trim().toLowerCase();
-  const firstTwo = srcTitle.split(/\s+/).slice(0, 2).join(" ");
+  // Copy the source's tags, minus pre-order system tags and SALE tags
+  // (BFCM / EOFY with a % or "off", e.g. "BFCM26 10%", "EOFY 20% off") — a new
+  // print shouldn't start life in an old sale.
   const isPreorder = (s: string) => s === "pre-order" || s.startsWith("pre-order: ") || s.startsWith("pre-order ships ");
+  const isSaleTag = (s: string) => /\b(bfcm|eofy)/i.test(s) && /(%|\boff\b)/i.test(s);
   const tags = Array.isArray(product.tags)
-    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => {
-        const s = t.toLowerCase();
-        if (isPreorder(s) || s === srcTitle) return false;
-        if (srcType && s === srcType) return true; // product-type tag
-        const multiWord = s.split(/\s+/).length >= 2;
-        // style tag: the title starts with it, or it starts with the title's first two words
-        return multiWord && (srcTitle.startsWith(s + " ") || (firstTwo.includes(" ") && s.startsWith(firstTwo)));
-      }).join(", ")
+    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => { const s = t.toLowerCase(); return !isPreorder(s) && !isSaleTag(s); }).join(", ")
     : "";
   const catBlob = buildCategoryMetafieldBlob(product);
   return {
@@ -24277,7 +24267,7 @@ function ProductEditorRichText({ html, readOnly, onChange, resetKey, collectionI
 }
 
 // Pick Shopify products (complementary products). Value = JSON [{id,title}].
-function ProductEditorProductPicker({ value, onChange, readOnly, excludeId }: { value: string; onChange: (v: string) => void; readOnly: boolean; excludeId?: string }) {
+function ProductEditorProductPicker({ value, onChange, readOnly, excludeId, suggestStyle, suggestDescription }: { value: string; onChange: (v: string) => void; readOnly: boolean; excludeId?: string; suggestStyle?: string; suggestDescription?: string }) {
   const list = useMemo(() => { try { const a = JSON.parse(value || "[]"); return Array.isArray(a) ? (a as Array<{ id: string; title: string }>) : []; } catch { return []; } }, [value]);
   const [q, setQ] = useState("");
   const fetcher = useFetcher<{ products?: Array<{ id: string; title: string; thumbnail?: string }> }>();
@@ -24289,6 +24279,29 @@ function ProductEditorProductPicker({ value, onChange, readOnly, excludeId }: { 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q]);
   const save = (next: Array<{ id: string; title: string }>) => onChange(next.length ? JSON.stringify(next) : "");
+  // ✨ Auto-pick: same style in other ACTIVE in-stock prints + products /
+  // collections linked in the description. Runs once by itself when the list
+  // is empty and the product is editable; the result is only a draft until Save.
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestNote, setSuggestNote] = useState<string | null>(null);
+  const autoRan = useRef(false);
+  const autoPick = async () => {
+    setSuggesting(true); setSuggestNote(null);
+    try {
+      const r = await fetch("/api/complementary-suggest", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ productId: excludeId, style: suggestStyle, description: suggestDescription }) });
+      const j = await r.json() as { ok?: boolean; products?: Array<{ id: string; title: string; why: string }> };
+      const fresh = (j.products ?? []).filter((p) => !list.some((x) => x.id === p.id));
+      if (fresh.length) { save([...list, ...fresh.map((p) => ({ id: p.id, title: p.title }))]); setSuggestNote(`Added ${fresh.length}: ${fresh.map((p) => `${p.title} (${p.why})`).join("; ")}`); }
+      else setSuggestNote("No active, in-stock matches found.");
+    } catch { setSuggestNote("Couldn't auto-pick — try again."); }
+    finally { setSuggesting(false); }
+  };
+  useEffect(() => {
+    if (readOnly || autoRan.current || list.length) return;
+    autoRan.current = true;
+    void autoPick();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly]);
   const results = (fetcher.data?.products ?? []).filter((p) => p.id && p.id !== excludeId && !list.some((x) => x.id === p.id));
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -24300,6 +24313,13 @@ function ProductEditorProductPicker({ value, onChange, readOnly, excludeId }: { 
           </span>
         )) : <span style={{ fontSize: 14, color: "#616161" }}>None yet</span>}
       </div>
+      {!readOnly && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" onClick={() => void autoPick()} disabled={suggesting}
+            style={{ background: "#111827", color: "#fff", border: "none", borderRadius: 8, padding: "6px 12px", fontSize: 14, fontWeight: 700, cursor: suggesting ? "wait" : "pointer" }}>{suggesting ? "Picking…" : "✨ Auto-pick"}</button>
+          {suggestNote && <span style={{ fontSize: 13.5, color: "#616161" }}>{suggestNote}</span>}
+        </div>
+      )}
       {!readOnly && (
         <div style={{ position: "relative" }}>
           <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search products to add…"
@@ -24591,8 +24611,9 @@ function ProductEditorModal({
               <h3 style={h}>Product metafields</h3>
               <div style={lbl}>
                 Complementary products
-                <ProductEditorProductPicker value={draft.complementaryProducts ?? ""} readOnly={readOnly} excludeId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} onChange={(v) => set("complementaryProducts", v)} />
-                <span style={hint}>Shown as "Pairs well with" (Shopify Search &amp; Discovery).</span>
+                <ProductEditorProductPicker value={draft.complementaryProducts ?? ""} readOnly={readOnly} excludeId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} onChange={(v) => set("complementaryProducts", v)}
+                  suggestStyle={styleTag || styleGuess} suggestDescription={draft.description} />
+                <span style={hint}>Shown as "Pairs well with" (Shopify Search &amp; Discovery). ✨ Auto-pick adds other in-stock prints of this style + items linked in the description.</span>
               </div>
               {field("colour", "Colour", { placeholder: "White, Blue", help: "Comma-separated (custom.colour)." })}
             </div>
