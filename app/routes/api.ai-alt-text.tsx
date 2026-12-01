@@ -23,6 +23,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const descriptionHtml = String(form.get("description") ?? "");
   const productType = String(form.get("productType") ?? "").trim();
   const fabric = String(form.get("fabric") ?? "").trim();
+  // SEO-written image file name (e.g. "aria-top-nila-blue-folk-floral-cotton-
+  // relaxed-fit-top-…_70.jpg") — the team already puts colour, fabric and
+  // features in it, so it's a primary source.
+  const fileName = String(form.get("fileName") ?? "").trim();
+  const fileWords = fileName.replace(/\?.*$/, "").replace(/^.*\//, "").replace(/\.[a-z0-9]+$/i, "")
+    .replace(/_[0-9a-f]{8}-[0-9a-f-]{20,}$/i, "").replace(/[_-]+/g, " ").replace(/\b(karma east|womens)\b/gi, " ").replace(/\s+/g, " ").trim();
 
   const m = image.match(/^data:([^;]+);base64,(.+)$/s);
   if (!m) return Response.json({ ok: false, error: "No image (expected a base64 data URL)." });
@@ -46,6 +52,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     "- Always give the colour/print in plain words a shopper would search (e.g. 'chocolate brown', 'white base with a blue floral print'). Never use the brand's own colour/print name on its own (e.g. not just 'Ganache' or 'Nila').",
     "- If the product is cotton, always say '100% cotton'.",
     "- Mention key features that show or are in the description: pockets, lining, collar, sleeve length, length (midi/maxi), buttons. All corduroy pants have pockets.",
+    "- The image file name and the product description are written by the team and are the best sources for colour, fabric and features — use their wording; the photo tells you the view and what's visible.",
     "- Say how it's shown when useful (on a model, back view, flat lay, close-up of the print).",
     "- 125 characters max. No quotes, no 'image of' / 'photo of', no marketing words. Output only the alt text.",
   ].join("\n");
@@ -54,6 +61,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     productType && `Product type: ${productType}`,
     cp && `${cp.kind === "colour" ? "Colour" : "Print"} "${cp.name}" in plain words: ${cp.description}`,
     isCotton ? "Fabric: 100% cotton" : fabric ? `Fabric: ${fabric}` : "",
+    fileWords && `Image file name (SEO keywords written by the team — use them): ${fileWords}`,
     descText && `Description: ${descText}`,
   ].filter(Boolean).join("\n");
   const user = `Write alt text for this product image.\n${facts}`;

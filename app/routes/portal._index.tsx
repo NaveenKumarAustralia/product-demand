@@ -22231,6 +22231,7 @@ function CollectionSpreadsheetPage({
         fd.set("description", j.row.description ?? "");
         fd.set("productType", j.row.productType ?? "");
         fd.set("fabric", fabric);
+        fd.set("fileName", j.entry.filename || (/^https?:/.test(j.entry.thumb) ? j.entry.thumb : ""));
         const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
         const json = await res.json() as { ok?: boolean; text?: string };
         const text = (json.ok && json.text ? json.text : "").trim();
@@ -26910,6 +26911,7 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
       const fd = new FormData();
       fd.set("image", dataUrl);
       fd.set("productName", productName ?? "");
+      fd.set("fileName", entry.filename || (/^https?:/.test(entry.thumb) ? entry.thumb : ""));
       const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
       const json = await res.json() as { ok?: boolean; text?: string; error?: string };
       if (json.ok && json.text) { setAlt(json.text); onChange(json.text); }
