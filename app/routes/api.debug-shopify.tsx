@@ -1,65 +1,45 @@
 import type { LoaderFunctionArgs } from "react-router";
-import prisma from "../db.server";
-import { unauthenticated } from "../shopify.server";
+import { authenticate } from "../shopify.server";
 
+const respond = (body: object, status = 200) =>
+  Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+
+// Diagnostic only: authenticate the requesting Shopify Admin session.
+// Never select an arbitrary stored shop/token or expose raw session/error objects.
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const url = new URL(request.url);
-  const query = url.searchParams.get("q") ?? "test";
-
-  const session = await prisma.session.findFirst({
-    where: { accessToken: { not: "" } },
-    orderBy: { isOnline: "asc" },
-  }).catch((err) => { return { error: String(err) }; });
-
-  if (!session || "error" in session) {
-    return Response.json({ step: "session", error: session && "error" in session ? session.error : "no session found" });
-  }
-  if (!("shop" in session) || !session.shop || !session.accessToken) {
-    return Response.json({ step: "session", error: "session missing shop or accessToken", session });
+  if (!/^Bearer [^\s]+$/i.test(request.headers.get("authorization") ?? "")) {
+    return respond({ error: "Unauthorized" }, 401);
   }
 
-  const shop = session.shop;
-  const gqlQuery = `{ products(first: 5, query: ${JSON.stringify(query)}) { edges { node { id title } } } }`;
+  const context = await authenticate.admin(request).catch(() => null);
+  if (!context) return respond({ error: "Unauthorized" }, 401);
 
-  // Try unauthenticated.admin
+  const query = new URL(request.url).searchParams.get("q") ?? "test";
+  if (query.length > 200) return respond({ error: "Query too long" }, 400);
+
   try {
-    const { admin } = await unauthenticated.admin(shop);
-    const resp = await admin.graphql(gqlQuery);
-    const json = await resp.json();
-    return Response.json({
-      step: "unauthenticated.admin",
-      shop,
-      query,
-      dataNULL: json?.data == null,
-      errors: json?.errors ?? null,
-      products: (json?.data?.products?.edges ?? []).map((e: any) => e.node.title),
-    });
-  } catch (err1) {
-    // Fallback: direct fetch
-    try {
-      const resp = await fetch(`https://${shop}/admin/api/2025-10/graphql.json`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": session.accessToken },
-        body: JSON.stringify({ query: gqlQuery }),
-      });
-      const json = await resp.json();
-      return Response.json({
-        step: "directFetch",
-        shop,
-        query,
-        httpStatus: resp.status,
-        dataNULL: json?.data == null,
-        errors: json?.errors ?? null,
-        products: (json?.data?.products?.edges ?? []).map((e: any) => e.node.title),
-        unauthError: String(err1),
-      });
-    } catch (err2) {
-      return Response.json({
-        step: "directFetch failed",
-        shop,
-        unauthError: String(err1),
-        fetchError: String(err2),
-      });
+    const response = await context.admin.graphql(
+      `#graphql
+      query DebugProducts($query: String!) {
+        products(first: 5, query: $query) {
+          edges { node { title } }
+        }
+      }`,
+      { variables: { query } },
+    );
+    const payload: unknown = await response.json();
+    const result = payload as {
+      data?: { products?: { edges?: Array<{ node?: { title?: unknown } }> } };
+      errors?: unknown;
+    } | null;
+    if (!response.ok || !result?.data || result.errors) {
+      return respond({ error: "Shopify diagnostic unavailable" }, 502);
     }
+    const products = (result.data.products?.edges ?? [])
+      .map(edge => edge.node?.title)
+      .filter((title): title is string => typeof title === "string");
+    return respond({ step: "authenticated.admin", shop: context.session.shop, query, products });
+  } catch {
+    return respond({ error: "Shopify diagnostic unavailable" }, 502);
   }
 };
