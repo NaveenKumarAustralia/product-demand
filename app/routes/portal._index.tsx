@@ -24444,14 +24444,10 @@ function ProductEditorModal({
                 {field("compareAtPrice", "Compare-at price", { type: "number", prefix: "A$" })}
               </div>
               {(() => {
-                const price = Number(draft.price) || 0;
-                const cost = Number(costAudText) || 0;
-                const profit = price > 0 && cost > 0 ? price - cost : null;
-                const margin = profit !== null && price > 0 ? (profit / price) * 100 : null;
                 const sym = isThb ? "฿" : "₹";
                 return (
                   <>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12, alignItems: "start" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignItems: "start" }}>
                       {fxDiv ? (
                         <label style={lbl}>
                           Cost per item
@@ -24468,8 +24464,6 @@ function ProductEditorModal({
                           </span>
                         </label>
                       ) : field("priceRupees", `Cost per item (${sym})`, { type: "number", prefix: sym, help: "Exchange rate unavailable — enter the production price." })}
-                      <div style={lbl}>Profit<div style={{ ...inp, background: "#f7f7f7", color: "#616161" }}>{profit !== null ? `A$${profit.toFixed(2)}` : "--"}</div></div>
-                      <div style={lbl}>Margin<div style={{ ...inp, background: "#f7f7f7", color: "#616161" }}>{margin !== null ? `${margin.toFixed(1)}%` : "--"}</div></div>
                     </div>
                     {fxDiv && <span style={hint}>Customers won't see this. Saved as the production price {draft.priceRupees ? `(${sym}${draft.priceRupees})` : ""} at today's rate — same as the sheet's Unit A$.</span>}
                   </>
