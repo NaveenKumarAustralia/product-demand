@@ -90,6 +90,16 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(await db.mcpOAuthToken.count(), 0);
     assert.equal(await db.mcpPendingChange.count(), 0);
     assert.equal(await db.portalMessage.count(), 0);
+    // Diagnostics must reject unauthenticated callers before stored sessions or remote Shopify.
+    for (const authorization of [undefined, "Basic synthetic", "Bearer two tokens"]) {
+      const response = await handle(new Request(origin + "/api/debug-shopify?q=synthetic", {
+        headers: authorization === undefined ? {} : { authorization }
+      }));
+      assert.equal(response.status, 401);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await response.json(), { error: "Unauthorized" });
+    }
+    assert.equal(await db.session.count(), 0, "anonymous diagnostics must not initialize sessions");
     // Synthetic keys and invalid dates only: no report calculation or remote service.
     const oldAislingKey = process.env.AISLING_API_KEY;
     const oldDashboardKey = process.env.DASHBOARD_API_KEY;
