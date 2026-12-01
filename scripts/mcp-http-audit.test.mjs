@@ -90,6 +90,47 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(await db.mcpOAuthToken.count(), 0);
     assert.equal(await db.mcpPendingChange.count(), 0);
     assert.equal(await db.portalMessage.count(), 0);
+    // Synthetic keys and invalid dates only: no report calculation or remote service.
+    const oldAislingKey = process.env.AISLING_API_KEY;
+    const oldDashboardKey = process.env.DASHBOARD_API_KEY;
+    try {
+      process.env.AISLING_API_KEY = "  synthetic-aisling-ci-key  ";
+      process.env.DASHBOARD_API_KEY = "synthetic-dashboard-ci-key";
+      const query = "/api/aisling/costing?from=2026-02-30&to=2026-03-01";
+      const getCosting = (path, key) => handle(new Request(origin + path, {
+        headers: key === undefined ? {} : {"x-api-key":key}
+      }));
+      for (const key of [undefined,"wrong-key","synthetic-dashboard-ci-key"]) {
+        const rejected = await getCosting(query,key);
+        assert.equal(rejected.status,401);
+        assert.equal(rejected.headers.get("cache-control"),"no-store");
+        assert.deepEqual(await rejected.json(),{error:"Unauthorized"});
+      }
+      for (const path of [
+        query,
+        "/api/aisling/costing?from=2026-01-01&from=2026-01-02&to=2026-01-03",
+        "/api/aisling/costing?from=2026-01-01",
+        "/api/aisling/costing?from=2026-02-01&to=2026-01-01",
+        "/api/aisling/costing?from=2025-01-01&to=2026-12-31"
+      ]) {
+        const rejected = await getCosting(path,"synthetic-aisling-ci-key");
+        assert.equal(rejected.status,400, path);
+        assert.equal(rejected.headers.get("cache-control"),"no-store");
+        assert.equal(typeof (await rejected.json()).error,"string");
+      }
+      for (const key of [undefined,"   "]) {
+        if (key === undefined) delete process.env.AISLING_API_KEY;
+        else process.env.AISLING_API_KEY = key;
+        assert.equal((await getCosting(query,"synthetic-aisling-ci-key")).status,401);
+      }
+      assert.equal(await db.portalSetting.count(),0,"invalid costing requests must not initialize portal settings");
+      assert.equal(await db.mcpPendingChange.count(),0);
+    } finally {
+      if (oldAislingKey === undefined) delete process.env.AISLING_API_KEY;
+      else process.env.AISLING_API_KEY = oldAislingKey;
+      if (oldDashboardKey === undefined) delete process.env.DASHBOARD_API_KEY;
+      else process.env.DASHBOARD_API_KEY = oldDashboardKey;
+    }
     const password = randomBytes(24).toString("hex");
     const passwordHash = await bcrypt.hash(password, 4);
     const users = [

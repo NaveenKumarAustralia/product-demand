@@ -2,7 +2,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { authorizeApiRequest, describeKeyMismatch } from "./api-auth.server.ts";
+import { authorizeApiRequest, authorizeAislingRequest, describeKeyMismatch } from "./api-auth.server.ts";
 
 const CORS = { "Access-Control-Allow-Origin": "*" };
 const SECRET = "dashboard-shared-secret";
@@ -133,4 +133,25 @@ test("an unset SHOPIFY_API_SECRET accepts no session token", async () => {
 test("a malformed bearer token is rejected, not crashed on", async () => {
   const res = authorizeApiRequest(request({ Authorization: "Bearer not-a-jwt" }), CORS);
   assert.equal(res?.status, 401);
+});
+
+test("Aisling keys are isolated and padded configuration is supported", async () => {
+  const old = process.env.AISLING_API_KEY;
+  try {
+    process.env.AISLING_API_KEY = "  synthetic-aisling-only\n";
+    assert.equal(authorizeAislingRequest(request({"x-api-key":"synthetic-aisling-only"})), null);
+    assert.equal(authorizeApiRequest(request({"x-api-key":"synthetic-aisling-only"}), CORS)?.status, 401);
+    for (const configured of [undefined, "", "   ", "synthetic-aisling-only"]) {
+      if (configured === undefined) delete process.env.AISLING_API_KEY;
+      else process.env.AISLING_API_KEY = configured;
+      for (const headers of [{}, {"x-api-key":""}, {"x-api-key":SECRET}, {"x-api-key":"wrong-key"}, {Authorization:"Bearer "+sessionToken("shopify-client-id")}]) {
+        const res = authorizeAislingRequest(request(headers as Record<string,string>));
+        assert.equal(res?.status, 401);
+        assert.equal(res?.headers.get("cache-control"), "no-store");
+        assert.deepEqual(await res?.json(), {error:"Unauthorized"});
+      }
+    }
+  } finally {
+    if (old === undefined) delete process.env.AISLING_API_KEY; else process.env.AISLING_API_KEY = old;
+  }
 });
