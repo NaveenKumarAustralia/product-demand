@@ -1202,7 +1202,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         take: 25,
       }), "portal messages").catch((error) => {
         console.error("Portal messages failed", error);
-        return [] as PortalMessageItem[];
+        return [];
       })
     : [];
   // The "All Notes" page (?page=notes): every note/message in the system, so a
@@ -15669,6 +15669,7 @@ function PortalLogin() {
 // per the user's spec — keeps the team's collective memory tidy).
 type ThreadMessage = {
   id: number;
+  field?: string;
   userId: string;
   userName: string;
   body: string;
