@@ -6602,9 +6602,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "update_collection_row_in_shopify") {
-    // Push edits for an already-linked row to its Shopify product — FULL sync:
-    // info, variants, price, SKU/barcode, cost, metafields AND images (images
-    // are replaced, not duplicated). Status is preserved. Clears the dirty flag.
+    // Push edits for an already-linked row to its Shopify product — ONLY the
+    // fields edited since unlock (see updateLinkedShopifyProduct). Images only if
+    // edited. Status is preserved. Nothing else in Shopify is changed or wiped.
     const id = Number(form.get("collectionId"));
     const idx = Number(form.get("rowIndex"));
     if (!id) return jsonResponse({ ok: false, error: "no_collection" });
@@ -6623,39 +6623,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const isJJNew = (collection as { kind?: string }).kind === "jj-new";
     const inrPerAud = await getCachedInrPerAud().catch(() => null);
     const thbPerAud = isJJNew ? await getCachedThbPerAud().catch(() => null) : null;
-    const productInfoForUpdate = await loadProductInfoForAction().catch(() => null);
-    // NEVER send the status on an UPDATE of an existing product. The row's stored
-    // __shopifyStatus is captured at create time (usually DRAFT); if the product
-    // was later ACTIVATED or scheduled in Shopify, sending the stale DRAFT would
-    // revert it to draft when you add images / push. Leaving status undefined
-    // makes productSet keep Shopify's current status untouched.
-    const status: "DRAFT" | "ACTIVE" | undefined = undefined;
+    // Status is never sent on an update (productUpdate below leaves it as-is).
 
-    // MERGE push (so a push can't wipe a Shopify change you didn't touch): pull
-    // Shopify's CURRENT values and apply them to the row for every syncable field
-    // the user has NOT edited since unlock (tracked in __shopifyEditedFields).
-    // The full push then only changes the fields you actually edited.
+    // SAFE push: send ONLY the fields edited since unlock (tracked in
+    // __shopifyEditedFields) with targeted mutations — never productSet, which
+    // would replace variants/options and overwrite anything changed in Shopify.
     const editedSet = new Set((row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
     const imagesEdited = editedSet.has("modelPicture");
-    let pushRow = row;
-    const shopifyNow = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
-    if (shopifyNow) {
-      const patch: Record<string, string> = {};
-      for (const [k, v] of Object.entries(shopifyNow)) {
-        // Images handled separately; category is portal-managed on the row.
-        if (k === "modelPicture" || k === COL_ROW_CATEGORY_METAFIELDS) continue;
-        if (!editedSet.has(k)) patch[k] = v;
-      }
-      pushRow = { ...row, ...patch };
-    }
-
-    const res = await createShopifyProductFromRow(session.shop, session.accessToken, pushRow, {
-      productId: linkedId,
-      status,
+    const res = await updateLinkedShopifyProduct(session.shop, session.accessToken, linkedId, row, editedSet, {
       inrPerAud,
       thbPerAud,
       currency: isJJNew ? "THB" : "INR",
-      productInfo: productInfoForUpdate ?? undefined,
     });
     if (!res.ok) return jsonResponse({ ok: false, error: (res.errors ?? []).join("; ") || "update_failed" });
 
@@ -6664,7 +6642,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let imgErrorsOut: string[] = [];
     if (imagesEdited) {
       try {
-        const imgs = parseMultiImageValue(pushRow.modelPicture ?? "");
+        const imgs = parseMultiImageValue(row.modelPicture ?? "");
         if (imgs.length) {
           // replaceExisting: pushRowImagesToShopify stages every new image FIRST
           // (downloading any cdn.shopify.com bytes while they still exist), then
@@ -6682,9 +6660,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Re-lock after a successful push so the product rests protected again —
     // the portal shouldn't be able to overwrite it until explicitly unlocked.
     // Persist the merged values so the portal row matches what's now in Shopify.
-    rows[idx] = { ...pushRow, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
+    // Then re-pull Shopify so the row mirrors exactly what Shopify now has
+    // (keep the row's pictures if we just pushed them — media is still processing).
+    const after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    const afterPatch: Record<string, string> = { ...(after ?? {}) };
+    if (imagesEdited) delete afterPatch.modelPicture;
+    rows[idx] = { ...row, ...afterPatch, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
-    return jsonResponse({ ok: true, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut }] });
+    return jsonResponse({ ok: true, row: afterPatch, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut }] });
   }
 
   if (intent === "match_shopify_and_lock") {
@@ -6743,42 +6726,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const linkedId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
     if (!linkedId) return jsonResponse({ ok: false, error: "not_linked" });
     const gid = linkedId.startsWith("gid://shopify/Product/") ? linkedId : `gid://shopify/Product/${linkedId.replace(/\D/g, "")}`;
-    const resp = await shopifyGraphql<{ data?: { product?: {
-      id?: string; descriptionHtml?: string; productType?: string; tags?: string[]; vendor?: string;
-      seo?: { title?: string; description?: string };
-      variants?: { nodes?: Array<{ compareAtPrice?: string | null; inventoryItem?: { harmonizedSystemCode?: string | null; countryCodeOfOrigin?: string | null } }> };
-    } | null }; errors?: unknown }>(session.shop, session.accessToken, `
-      query UnlockPull($id: ID!) {
-        product(id: $id) {
-          id descriptionHtml productType tags vendor
-          seo { title description }
-          variants(first: 1) { nodes { compareAtPrice inventoryItem { harmonizedSystemCode countryCodeOfOrigin } } }
-        }
-      }
+    // Existence check first (null product = deleted in Shopify).
+    const resp = await shopifyGraphql<{ data?: { product?: { id?: string } | null }; errors?: unknown }>(session.shop, session.accessToken, `
+      query UnlockExists($id: ID!) { product(id: $id) { id } }
     `, { id: gid });
     if (resp === null || resp.errors) return jsonResponse({ ok: false, error: "verify_failed" });
-    const product = resp.data?.product ?? null;
-    if (!product?.id) {
+    if (!resp.data?.product?.id) {
       // Product was deleted in Shopify → clear the whole link so it can be made
       // again (same as the auto-prune), rather than unlocking a ghost.
       rows[idx] = { ...row, [COL_ROW_SHOPIFY_PRODUCT_ID]: "", [COL_ROW_SHOPIFY_HANDLE]: "", [COL_ROW_SHOPIFY_CREATED_AT]: "", [COL_ROW_SHOPIFY_STATUS]: "", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_EDITED]: "" };
       await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
       return jsonResponse({ ok: true, index: idx, deleted: true });
     }
-    const v0 = product.variants?.nodes?.[0] ?? {};
-    const shopTags = Array.isArray(product.tags) ? product.tags.map((t) => String(t).trim()).filter(Boolean).filter((t) => { const s = t.toLowerCase(); return s !== "pre-order" && !s.startsWith("pre-order: ") && !s.startsWith("pre-order ships "); }).join(", ") : "";
-    // Shopify's current values for every field unlock CAN overwrite.
-    const shopifyValues: Record<string, string> = {
-      description: String(product.descriptionHtml ?? ""),
-      productType: String(product.productType ?? ""),
-      vendor: String(product.vendor ?? ""),
-      seoTitle: String(product.seo?.title ?? ""),
-      seoDescription: String(product.seo?.description ?? ""),
-      tags: shopTags,
-      compareAtPrice: v0.compareAtPrice ? String(v0.compareAtPrice) : "",
-      hsCode: String(v0.inventoryItem?.harmonizedSystemCode ?? ""),
-      countryOfOrigin: String(v0.inventoryItem?.countryCodeOfOrigin ?? ""),
-    };
+    // FULL pull of Shopify's current values (name, price, compare-at, SKU,
+    // barcode, description, type, vendor, tags, SEO, HS/country, colour,
+    // categories, category metafields, images, status) so the portal row is an
+    // exact mirror of Shopify before any edit — unlock never pushes anything.
+    const shopifyValues = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    if (!shopifyValues) return jsonResponse({ ok: false, error: "verify_failed" });
     // Preserve the user's in-progress edits: pull from Shopify ONLY for fields the
     // user did NOT edit while locked; leave edited fields as they are in the row.
     const editedSet = new Set((row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
@@ -6786,9 +6751,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     for (const [key, value] of Object.entries(shopifyValues)) {
       if (!editedSet.has(key)) pulled[key] = value;
     }
-    // If edits were preserved they still aren't in Shopify → keep the row "dirty"
-    // so it shows "Update in Shopify". No preserved edits → clean.
-    rows[idx] = { ...row, ...pulled, [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: editedSet.size ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: "" };
+    // Keep the edited-field list (instead of clearing it): those edits still
+    // aren't in Shopify, and the push only sends fields in this list.
+    rows[idx] = { ...row, ...pulled, [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: editedSet.size ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: Array.from(editedSet).join(",") };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
     return jsonResponse({ ok: true, index: idx, unlocked: true, fields: pulled, preserved: Array.from(editedSet) });
   }
@@ -11854,7 +11819,7 @@ const COL_ROW_SHOPIFY_EDITED = "__shopifyEditedFields";
 // The row fields that `unlock_collection_row_shopify` OVERWRITES from Shopify —
 // i.e. the only fields at risk of being wiped by unlock. Kept in one place so the
 // edit-tracking (client) and the unlock pull (server) agree on the exact set.
-const SHOPIFY_UNLOCK_PULL_FIELDS = ["description", "productType", "vendor", "seoTitle", "seoDescription", "tags", "compareAtPrice", "hsCode", "countryOfOrigin"];
+const SHOPIFY_UNLOCK_PULL_FIELDS = ["name", "price", "compareAtPrice", "sku", "barcode", "description", "productType", "vendor", "seoTitle", "seoDescription", "tags", "hsCode", "countryOfOrigin", "colour", "categories", "modelPicture", "__categoryMetafields"];
 // Columns that PUSH to the Shopify product — editing these on a LOCKED row is
 // blocked until the row is unlocked (then they push on "Update in Shopify").
 // Everything NOT in here (status, sample, loading notes, factory notes, ETA,
@@ -12841,6 +12806,239 @@ async function createShopifyProductFromRow(
     console.log(`[collection category metafields] product ${product.id}: attempted ${categoryAttempted}, wrote ${categoryWrote}${categoryErrors.length ? `, errors: ${categoryErrors.join("; ")}` : ""}`);
   }
   return { ok: true, productId: String(product.id), handle: String(product.handle ?? ""), categoryErrors, categoryAttempted, categoryWrote };
+}
+
+// UPDATE an already-linked Shopify product from a collection row — SAFE mode.
+// Sends ONLY the fields the user edited in the portal since unlock (editedSet)
+// and never deletes anything in Shopify:
+//   • product fields  → productUpdate (only edited ones: title, description,
+//                       type, vendor, tags, SEO, category)
+//   • variant fields  → productVariantsBulkUpdate on the EXISTING variants
+//                       (price, compare-at, SKU, barcode, cost, HS, country) —
+//                       variants are never replaced or removed
+//   • new sizes       → productVariantsBulkCreate, only for a size that is in the
+//                       edited SKU list but missing in Shopify
+//   • metafields      → metafieldsSet (upsert, never deletes others)
+// Unlike productSet (used for CREATE), nothing Shopify has that the portal
+// didn't touch is overwritten or wiped.
+async function updateLinkedShopifyProduct(
+  shop: string,
+  accessToken: string,
+  productId: string,
+  row: Record<string, string>,
+  editedSet: Set<string>,
+  opts: { inrPerAud?: number | null; thbPerAud?: number | null; currency?: "INR" | "THB" } = {},
+): Promise<CollectionPushResult> {
+  const gid = productId.startsWith("gid://") ? productId : `gid://shopify/Product/${productId.replace(/\D/g, "")}`;
+  const ed = (k: string) => editedSet.has(k);
+  const errors: string[] = [];
+  const gqlErr = (json: any, path: string): string[] => {
+    const ue = (json?.data?.[path]?.userErrors ?? []).map((e: { field?: string[]; message?: string }) => `${(e.field ?? []).join(".")}: ${e.message || "error"}`);
+    const top = Array.isArray(json?.errors) ? json.errors.map((e: { message?: string }) => String(e?.message ?? "")).filter(Boolean) : [];
+    return json === null ? [`${path}: no response from Shopify`] : [...top, ...ue];
+  };
+
+  // Current state of the product (needed for tags, variants and option names).
+  const cur = await shopifyGraphql<any>(shop, accessToken, `
+    query KeUpdCur($id: ID!) {
+      product(id: $id) {
+        id handle tags
+        options { name }
+        variants(first: 100) {
+          nodes { id price compareAtPrice sku barcode selectedOptions { name value } }
+        }
+      }
+    }
+  `, { id: gid });
+  const product = cur?.data?.product;
+  if (!product?.id) return { ok: false, errors: ["Couldn't read the product from Shopify — nothing was changed."] };
+  type CurVariant = { id: string; price: string; compareAtPrice: string | null; sku: string | null; barcode: string | null; selectedOptions: Array<{ name: string; value: string }> };
+  const curVariants: CurVariant[] = product.variants?.nodes ?? [];
+
+  // ── 1) Product-level fields (only edited ones) ──
+  const pin: Record<string, unknown> = { id: gid };
+  if (ed("name")) { const t = (row.name ?? "").trim(); if (t) pin.title = t; }
+  if (ed("description")) pin.descriptionHtml = (row.description ?? "").trim();
+  if (ed("productType")) pin.productType = (row.productType ?? "").trim();
+  if (ed("vendor")) { const v = (row.vendor ?? "").trim(); if (v) pin.vendor = v; }
+  if (ed("tags")) {
+    const isPreorderTag = (t: string) => { const x = t.trim().toLowerCase(); return x === "pre-order" || x.startsWith("pre-order: ") || x.startsWith("pre-order ships "); };
+    const tags = (row.tags ?? "").split(/\s*,\s*/).map((t) => t.trim()).filter(Boolean).filter((t) => !isPreorderTag(t));
+    // Pre-order tags are owned by the pre-order system — always keep Shopify's.
+    for (const t of (product.tags ?? []) as string[]) if (isPreorderTag(String(t)) && !tags.some((x) => x.toLowerCase() === String(t).toLowerCase())) tags.push(String(t));
+    pin.tags = tags;
+  }
+  if (ed("seoTitle") || ed("seoDescription")) {
+    const seo: Record<string, string> = {};
+    if (ed("seoTitle")) seo.title = (row.seoTitle ?? "").trim();
+    if (ed("seoDescription")) seo.description = (row.seoDescription ?? "").trim();
+    pin.seo = seo;
+  }
+  let categoryMfs: Array<{ namespace: string; key: string; type: string; value: string }> = [];
+  if (ed(COL_ROW_CATEGORY_METAFIELDS)) {
+    try {
+      const cat = JSON.parse((row[COL_ROW_CATEGORY_METAFIELDS] ?? "").trim() || "null") as CategoryMetafieldBlob | null;
+      if (cat?.categoryId) pin.category = cat.categoryId;
+      categoryMfs = (cat?.metafields ?? [])
+        .filter((mf) => mf?.key && mf?.type && String(mf?.value ?? "").trim())
+        .map((mf) => ({ namespace: "shopify", key: mf.key, type: mf.type, value: mf.value }));
+    } catch { /* malformed blob → leave Shopify's category alone */ }
+  }
+  if (Object.keys(pin).length > 1) {
+    const r = await shopifyGraphql<any>(shop, accessToken, `
+      mutation KeUpdProduct($product: ProductUpdateInput!) {
+        productUpdate(product: $product) { product { id } userErrors { field message } }
+      }
+    `, { product: pin });
+    errors.push(...gqlErr(r, "productUpdate"));
+  }
+
+  // ── 2) Variant-level fields (existing variants only) ──
+  const sizeOf = (v: CurVariant): string => {
+    const opt = v.selectedOptions.find((o) => o.name.toLowerCase() !== "title") ?? v.selectedOptions[0];
+    return opt?.value ?? "";
+  };
+  const canon = (x: string) => collectionCanonSize(x);
+  // Map a multi-line SKU/barcode cell onto Shopify's variants. Same count as
+  // Shopify → by position (that's the order unlock pulled them in). Otherwise
+  // match each line to a variant by its size suffix; a single base value on a
+  // multi-size product expands to base + size suffix. Unmatched variants keep
+  // their current value.
+  const mapLines = (cell: string, isSku: boolean): Map<string, string> => {
+    const out = new Map<string, string>();
+    const lines = (cell ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    if (!lines.length || !curVariants.length) return out;
+    if (lines.length === curVariants.length) { curVariants.forEach((v, i) => out.set(v.id, lines[i])); return out; }
+    if (lines.length === 1 && curVariants.length > 1) {
+      const base = deriveCollectionSkuBase(lines[0]);
+      if (!base) return out;
+      for (const v of curVariants) out.set(v.id, `${isSku ? "K" : ""}${base}${collectionSizeSfx(sizeOf(v))}`);
+      return out;
+    }
+    // Longest suffix first so "XXL" isn't grabbed by "XL" / "L".
+    const bySfx = curVariants.map((v) => ({ v, sfx: collectionSizeSfx(sizeOf(v)).toUpperCase() })).filter((x) => x.sfx).sort((a, b) => b.sfx.length - a.sfx.length);
+    const used = new Set<string>();
+    for (const line of lines) {
+      const u = line.toUpperCase();
+      const hit = bySfx.find((x) => !used.has(x.v.id) && u.endsWith(x.sfx) && /\d$/.test(u.slice(0, u.length - x.sfx.length)));
+      if (hit) { used.add(hit.v.id); out.set(hit.v.id, line); }
+    }
+    return out;
+  };
+  const skuMap = ed("sku") ? mapLines(row.sku ?? "", true) : new Map<string, string>();
+  const barcodeMap = ed("barcode") ? mapLines(row.barcode ?? "", false) : new Map<string, string>();
+
+  const newPrice = ed("price") && (row.price ?? "").trim() && Number(row.price) > 0 ? String(Number(row.price)) : null;
+  const compareEdited = ed("compareAtPrice");
+  const newCompare = compareEdited ? ((row.compareAtPrice ?? "").trim() && Number(row.compareAtPrice) > 0 ? String(Number(row.compareAtPrice)) : null) : undefined;
+  let cost: string | null = null;
+  if (ed("priceRupees")) {
+    const rupees = Number((row.priceRupees ?? "").trim()) || 0;
+    const aud = rupees > 0 ? (opts.currency === "THB" ? convertBahtToAud(rupees, opts.thbPerAud) : convertRupeesToAud(rupees, opts.inrPerAud)) : null;
+    if (aud != null) cost = String(Math.round(aud * 100) / 100);
+  }
+  const hs = ed("hsCode") ? (row.hsCode ?? "").trim() : null;
+  const country = ed("countryOfOrigin") ? (row.countryOfOrigin ?? "").trim().toUpperCase().slice(0, 2) : null;
+
+  const vUpdates: Array<Record<string, unknown>> = [];
+  for (const v of curVariants) {
+    const u: Record<string, unknown> = { id: v.id };
+    const ii: Record<string, unknown> = {};
+    if (newPrice && newPrice !== String(Number(v.price))) {
+      u.price = newPrice;
+      // Karma East convention: compare-at = RRP = price. If this variant followed
+      // it (compare-at equal to the old price), move compare-at with the price;
+      // a different compare-at (e.g. a sale) is left alone.
+      if (!compareEdited && v.compareAtPrice != null && Number(v.compareAtPrice) === Number(v.price)) u.compareAtPrice = newPrice;
+    }
+    if (compareEdited) u.compareAtPrice = newCompare;
+    const sku = skuMap.get(v.id);
+    if (sku && sku !== (v.sku ?? "")) ii.sku = sku;
+    const bc = barcodeMap.get(v.id);
+    if (bc && bc !== (v.barcode ?? "")) u.barcode = bc;
+    if (cost) ii.cost = cost;
+    if (hs) ii.harmonizedSystemCode = hs;
+    if (country && country.length === 2) ii.countryCodeOfOrigin = country;
+    if (Object.keys(ii).length) u.inventoryItem = ii;
+    if (Object.keys(u).length > 1) vUpdates.push(u);
+  }
+  if (vUpdates.length) {
+    const r = await shopifyGraphql<any>(shop, accessToken, `
+      mutation KeUpdVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+        productVariantsBulkUpdate(productId: $productId, variants: $variants) { productVariants { id } userErrors { field message } }
+      }
+    `, { productId: gid, variants: vUpdates });
+    errors.push(...gqlErr(r, "productVariantsBulkUpdate"));
+  }
+
+  // ── 3) New sizes: only sizes the user put in the edited SKU list that Shopify
+  //       doesn't have yet. Existing variants are never removed. ──
+  const sizeOptionName = (product.options ?? []).map((o: { name: string }) => o.name).find((n: string) => n.toLowerCase() === "size") ?? null;
+  if (ed("sku") && sizeOptionName && !(Number(row.freeSize ?? 0) > 0)) {
+    const have = new Set(curVariants.map((v) => canon(sizeOf(v))));
+    const skuLines = (row.sku ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const bcLines = (row.barcode ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const priceForNew = newPrice ?? (curVariants[0]?.price != null ? String(Number(curVariants[0].price)) : null);
+    const compareForNew = compareEdited ? newCompare : (curVariants[0]?.compareAtPrice ?? null);
+    const creates: Array<Record<string, unknown>> = [];
+    for (const [colId, label] of COLLECTION_SIZE_COLUMN_LABELS) {
+      if (!((Number(row[colId]) || 0) > 0) || have.has(canon(label))) continue;
+      const sfx = collectionSizeSfx(label).toUpperCase();
+      const sku = skuLines.find((l) => l.toUpperCase().endsWith(sfx) && /\d$/.test(l.toUpperCase().slice(0, l.length - sfx.length)));
+      if (!sku) continue; // not in the SKU list the user pushed → don't add
+      const bc = bcLines.find((l) => l.toUpperCase().endsWith(sfx) && /\d$/.test(l.toUpperCase().slice(0, l.length - sfx.length)));
+      const ii: Record<string, unknown> = { tracked: true, sku };
+      if (cost) ii.cost = cost;
+      creates.push({
+        optionValues: [{ optionName: sizeOptionName, name: label }],
+        ...(priceForNew ? { price: priceForNew } : {}),
+        ...(compareForNew ? { compareAtPrice: compareForNew } : {}),
+        ...(bc ? { barcode: bc } : {}),
+        inventoryPolicy: "DENY",
+        inventoryItem: ii,
+      });
+    }
+    if (creates.length) {
+      const r = await shopifyGraphql<any>(shop, accessToken, `
+        mutation KeAddVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+          productVariantsBulkCreate(productId: $productId, variants: $variants) { productVariants { id } userErrors { field message } }
+        }
+      `, { productId: gid, variants: creates });
+      errors.push(...gqlErr(r, "productVariantsBulkCreate"));
+    }
+  }
+
+  // ── 4) Metafields (upsert only) ──
+  const mfs: Array<{ namespace: string; key: string; type: string; value: string }> = [];
+  const colour = ed("colour") ? (row.colour ?? "").trim() : "";
+  const categories = ed("categories") ? (row.categories ?? "").trim() : "";
+  if (colour || categories) {
+    const mfTypes = await getProductMetafieldTypes(shop, accessToken).catch(() => ({} as Record<string, string>));
+    const pushMf = (key: string, value: string) => {
+      const defType = mfTypes[key] || "single_line_text_field";
+      if (defType.startsWith("list.")) {
+        const arr = value.split(",").map((x) => x.trim()).filter(Boolean);
+        mfs.push({ namespace: "custom", key, type: defType, value: JSON.stringify(arr.length ? arr : [value]) });
+      } else mfs.push({ namespace: "custom", key, type: defType, value });
+    };
+    if (colour) pushMf("colour", colour);
+    if (categories) pushMf("categories", categories);
+  }
+  const allMfs = [...mfs, ...categoryMfs];
+  let categoryWrote = 0;
+  const categoryErrors: string[] = [];
+  if (allMfs.length) {
+    const r = await shopifyGraphql<any>(shop, accessToken, `
+      mutation KeUpdMetafields($metafields: [MetafieldsSetInput!]!) {
+        metafieldsSet(metafields: $metafields) { metafields { id } userErrors { field message } }
+      }
+    `, { metafields: allMfs.map((m) => ({ ownerId: gid, ...m })) });
+    categoryErrors.push(...gqlErr(r, "metafieldsSet"));
+    categoryWrote = (r?.data?.metafieldsSet?.metafields ?? []).length;
+  }
+
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, productId: gid, handle: String(product.handle ?? ""), categoryErrors, categoryAttempted: allMfs.length, categoryWrote };
 }
 
 // Upload local image bytes to Shopify via a staged upload; returns the
@@ -21838,6 +22036,13 @@ function CollectionSpreadsheetPage({
           const base = deriveCollectionSkuBase(patched.sku ?? "");
           if (base) {
             const gen = buildCollectionSkuBarcode(patched, base);
+            // On a linked row a regenerated SKU/barcode is a real Shopify-bound
+            // change (e.g. a new size) — track it so the push sends it.
+            if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim() && (gen.sku !== (r.sku ?? "") || gen.barcode !== (r.barcode ?? ""))) {
+              const edited = new Set((patched[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+              edited.add("sku"); edited.add("barcode");
+              patched[COL_ROW_SHOPIFY_EDITED] = Array.from(edited).join(",");
+            }
             patched.sku = gen.sku;
             patched.barcode = gen.barcode;
           }
@@ -22118,7 +22323,7 @@ function CollectionSpreadsheetPage({
     fd.set("rowIndex", String(idx));
     enqueueJob(`update:${idx}`, fd, (data) => {
       if (data?.ok && Array.isArray(data.results)) {
-        setRows((prev) => { const next = [...prev]; for (const r of data.results) { if (r?.ok && next[r.index]) next[r.index] = { ...next[r.index], [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1" }; } return next; });
+        setRows((prev) => { const next = [...prev]; for (const r of data.results) { if (r?.ok && next[r.index]) next[r.index] = { ...next[r.index], ...(data.row && typeof data.row === "object" ? data.row : {}), [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" }; } return next; });
         const r0 = data.results[0];
         if ((r0?.imageErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but some images failed: ${r0.imageErrors.join(" | ")}`, tone: "err" });
         else if ((r0?.categoryErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but category metafields failed: ${r0.categoryErrors.join("; ")}`, tone: "err" });
@@ -22132,7 +22337,7 @@ function CollectionSpreadsheetPage({
   // haven't edited (your in-progress edits are kept), then resume portal control.
   const unlockRow = (idx: number, skipConfirm = false) => {
     if (!(rows[idx]?.[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return;
-    if (!skipConfirm && !window.confirm("Unlock and pull the latest from Shopify?\n\nFields you've already edited here are KEPT. For everything you haven't touched (description, tags, product type, vendor, SEO, etc.), Shopify's current values are pulled in. Then you can push changes from the portal again.")) return;
+    if (!skipConfirm && !window.confirm("Unlock and pull the latest from Shopify?\n\nNothing is sent to Shopify by unlocking. Shopify's current name, price, SKU, barcode, description, tags, SEO, colour, category, images etc. are pulled in here (fields you've already edited are kept). \"Update in Shopify\" then sends ONLY the fields you change — nothing else in Shopify is touched.")) return;
     const fd = new FormData();
     fd.set("intent", "unlock_collection_row_shopify");
     fd.set("collectionId", String(listItem.id));
@@ -22142,7 +22347,7 @@ function CollectionSpreadsheetPage({
       const i = typeof data.index === "number" ? data.index : idx;
       if (data.unlocked) {
         const preserved = Array.isArray(data.preserved) ? data.preserved : [];
-        setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
+        setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: preserved.join(",") }; return next; });
         setPushStatus({ msg: preserved.length ? `Row ${i + 1}: unlocked — kept your edits, pulled the rest from Shopify.` : `Row ${i + 1}: unlocked — pulled the latest from Shopify.`, tone: "ok" });
       } else if (data.deleted) {
         setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], [COL_ROW_SHOPIFY_PRODUCT_ID]: "", [COL_ROW_SHOPIFY_HANDLE]: "", [COL_ROW_SHOPIFY_CREATED_AT]: "", [COL_ROW_SHOPIFY_STATUS]: "", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
@@ -22162,7 +22367,7 @@ function CollectionSpreadsheetPage({
     const i = data.index;
     if (data.unlocked) {
       const preserved = Array.isArray((data as { preserved?: unknown }).preserved) ? (data as { preserved: string[] }).preserved : [];
-      setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
+      setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: preserved.join(",") }; return next; });
       setPushStatus({ msg: preserved.length ? `Unlocked — kept your edit${preserved.length > 1 ? "s" : ""} and pulled the rest from Shopify. Press "Update in Shopify" to push.` : "Unlocked — pulled the latest from Shopify. You can edit and push again.", tone: "ok" });
     } else if (data.deleted) {
       setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], [COL_ROW_SHOPIFY_PRODUCT_ID]: "", [COL_ROW_SHOPIFY_HANDLE]: "", [COL_ROW_SHOPIFY_CREATED_AT]: "", [COL_ROW_SHOPIFY_STATUS]: "", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
@@ -23016,7 +23221,13 @@ function CollectionSpreadsheetPage({
                                     const next = prev.map((r, i) => {
                                       if (i !== rIdx) return r;
                                       const patched: Record<string, string> = { ...r, [COL_ROW_CATEGORY_METAFIELDS]: blob };
-                                      if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) patched[COL_ROW_SHOPIFY_DIRTY] = "1";
+                                      if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) {
+                                        patched[COL_ROW_SHOPIFY_DIRTY] = "1";
+                                        // Track it so "Update in Shopify" pushes the category (it only sends edited fields).
+                                        const edited = new Set((patched[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+                                        edited.add(COL_ROW_CATEGORY_METAFIELDS);
+                                        patched[COL_ROW_SHOPIFY_EDITED] = Array.from(edited).join(",");
+                                      }
                                       return patched;
                                     });
                                     persistRows(next, prev, `Edit category metafields on row ${rIdx + 1}`);
