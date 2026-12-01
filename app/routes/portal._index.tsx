@@ -22562,6 +22562,8 @@ function CollectionSpreadsheetPage({
             collectionId={listItem.id}
             shopDomain={shopDomain}
             costCurrency={costCurrency}
+            inrPerAud={inrPerAudCachedRate}
+            thbPerAud={thbPerAudCachedRate}
           />
         );
       })()}
@@ -24206,7 +24208,7 @@ function ProductEditorRichText({ html, readOnly, onChange, resetKey, collectionI
 }
 
 function ProductEditorModal({
-  row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency,
+  row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud,
 }: {
   row: Record<string, string>;
   locked: boolean;
@@ -24219,6 +24221,8 @@ function ProductEditorModal({
   collectionId?: number;
   shopDomain?: string | null;
   costCurrency?: "INR" | "THB";
+  inrPerAud?: number | null;
+  thbPerAud?: number | null;
 }) {
   const pick = (r: Record<string, string>) => {
     const d: Record<string, string> = {};
@@ -24228,6 +24232,16 @@ function ProductEditorModal({
   const [draft, setDraft] = useState<Record<string, string>>(() => pick(row));
   // Re-seed from the row when it gets unlocked (unlock pulls Shopify's latest).
   useEffect(() => { setDraft(pick(row)); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
+  // Cost per item is shown/edited in A$ (like Shopify). It's stored as the
+  // production price (₹ / ฿) and converted with the same FX rate + buffer the
+  // sheet's "Unit A$" column uses, so both always agree.
+  const isThb = costCurrency === "THB";
+  const fxDiv = isThb
+    ? (thbPerAud && thbPerAud > FX_BAHT_BUFFER ? thbPerAud - FX_BAHT_BUFFER : null)
+    : (inrPerAud && inrPerAud > FX_RUPEE_BUFFER ? inrPerAud - FX_RUPEE_BUFFER : null);
+  const audFromLocal = (local: string) => { const n = Number(local) || 0; return fxDiv && n > 0 ? (Math.round((n / fxDiv) * 100) / 100).toFixed(2) : ""; };
+  const [costAudText, setCostAudText] = useState(() => audFromLocal(String(row.priceRupees ?? "")));
+  useEffect(() => { setCostAudText(audFromLocal(String(row.priceRupees ?? ""))); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
   const readOnly = locked && linked;
   const set = (k: string, v: string) => { if (!readOnly) setDraft((d) => ({ ...d, [k]: v })); };
   const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
@@ -24353,7 +24367,38 @@ function ProductEditorModal({
                 {field("price", "Price", { type: "number", prefix: "A$" })}
                 {field("compareAtPrice", "Compare-at price", { type: "number", prefix: "A$" })}
               </div>
-              {field("priceRupees", `Cost per item (production, ${costCurrency === "THB" ? "฿" : "₹"})`, { type: "number", prefix: costCurrency === "THB" ? "฿" : "₹", help: "Converted to AUD for Shopify's cost per item." })}
+              {(() => {
+                const price = Number(draft.price) || 0;
+                const cost = Number(costAudText) || 0;
+                const profit = price > 0 && cost > 0 ? price - cost : null;
+                const margin = profit !== null && price > 0 ? (profit / price) * 100 : null;
+                const sym = isThb ? "฿" : "₹";
+                return (
+                  <>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 12, alignItems: "start" }}>
+                      {fxDiv ? (
+                        <label style={lbl}>
+                          Cost per item
+                          <span style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                            <span style={{ position: "absolute", left: 11, color: "#616161", fontSize: 16 }}>A$</span>
+                            <input type="number" className="no-number-arrows" value={costAudText} readOnly={readOnly}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setCostAudText(v);
+                                const n = Number(v);
+                                set("priceRupees", v.trim() && n > 0 ? String(Math.round(n * fxDiv)) : "");
+                              }}
+                              style={{ ...inp, paddingLeft: 36 }} />
+                          </span>
+                        </label>
+                      ) : field("priceRupees", `Cost per item (${sym})`, { type: "number", prefix: sym, help: "Exchange rate unavailable — enter the production price." })}
+                      <div style={lbl}>Profit<div style={{ ...inp, background: "#f7f7f7", color: "#616161" }}>{profit !== null ? `A$${profit.toFixed(2)}` : "--"}</div></div>
+                      <div style={lbl}>Margin<div style={{ ...inp, background: "#f7f7f7", color: "#616161" }}>{margin !== null ? `${margin.toFixed(1)}%` : "--"}</div></div>
+                    </div>
+                    {fxDiv && <span style={hint}>Customers won't see this. Saved as the production price {draft.priceRupees ? `(${sym}${draft.priceRupees})` : ""} at today's rate — same as the sheet's Unit A$.</span>}
+                  </>
+                );
+              })()}
             </div>
 
             <div style={card}>
