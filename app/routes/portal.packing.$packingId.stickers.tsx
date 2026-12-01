@@ -1,6 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import PDFDocument from "pdfkit";
 import prisma from "../db.server";
+import { requirePortalPageAccess } from "../mcp/portal-session.server.mjs";
 
 // Landscape A4 PDF, one sub-table per box. Each sub-table mirrors the
 // packing list columns: Box | Name | Free Size | XS | S | M | L | XL |
@@ -27,7 +28,8 @@ function normalizeQtys(value: unknown): Record<string, number> {
   return out;
 }
 
-export const loader = async ({ params }: LoaderFunctionArgs) => {
+export const loader = async ({ params, request }: LoaderFunctionArgs) => {
+  await requirePortalPageAccess(prisma, request, process.env.PORTAL_SESSION_SECRET, "packing");
   const packingId = Number(params.packingId);
   if (!Number.isFinite(packingId) || packingId <= 0) {
     throw new Response("Invalid packing list id", { status: 400 });
@@ -264,6 +266,7 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
   return new Response(pdfBuffer, {
     headers: {
       "Content-Type": "application/pdf",
+      "Cache-Control": "no-store",
       "Content-Disposition": `attachment; filename="stickers-${safeName}.pdf"`,
       "Content-Length": String(pdfBuffer.length),
     },

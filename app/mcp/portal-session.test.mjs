@@ -213,3 +213,21 @@ test('auxiliary page policy requires explicit current page grants, never stored 
   assert.equal(canReadPortalPage({ ...staff, active: false }, 'fabric'), false);
   assert.equal(canReadPortalPage(null, 'fabric'), false);
 });
+
+import { requirePortalPageAccess } from './portal-session.server.mjs';
+test('direct document guard denies anonymous, wrong page and revoked access; accepts current grant', async () => {
+  const f = requestFixture();
+  const denied = async (promise, status) => assert.rejects(promise, err => err instanceof Response && err.status === status && err.headers.get('cache-control') === 'no-store');
+  await denied(requirePortalPageAccess(f.db, requestWithCookie('supplier_portal_user=synthetic-user'), key, 'packing', now), 401);
+  const registered = await createRegisteredPortalSession(f.store, user, key, now);
+  const req = requestWithCookie('supplier_portal_session=' + registered);
+  await denied(requirePortalPageAccess(f.db, req, key, 'packing', now), 403);
+  await denied(requirePortalPageAccess(f.db, req, key, 'jj-restock', now), 403);
+  f.setAccounts([{ ...user, name: 'Synthetic User', pageAccess: { packing: true, 'jj-restock': true } }]);
+  assert.equal((await requirePortalPageAccess(f.db, req, key, 'packing', now)).id, user.id);
+  assert.equal((await requirePortalPageAccess(f.db, req, key, 'jj-restock', now)).id, user.id);
+  f.setAccounts([{ ...user, name: 'Synthetic User', pageAccess: { packing: false, 'jj-restock': true } }]);
+  await denied(requirePortalPageAccess(f.db, req, key, 'packing', now), 403);
+  await revokeRegisteredPortalSession(f.store, registered);
+  await denied(requirePortalPageAccess(f.db, req, key, 'jj-restock', now), 401);
+});

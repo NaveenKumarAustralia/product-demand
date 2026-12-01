@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { requirePortalPageAccess } from "../mcp/portal-session.server.mjs";
 
 // Streams the JJ Restock orders as an .xlsx with the product image embedded
 // in each order's first row. One row per ordered variant (qty > 0), grouped
@@ -46,6 +47,7 @@ async function fetchImage(url: string): Promise<{ buffer: Buffer; ext: "png" | "
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  await requirePortalPageAccess(prisma, request, process.env.PORTAL_SESSION_SECRET, "jj-restock");
   const url = new URL(request.url);
   const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
 

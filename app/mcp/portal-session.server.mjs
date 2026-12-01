@@ -242,3 +242,11 @@ export function canReadPortalThreadPage(identity, entityType, field) {
   if (entityType === 'fabric_row') return canReadPortalPage(identity, 'fabric');
   return false;
 }
+
+// Guard direct resource loaders before any business lookup or document generation.
+export async function requirePortalPageAccess(db, request, key, page, now = Date.now()) {
+  const identity = await readPortalRequestIdentity(db, request, key, now);
+  if (!identity) throw new Response('Unauthorized', { status: 401, headers: { 'Cache-Control': 'no-store' } });
+  if (!canReadPortalPage(identity, page)) throw new Response('Forbidden', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+  return identity;
+}

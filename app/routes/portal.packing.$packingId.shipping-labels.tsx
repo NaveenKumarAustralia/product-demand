@@ -1,6 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import PDFDocument from "pdfkit";
 import prisma from "../db.server";
+import { requirePortalPageAccess } from "../mcp/portal-session.server.mjs";
 
 // One A4-landscape shipping label per box. Top: invoice number + "BOX
 // N/total". Body: To address (Karma East) on the left and From address
@@ -25,7 +26,8 @@ const FROM_ADDRESS_LINES = [
 ];
 const DELIVERY_INSTRUCTIONS = "Delivery Instructions: To be delivered on plain pallets only";
 
-export const loader = async ({ params }: LoaderFunctionArgs) => {
+export const loader = async ({ params, request }: LoaderFunctionArgs) => {
+  await requirePortalPageAccess(prisma, request, process.env.PORTAL_SESSION_SECRET, "packing");
   const packingId = Number(params.packingId);
   if (!Number.isFinite(packingId) || packingId <= 0) {
     throw new Response("Invalid packing list id", { status: 400 });
@@ -167,6 +169,7 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
   return new Response(pdfBuffer, {
     headers: {
       "Content-Type": "application/pdf",
+      "Cache-Control": "no-store",
       "Content-Disposition": `attachment; filename="shipping-labels-${safeName}.pdf"`,
       "Content-Length": String(pdfBuffer.length),
     },
