@@ -23919,13 +23919,216 @@ const PRODUCT_EDITOR_FIELDS = [
   "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
   "hsCode", "countryOfOrigin", COL_ROW_CATEGORY_METAFIELDS,
 ] as const;
-function productEditorThumbs(value: string): string[] {
-  try {
-    const arr = JSON.parse(value || "[]");
-    if (!Array.isArray(arr)) return [];
-    return arr.map((x: unknown) => (typeof x === "string" ? x : String((x as { thumb?: string })?.thumb ?? ""))).filter(Boolean);
-  } catch { return value && /^https?:/.test(value) ? [value] : []; }
+// Shopify-style media gallery for the product editor: first item large (2×2),
+// then square tiles, a "+N" tile when there are more, and a dashed "+" tile that
+// opens the photo manager straight on Dropbox. Drag to reorder; hover-checkbox to
+// select + "Delete files". Works on the same modelPicture value as the sheet.
+function ProductEditorMediaGallery({ value, onChange, readOnly, productInfo, collectionId, rowName }: { value: string; onChange: (next: string) => void; readOnly: boolean; productInfo?: ProductInfo; collectionId?: number; rowName?: string }) {
+  const items = useMemo(() => parseMultiImageValue(value), [value]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [overIdx, setOverIdx] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [manager, setManager] = useState<null | "dropbox" | "manage">(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { setSelected(new Set()); }, [value]);
+  const srcOf = (e: CollectionImageEntry) => e.thumb || (e.key ? `/portal/collection-image/${e.key}` : "");
+  const commit = (next: CollectionImageEntry[]) => { if (!readOnly) onChange(serializeMultiImageValue(next)); };
+  const addEntries = (incoming: CollectionImageEntry[]) => {
+    const { kept, skipped } = dropDuplicateImages(items, incoming);
+    if (skipped) { setNotice(`${skipped} duplicate image${skipped > 1 ? "s" : ""} skipped — already added.`); window.setTimeout(() => setNotice(null), 3500); }
+    if (kept.length) commit([...items, ...kept]);
+  };
+  const addFiles = async (files: FileList | File[] | null | undefined) => {
+    if (readOnly || !files) return;
+    const imgs = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    if (!imgs.length) return;
+    setBusy(true);
+    try {
+      const urls = await Promise.all(imgs.map((f) => compressImageToDataUrl(f)));
+      addEntries(imgs.map((f, i) => ({ thumb: urls[i], filename: f.name || undefined })));
+    } finally { setBusy(false); }
+  };
+  const move = (from: number, to: number) => {
+    if (from === to) return;
+    const next = [...items];
+    const [m] = next.splice(from, 1);
+    next.splice(to, 0, m);
+    commit(next);
+  };
+  const toggle = (i: number) => setSelected((s) => { const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n; });
+  const deleteSelected = () => {
+    if (!selected.size || !window.confirm(`Delete ${selected.size} file${selected.size > 1 ? "s" : ""}?`)) return;
+    commit(items.filter((_, i) => !selected.has(i)));
+  };
+  // Shopify shows big + 6 tiles, then "+N" in the 8th slot (two rows of 5 with
+  // the add tile). Show everything once "+N" is clicked.
+  const LIMIT = readOnly ? 8 : 7;
+  const overflow = !showAll && items.length > LIMIT ? items.length - (LIMIT - 1) : 0;
+  const visible = overflow ? items.slice(0, LIMIT - 1) : items;
+  const tile: React.CSSProperties = { position: "relative", aspectRatio: "1 / 1", borderRadius: 10, overflow: "hidden", background: "#fff", border: "1px solid #d4d4d4" };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", minHeight: 26 }}>
+        {selected.size ? (
+          <>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, fontWeight: 600, color: "#303030", cursor: "pointer" }}>
+              <input type="checkbox" checked={selected.size === items.length} onChange={(e) => setSelected(e.target.checked ? new Set(items.map((_, i) => i)) : new Set())} style={{ width: 16, height: 16 }} />
+              {selected.size} file{selected.size > 1 ? "s" : ""} selected
+            </label>
+            <button type="button" onClick={deleteSelected} style={{ background: "transparent", border: "none", color: "#8e1f0b", fontSize: 15, fontWeight: 600, cursor: "pointer" }}>Delete files</button>
+          </>
+        ) : (
+          <span style={{ fontSize: 15, fontWeight: 500, color: "#303030" }}>Media</span>
+        )}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 8 }}>
+        {visible.map((e, i) => {
+          const isSel = selected.has(i);
+          return (
+            <div
+              key={i + (e.key ?? e.thumb.slice(-24))}
+              draggable={!readOnly}
+              onDragStart={() => setDragIdx(i)}
+              onDragOver={(ev) => { if (dragIdx !== null) { ev.preventDefault(); setOverIdx(i); } }}
+              onDragEnd={() => { setDragIdx(null); setOverIdx(null); }}
+              onDrop={(ev) => { ev.preventDefault(); if (dragIdx !== null) move(dragIdx, i); setDragIdx(null); setOverIdx(null); }}
+              className="ke-media-tile"
+              style={{
+                ...tile,
+                gridColumn: i === 0 ? "span 2" : undefined, gridRow: i === 0 ? "span 2" : undefined,
+                border: overIdx === i && dragIdx !== i ? "2px solid #005bd3" : isSel ? "2px solid #303030" : tile.border,
+                cursor: readOnly ? "default" : "grab", opacity: dragIdx === i ? 0.4 : 1,
+              }}
+            >
+              {e.kind === "video"
+                ? <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "#f1f1f1", fontSize: 26 }}>▶</div>
+                : <img src={srcOf(e)} alt={e.alt ?? ""} draggable={false} style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />}
+              {!readOnly && (
+                <input type="checkbox" checked={isSel} onChange={() => toggle(i)} onClick={(ev) => ev.stopPropagation()} className="ke-media-check"
+                  style={{ position: "absolute", top: 8, left: 8, width: 18, height: 18, cursor: "pointer", ...(isSel || selected.size ? { opacity: 1 } : {}) }} />
+              )}
+            </div>
+          );
+        })}
+        {overflow > 0 && (
+          <button type="button" onClick={() => setShowAll(true)} title="Show all media"
+            style={{ ...tile, border: "none", cursor: "pointer", background: "#6b6b6b", color: "#fff", fontSize: 20, fontWeight: 600, padding: 0 }}>
+            {items[LIMIT - 1] && items[LIMIT - 1].kind !== "video" && <img src={srcOf(items[LIMIT - 1])} alt="" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", filter: "blur(6px)", opacity: 0.35 }} />}
+            <span style={{ position: "relative" }}>+{overflow}</span>
+          </button>
+        )}
+        {!readOnly && (
+          <button type="button" onClick={() => setManager("dropbox")} title="Add media (Dropbox, upload, product info)"
+            onDragOver={(ev) => { if (dragIdx === null) ev.preventDefault(); }}
+            onDrop={(ev) => { if (dragIdx === null) { ev.preventDefault(); void addFiles(ev.dataTransfer.files); } }}
+            style={{ ...tile, border: "1px dashed #8a8a8a", background: "#f7f7f7", cursor: "pointer", fontSize: 24, color: "#303030", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, ...(items.length === 0 ? { gridColumn: "span 5", aspectRatio: "auto", minHeight: 150 } : {}) }}>
+            {busy ? "…" : "+"}
+          </button>
+        )}
+      </div>
+      {notice && <span style={{ fontSize: 14, color: "#8a4b00" }}>{notice}</span>}
+      {!readOnly && items.length > 0 && (
+        <button type="button" onClick={() => setManager("manage")} style={{ alignSelf: "flex-start", background: "transparent", border: "none", color: "#005bd3", fontSize: 14, cursor: "pointer", padding: 0 }}>Edit alt text &amp; more options</button>
+      )}
+      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => { void addFiles(e.target.files); e.target.value = ""; }} />
+      <style>{`.ke-media-tile .ke-media-check{opacity:0;transition:opacity .12s}.ke-media-tile:hover .ke-media-check{opacity:1}`}</style>
+      {manager && (
+        <CollectionImageManagerModal
+          images={items}
+          busy={busy}
+          productInfo={productInfo}
+          collectionId={collectionId}
+          rowName={rowName}
+          onClose={() => setManager(null)}
+          onAddFiles={addFiles}
+          onCommit={commit}
+          onAddEntries={addEntries}
+          dupNotice={notice}
+          onPickFile={() => fileRef.current?.click()}
+          fileRef={fileRef}
+          startWithDropbox={manager === "dropbox"}
+        />
+      )}
+    </div>
+  );
 }
+
+// Shopify-style rich-text editor (toolbar: paragraph/heading, B I U, text
+// colour, alignment, link, image, lists, outdent/indent, clear formatting and a
+// </> HTML view). contentEditable + execCommand, like the description popup.
+function ProductEditorRichText({ html, readOnly, onChange, resetKey }: { html: string; readOnly: boolean; onChange: (html: string) => void; resetKey: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [htmlMode, setHtmlMode] = useState(false);
+  const [block, setBlock] = useState("p");
+  useEffect(() => { if (ref.current && ref.current.innerHTML !== html) ref.current.innerHTML = html || ""; /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [resetKey, htmlMode]);
+  const emit = () => onChange(ref.current?.innerHTML ?? "");
+  const exec = (cmd: string, arg?: string) => { if (readOnly) return; ref.current?.focus(); document.execCommand(cmd, false, arg); emit(); };
+  const syncBlock = () => {
+    const v = String(document.queryCommandValue("formatBlock") || "p").toLowerCase().replace(/[<>]/g, "");
+    setBlock(["h1", "h2", "h3", "h4", "h5", "h6", "blockquote"].includes(v) ? v : "p");
+  };
+  const ico: React.CSSProperties = { minWidth: 30, height: 30, border: "none", background: "transparent", borderRadius: 6, cursor: readOnly ? "default" : "pointer", fontSize: 16, color: "#303030", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 6px", fontFamily: "inherit" };
+  const sep = <span style={{ width: 1, height: 20, background: "#e3e3e3", margin: "0 4px" }} />;
+  const B = ({ t, children, onClick, active }: { t: string; children: React.ReactNode; onClick: () => void; active?: boolean }) => (
+    <button type="button" title={t} disabled={readOnly} onMouseDown={(e) => e.preventDefault()} onClick={onClick} style={{ ...ico, background: active ? "#e3e3e3" : "transparent" }}>{children}</button>
+  );
+  return (
+    <div style={{ border: "1px solid #8a8a8a", borderRadius: 12, overflow: "hidden", background: readOnly ? "#f7f7f7" : "#fff" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 2, padding: "5px 8px", borderBottom: "1px solid #e3e3e3", background: "#fff" }}>
+        <select value={block} disabled={readOnly || htmlMode} onChange={(e) => { setBlock(e.target.value); exec("formatBlock", e.target.value === "p" ? "<p>" : `<${e.target.value}>`); }}
+          title="Text style" style={{ height: 30, border: "none", background: "transparent", fontSize: 15, fontWeight: 500, color: "#303030", fontFamily: "inherit", cursor: "pointer", padding: "0 4px" }}>
+          <option value="p">Paragraph</option>
+          <option value="h1">Heading 1</option><option value="h2">Heading 2</option><option value="h3">Heading 3</option>
+          <option value="h4">Heading 4</option><option value="h5">Heading 5</option><option value="h6">Heading 6</option>
+          <option value="blockquote">Blockquote</option>
+        </select>
+        {sep}
+        {!htmlMode && <>
+          <B t="Bold" onClick={() => exec("bold")}><b>B</b></B>
+          <B t="Italic" onClick={() => exec("italic")}><i style={{ fontFamily: "Georgia, serif" }}>I</i></B>
+          <B t="Underline" onClick={() => exec("underline")}><u>U</u></B>
+          <label title="Text colour" style={{ ...ico, position: "relative" }}>
+            <span style={{ textDecoration: "underline", textDecorationThickness: 3, textUnderlineOffset: 2 }}>A</span><span style={{ fontSize: 11, marginLeft: 2 }}>▾</span>
+            <input type="color" disabled={readOnly} onChange={(e) => exec("foreColor", e.target.value)} style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer" }} />
+          </label>
+          {sep}
+          <select disabled={readOnly} defaultValue="" onChange={(e) => { if (e.target.value) exec(e.target.value); e.target.value = ""; }} title="Alignment"
+            style={{ height: 30, border: "none", background: "transparent", fontSize: 15, color: "#303030", cursor: "pointer", fontFamily: "inherit" }}>
+            <option value="" disabled>≡</option>
+            <option value="justifyLeft">Align left</option><option value="justifyCenter">Align centre</option>
+            <option value="justifyRight">Align right</option><option value="justifyFull">Justify</option>
+          </select>
+          {sep}
+          <B t="Insert link" onClick={() => { const u = window.prompt("Link URL:", "https://")?.trim(); if (u) exec("createLink", u); }}>🔗</B>
+          <B t="Insert image (URL)" onClick={() => { const u = window.prompt("Image URL:", "https://")?.trim(); if (u) exec("insertImage", u); }}>🖼</B>
+          {sep}
+          <B t="Bulleted list" onClick={() => exec("insertUnorderedList")}>•≡</B>
+          <B t="Numbered list" onClick={() => exec("insertOrderedList")}>1≡</B>
+          <B t="Outdent" onClick={() => exec("outdent")}>⇤</B>
+          <B t="Indent" onClick={() => exec("indent")}>⇥</B>
+          {sep}
+          <B t="Clear formatting" onClick={() => exec("removeFormat")}>⊘</B>
+        </>}
+        <span style={{ marginLeft: "auto" }} />
+        <B t={htmlMode ? "Show formatted text" : "Show HTML"} active={htmlMode} onClick={() => setHtmlMode((m) => !m)}>&lt;/&gt;</B>
+      </div>
+      {htmlMode ? (
+        <textarea value={html} readOnly={readOnly} onChange={(e) => onChange(e.target.value)}
+          style={{ display: "block", width: "100%", minHeight: 260, border: "none", outline: "none", resize: "vertical", padding: "12px 14px", fontFamily: "ui-monospace, Menlo, monospace", fontSize: 13.5, lineHeight: 1.5, color: "#303030", background: "transparent", boxSizing: "border-box" }} />
+      ) : (
+        <div ref={ref} contentEditable={!readOnly} suppressContentEditableWarning
+          onInput={emit} onKeyUp={syncBlock} onMouseUp={syncBlock}
+          className="ke-rte"
+          style={{ minHeight: 260, maxHeight: 480, overflowY: "auto", padding: "12px 16px", fontSize: 16, lineHeight: 1.55, color: "#303030", outline: "none", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" }} />
+      )}
+      <style>{`.ke-rte a{color:#005bd3}.ke-rte p{margin:0 0 0.6em}.ke-rte ul,.ke-rte ol{margin:0 0 0.6em;padding-left:1.6em}.ke-rte img{max-width:100%}`}</style>
+    </div>
+  );
+}
+
 function ProductEditorModal({
   row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency,
 }: {
@@ -23966,14 +24169,6 @@ function ProductEditorModal({
     return () => document.removeEventListener("keydown", onKey);
   });
 
-  // Rich-text description (same commands as the description popup).
-  const editorRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (editorRef.current && editorRef.current.innerHTML !== draft.description) editorRef.current.innerHTML = draft.description || "";
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locked]);
-  const exec = (cmd: string, arg?: string) => { document.execCommand(cmd, false, arg); editorRef.current?.focus(); set("description", editorRef.current?.innerHTML ?? ""); };
-
   // Variants: one line per size in the SKU / barcode cells.
   const orderedSizes = COLLECTION_SIZE_COLUMN_LABELS.filter(([id]) => (Number(row[id]) || 0) > 0).map(([id, label]) => ({ label, qty: Number(row[id]) || 0 }));
   const skuLines = (draft.sku ?? "").split(/\r?\n/);
@@ -23994,7 +24189,6 @@ function ProductEditorModal({
     set(k, lines.join("\n").replace(/\n+$/, ""));
   };
 
-  const thumbs = productEditorThumbs(draft.modelPicture);
   const numericId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/\D/g, "");
   const adminHref = numericId && shopDomain ? `https://${shopDomain}/admin/products/${numericId}` : "";
   const status = (row[COL_ROW_SHOPIFY_STATUS] ?? "").toUpperCase();
@@ -24005,7 +24199,6 @@ function ProductEditorModal({
   const lbl: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 5, fontSize: 15, color: "#303030", fontWeight: 500 };
   const inp: React.CSSProperties = { border: "1px solid #8a8a8a", borderRadius: 8, padding: "8px 11px", fontSize: 16, fontFamily: "inherit", color: "#303030", background: readOnly ? "#f7f7f7" : "#fff", outline: "none", width: "100%", boxSizing: "border-box" };
   const hint: React.CSSProperties = { fontSize: 14, color: "#616161" };
-  const tbBtn: React.CSSProperties = { minWidth: 30, height: 30, border: "none", background: "transparent", borderRadius: 6, cursor: "pointer", fontSize: 16, color: "#303030", padding: "0 7px" };
   const field = (k: string, label: string, opts: { type?: string; placeholder?: string; prefix?: string; help?: string } = {}) => (
     <label style={lbl}>
       {label}
@@ -24058,39 +24251,21 @@ function ProductEditorModal({
               {field("name", "Title", { placeholder: "Short sleeve t-shirt" })}
               <div style={lbl}>
                 Description
-                <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, overflow: "hidden", background: readOnly ? "#f7f7f7" : "#fff" }}>
-                  {!readOnly && (
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 2, padding: 4, borderBottom: "1px solid #e3e3e3", background: "#f7f7f7" }}>
-                      {([["B", "bold"], ["I", "italic"], ["U", "underline"], ["• List", "insertUnorderedList"], ["1. List", "insertOrderedList"], ["Clear", "removeFormat"]] as const).map(([l, c]) => (
-                        <button key={c} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => exec(c)} style={{ ...tbBtn, fontWeight: l === "B" ? 800 : 500, fontStyle: l === "I" ? "italic" : "normal", textDecoration: l === "U" ? "underline" : "none" }}>{l}</button>
-                      ))}
-                      <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { const u = window.prompt("Link URL:", "https://")?.trim(); if (u) exec("createLink", u); }} style={tbBtn}>🔗</button>
-                    </div>
-                  )}
-                  <div ref={editorRef} contentEditable={!readOnly} suppressContentEditableWarning
-                    onInput={() => set("description", editorRef.current?.innerHTML ?? "")}
-                    style={{ minHeight: 220, maxHeight: 460, overflowY: "auto", padding: "12px 14px", fontSize: 16, lineHeight: 1.6, color: "#303030", outline: "none" }} />
-                </div>
+                <ProductEditorRichText html={draft.description} readOnly={readOnly} resetKey={locked ? "l" : "u"} onChange={(v) => set("description", v)} />
               </div>
             </div>
 
             <div style={card}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <h3 style={h}>Media</h3>
-                <div style={{ width: 120 }}>
-                  <CollectionMultiImageCell value={draft.modelPicture} onCommit={(v) => set("modelPicture", v)} productInfo={productInfo} collectionId={collectionId} rowName={draft.name} locked={readOnly} />
+              <ProductEditorMediaGallery value={draft.modelPicture} onChange={(v) => set("modelPicture", v)} readOnly={readOnly} productInfo={productInfo} collectionId={collectionId} rowName={draft.name} />
+              <div style={lbl}>
+                Category
+                <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, background: readOnly ? "#f7f7f7" : "#fff" }}>
+                  <CollectionCategoryCell value={draft[COL_ROW_CATEGORY_METAFIELDS]} productId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} linked={linked} locked={readOnly}
+                    ctx={{ name: draft.name, productType: draft.productType, fabric: row.fabric ?? "", description: draft.description }}
+                    onSave={(blob) => set(COL_ROW_CATEGORY_METAFIELDS, blob)} />
                 </div>
+                <span style={hint}>Determines tax rates and adds metafields to improve search, filters, and cross-channel sales.</span>
               </div>
-              {thumbs.length ? (
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 10 }}>
-                  {thumbs.map((src, i) => (
-                    <div key={src + i} style={{ position: "relative", aspectRatio: "3 / 4", borderRadius: 8, overflow: "hidden", border: "1px solid #e3e3e3", background: "#f7f7f7", gridColumn: i === 0 ? "span 2" : undefined, gridRow: i === 0 ? "span 2" : undefined }}>
-                      <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                    </div>
-                  ))}
-                </div>
-              ) : <span style={hint}>No media yet — use the picture box above to add photos.</span>}
-              <span style={hint}>Click the picture box to add, remove or reorder photos.</span>
             </div>
 
             <div style={card}>
@@ -24157,13 +24332,6 @@ function ProductEditorModal({
 
             <div style={card}>
               <h3 style={h}>Product organization</h3>
-              <div style={lbl}>Category &amp; metafields
-                <div style={{ border: "1px solid #e3e3e3", borderRadius: 8 }}>
-                  <CollectionCategoryCell value={draft[COL_ROW_CATEGORY_METAFIELDS]} productId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} linked={linked} locked={readOnly}
-                    ctx={{ name: draft.name, productType: draft.productType, fabric: row.fabric ?? "", description: draft.description }}
-                    onSave={(blob) => set(COL_ROW_CATEGORY_METAFIELDS, blob)} />
-                </div>
-              </div>
               <div style={lbl}>Type
                 <div style={{ border: "1px solid #e3e3e3", borderRadius: 8, pointerEvents: readOnly ? "none" : undefined }}>
                   <CollectionProductTypeCell value={draft.productType} onCommit={(v) => set("productType", v)} />
@@ -26144,7 +26312,7 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
 // add more. Saves immediately via onCommit on every change so the user
 // can close at any time without losing edits.
 function CollectionImageManagerModal({
-  images, busy, locked = false, unlocking = false, onUnlock, productInfo, collectionId, rowName, onClose, onAddFiles, onCommit, onAddEntries, dupNotice, onPickFile, onPickStyleName, fileRef,
+  images, busy, locked = false, unlocking = false, onUnlock, productInfo, collectionId, rowName, onClose, onAddFiles, onCommit, onAddEntries, dupNotice, onPickFile, onPickStyleName, fileRef, startWithDropbox = false,
 }: {
   images: CollectionImageEntry[];
   busy: boolean;
@@ -26162,8 +26330,9 @@ function CollectionImageManagerModal({
   onPickFile: () => void;
   onPickStyleName?: (styleName: string) => void;
   fileRef: React.RefObject<HTMLInputElement | null>;
+  startWithDropbox?: boolean;
 }) {
-  const [dropboxOpen, setDropboxOpen] = useState(false);
+  const [dropboxOpen, setDropboxOpen] = useState(startWithDropbox);
   const [piSearch, setPiSearch] = useState("");
   // Product-info style images are fetched on demand (the Collections page ships
   // an image-stripped product-info for speed). Search runs server-side, and the
