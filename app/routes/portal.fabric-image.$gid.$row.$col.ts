@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { requirePortalPageAccess } from "../mcp/portal-session.server.mjs";
 
 // Serves one fabric cell image as a real binary HTTP response. The fabric
 // sheets blob keeps images as `data:image/...;base64,...` strings inside a
@@ -12,7 +13,8 @@ import prisma from "../db.server";
 
 const FABRIC_MANUAL_SHEETS_KEY = "production-portal-fabric-manual-sheets-v1";
 
-export async function loader({ params }: LoaderFunctionArgs) {
+export async function loader({ params, request }: LoaderFunctionArgs) {
+  await requirePortalPageAccess(prisma, request, process.env.PORTAL_SESSION_SECRET, "fabric");
   const gid = String(params.gid ?? "").trim();
   const row = Number(String(params.row ?? ""));
   const colRaw = String(params.col ?? "").replace(/\.(png|jpe?g|webp|gif|avif)$/i, "");
@@ -56,14 +58,13 @@ export async function loader({ params }: LoaderFunctionArgs) {
     return new Response("Decode failed", { status: 500 });
   }
 
-  // The `?v=<updatedAt>` cache buster on the URL changes whenever any cell
-  // in the blob changes, so we can safely cache forever — the URL itself
-  // signals invalidation.
+  // Recheck current staff permissions on every request; do not cache private bytes.
   return new Response(bytes as BodyInit, {
     status: 200,
     headers: {
       "Content-Type": mimeType,
-      "Cache-Control": "private, max-age=31536000, immutable",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
       "Content-Length": String(bytes.byteLength),
     },
   });
