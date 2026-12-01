@@ -6643,7 +6643,30 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (imagesEdited) {
       try {
         const imgs = parseMultiImageValue(row.modelPicture ?? "");
-        if (imgs.length) {
+        // ALT-ONLY edit? Same Shopify media, same order, only alt text differs →
+        // update the alt on the existing media (fileUpdate) instead of
+        // re-uploading every photo.
+        let altOnlyDone = false;
+        if (imgs.length && imgs.every((e) => e.kind !== "video" && (e.src ?? "").startsWith("shopify-media:"))) {
+          const pgid = linkedId.startsWith("gid://") ? linkedId : `gid://shopify/Product/${linkedId.replace(/\D/g, "")}`;
+          const cur = await shopifyGraphql<any>(session.shop, session.accessToken, `
+            query KeMediaIds($id: ID!) { product(id: $id) { media(first: 50) { nodes { id ... on MediaImage { alt } } } } }
+          `, { id: pgid });
+          const curNodes: Array<{ id: string; alt?: string | null }> | undefined = cur?.data?.product?.media?.nodes;
+          const wantIds = imgs.map((e) => (e.src ?? "").slice("shopify-media:".length));
+          if (curNodes && curNodes.length === wantIds.length && curNodes.every((n, i) => n.id === wantIds[i])) {
+            const changes = imgs.map((e, i) => ({ id: wantIds[i], alt: (e.alt ?? "").trim(), was: String(curNodes[i].alt ?? "").trim() })).filter((c) => c.alt !== c.was);
+            if (changes.length) {
+              const r = await shopifyGraphql<any>(session.shop, session.accessToken, `
+                mutation KeAltOnly($files: [FileUpdateInput!]!) { fileUpdate(files: $files) { files { id } userErrors { field message } } }
+              `, { files: changes.map((c) => ({ id: c.id, alt: c.alt })) });
+              const ue = (r?.data?.fileUpdate?.userErrors ?? []) as Array<{ message?: string }>;
+              if (r === null || r?.errors || ue.length) imgErrorsOut = [`alt text: ${ue[0]?.message ?? "update failed"}`];
+            }
+            altOnlyDone = true;
+          }
+        }
+        if (imgs.length && !altOnlyDone) {
           // replaceExisting: pushRowImagesToShopify stages every new image FIRST
           // (downloading any cdn.shopify.com bytes while they still exist), then
           // deletes the old media, then creates — so re-referenced CDN files
@@ -24656,6 +24679,53 @@ function ProductEditorModal({
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // ✨ Auto alt text: when the product is editable, fill every photo that has
+  // no alt text (Kat's rules: SEO file name + description, plain colours,
+  // 100% cotton, features) — on open and whenever photos are added.
+  const [altBusyCount, setAltBusyCount] = useState(0);
+  const [altKick, setAltKick] = useState(0);
+  const altRunning = useRef(false);
+  const altTriedIds = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (readOnly || altRunning.current) return;
+    const idOf = (e: CollectionImageEntry) => e.src ?? e.key ?? e.thumb.slice(-48);
+    const todo = parseMultiImageValue(draft.modelPicture ?? "").filter((e) => e.kind !== "video" && !(e.alt ?? "").trim() && !altTriedIds.current.has(idOf(e)));
+    if (!todo.length) { setAltBusyCount(0); return; }
+    altRunning.current = true;
+    setAltBusyCount(todo.length);
+    const target = todo[0];
+    altTriedIds.current.add(idOf(target));
+    void (async () => {
+      try {
+        const dataUrl = await collectionImageToDataUrl(target);
+        if (!dataUrl) return;
+        let fabric = "";
+        try { const cat = JSON.parse(draft[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; fabric = (cat?.metafields ?? []).filter((m) => m.key === "fabric").flatMap((m) => m.names ?? []).join(", "); } catch { /* none */ }
+        const fd = new FormData();
+        fd.set("image", dataUrl);
+        fd.set("productName", draft.name ?? "");
+        fd.set("description", draft.description ?? "");
+        fd.set("productType", draft.productType ?? "");
+        fd.set("fabric", fabric);
+        fd.set("fileName", target.filename || (/^https?:/.test(target.thumb) ? target.thumb : ""));
+        const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
+        const json = await res.json() as { ok?: boolean; text?: string };
+        const text = (json.ok && json.text ? json.text : "").trim();
+        if (!text) return;
+        setDraft((d) => {
+          const list = parseMultiImageValue(d.modelPicture ?? "");
+          const k = list.findIndex((e) => idOf(e) === idOf(target) && !(e.alt ?? "").trim());
+          if (k < 0) return d;
+          list[k] = { ...list[k], alt: text };
+          const next: Record<string, string> = { ...d, modelPicture: serializeMultiImageValue(list) };
+          if (list.every((e) => e.kind === "video" || (e.alt ?? "").trim())) next.imageAltText = "1";
+          return next;
+        });
+      } catch { /* skip this photo */ }
+      finally { altRunning.current = false; setAltBusyCount((n) => Math.max(0, n - 1)); setAltKick((n) => n + 1); }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly, draft.modelPicture, altKick]);
   const [pubs, setPubs] = useState<null | { ok: boolean; list: Array<{ id: string; name: string }> }>(null);
   // Judge.me stats + the style tag Judge.me groups on (e.g. "Frankie Dress" for
   // "Frankie Dress Nila") — the tag-based product group shares reviews per style.
@@ -24760,6 +24830,33 @@ function ProductEditorModal({
 
             <div style={card}>
               <ProductEditorMediaGallery value={draft.modelPicture} onChange={(v) => set("modelPicture", v)} readOnly={readOnly} productInfo={productInfo} collectionId={collectionId} rowName={draft.name} />
+              {(() => {
+                const imgs = parseMultiImageValue(draft.modelPicture ?? "");
+                const photos = imgs.map((e, i) => ({ e, i })).filter((x) => x.e.kind !== "video");
+                if (!photos.length) return null;
+                const missing = photos.filter((x) => !(x.e.alt ?? "").trim()).length;
+                return (
+                  <details open={missing > 0 || altBusyCount > 0} style={{ border: "1px solid #ebebeb", borderRadius: 8, padding: "8px 12px" }}>
+                    <summary style={{ cursor: "pointer", fontSize: 15, fontWeight: 600, color: "#303030" }}>
+                      Alt text {altBusyCount > 0 ? <span style={{ fontWeight: 500, color: "#005bd3" }}>· ✨ writing… ({altBusyCount} left)</span> : missing ? <span style={{ fontWeight: 500, color: "#8a4b00" }}>· {missing} missing</span> : <span style={{ fontWeight: 500, color: "#15803d" }}>· all {photos.length} done</span>}
+                    </summary>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                      {photos.map(({ e, i }) => (
+                        <div key={i + (e.src ?? e.key ?? e.thumb.slice(-24))} style={{ display: "grid", gridTemplateColumns: "64px 1fr", gap: 10, alignItems: "start" }}>
+                          <img src={e.thumb || (e.key ? `/portal/collection-image/${e.key}` : "")} alt="" style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 6, border: "1px solid #e3e3e3" }} />
+                          <CollectionImageAltEditor entry={e} productName={draft.name} readOnly={readOnly}
+                            onChange={(alt) => setDraft((d) => {
+                              const list = parseMultiImageValue(d.modelPicture ?? "");
+                              if (!list[i]) return d;
+                              list[i] = { ...list[i], alt };
+                              return { ...d, modelPicture: serializeMultiImageValue(list) };
+                            })} />
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                );
+              })()}
               <div style={lbl}>
                 Category
                 <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, background: readOnly ? "#f7f7f7" : "#fff" }}>

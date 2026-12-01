@@ -74,7 +74,7 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
         id status title descriptionHtml productType vendor tags templateSuffix
         seo { title description }
         category { id fullName }
-        media(first: 25) { nodes { ... on MediaImage { image { url } } } }
+        media(first: 25) { nodes { ... on MediaImage { id alt image { url } } } }
         metafields(first: 250) {
           nodes {
             namespace key type value
@@ -147,12 +147,14 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
     const kept = shopTags.filter((t: string) => { const s = t.toLowerCase(); return s !== "pre-order" && !s.startsWith("pre-order: ") && !s.startsWith("pre-order ships "); });
     if (product.tags !== undefined) pulled.tags = kept.join(", ");
   }
-  // Images → Model Picture (JSON array of CDN URLs). Only when Shopify has
+  // Images → Model Picture: [{thumb: CDN url, alt, src: "shopify-media:<id>"}]
+  // — the alt text shows in the portal, and `src` lets an alt-only edit update
+  // the existing Shopify media instead of re-uploading. Only when Shopify has
   // images, so an empty/partial fetch never wipes the row.
-  const imageUrls: string[] = (product.media?.nodes ?? [])
-    .map((n: { image?: { url?: string } }) => String(n?.image?.url ?? ""))
-    .filter((u: string) => !!u);
-  if (imageUrls.length) pulled.modelPicture = JSON.stringify(imageUrls);
+  const images = (product.media?.nodes ?? [])
+    .map((n: { id?: string; alt?: string | null; image?: { url?: string } }) => ({ thumb: String(n?.image?.url ?? ""), alt: String(n?.alt ?? "").trim(), id: String(n?.id ?? "") }))
+    .filter((x: { thumb: string }) => !!x.thumb);
+  if (images.length) pulled.modelPicture = JSON.stringify(images.map((x: { thumb: string; alt: string; id: string }) => ({ thumb: x.thumb, ...(x.alt ? { alt: x.alt } : {}), ...(x.id ? { src: `shopify-media:${x.id}` } : {}) })));
   const catBlob = buildCategoryBlob(product);
   if (catBlob) pulled[K_CATEGORY] = JSON.stringify(catBlob);
   // Publishing (sales channels + scheduled date). Separate query because it
