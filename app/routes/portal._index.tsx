@@ -11833,7 +11833,7 @@ const SHOPIFY_UNLOCK_PULL_FIELDS = ["name", "price", "compareAtPrice", "sku", "b
 const SHOPIFY_SYNCED_COLUMN_IDS = new Set<string>([
   "name", "sku", "barcode", "description", "productType", "vendor", "tags",
   "seoTitle", "seoDescription", "price", "priceRupees", "compareAtPrice",
-  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture", "templateSuffix",
+  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture", "templateSuffix", "complementaryProducts",
 ]);
 // JSON blob (stringified) holding the Shopify CATEGORY (taxonomy) node + its
 // category metafields copied from the "Duplicate from" source, so a new product
@@ -13009,6 +13009,21 @@ async function updateLinkedShopifyProduct(
       `, { productId: gid, variants: creates });
       errors.push(...gqlErr(r, "productVariantsBulkCreate"));
     }
+  }
+
+  // ── 3b) Complementary products (Search & Discovery metafield) ──
+  if (ed("complementaryProducts")) {
+    let ids: string[] = [];
+    try { ids = (JSON.parse(row.complementaryProducts || "[]") as Array<{ id?: string }>).map((x) => String(x?.id ?? "")).filter(Boolean); } catch { ids = []; }
+    const ns = "shopify--discovery--product_recommendation", key = "complementary_products";
+    const r = ids.length
+      ? await shopifyGraphql<any>(shop, accessToken, `
+          mutation KeComplSet($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } } }
+        `, { m: [{ ownerId: gid, namespace: ns, key, type: "list.product_reference", value: JSON.stringify(ids) }] })
+      : await shopifyGraphql<any>(shop, accessToken, `
+          mutation KeComplDel($m: [MetafieldIdentifierInput!]!) { metafieldsDelete(metafields: $m) { deletedMetafields { key } userErrors { field message } } }
+        `, { m: [{ ownerId: gid, namespace: ns, key }] });
+    errors.push(...gqlErr(r, ids.length ? "metafieldsSet" : "metafieldsDelete").map((e) => `Complementary products: ${e}`));
   }
 
   // ── 4) Metafields (upsert only) ──
@@ -23923,7 +23938,9 @@ function CollectionChipDropdown({
 const PRODUCT_EDITOR_FIELDS = [
   "name", "description", "modelPicture", "sku", "barcode", "price", "compareAtPrice", "priceRupees",
   "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
-  "hsCode", "countryOfOrigin", "templateSuffix", COL_ROW_CATEGORY_METAFIELDS,
+  "hsCode", "countryOfOrigin", "templateSuffix", "complementaryProducts", COL_ROW_CATEGORY_METAFIELDS,
+  // Portal checklist ticks (portal-only, never sent to Shopify).
+  "complProducts", "schedules", "reviews", "swatches", "combineListing", "imageAltText",
 ] as const;
 // Shopify-style media gallery for the product editor: first item large (2×2),
 // then square tiles, a "+N" tile when there are more, and a dashed "+" tile that
@@ -24211,6 +24228,53 @@ function ProductEditorRichText({ html, readOnly, onChange, resetKey, collectionI
   );
 }
 
+// Pick Shopify products (complementary products). Value = JSON [{id,title}].
+function ProductEditorProductPicker({ value, onChange, readOnly, excludeId }: { value: string; onChange: (v: string) => void; readOnly: boolean; excludeId?: string }) {
+  const list = useMemo(() => { try { const a = JSON.parse(value || "[]"); return Array.isArray(a) ? (a as Array<{ id: string; title: string }>) : []; } catch { return []; } }, [value]);
+  const [q, setQ] = useState("");
+  const fetcher = useFetcher<{ products?: Array<{ id: string; title: string; thumbnail?: string }> }>();
+  useEffect(() => {
+    const t = q.trim();
+    if (t.length < 2) return;
+    const h = window.setTimeout(() => fetcher.load(`/api/collection-duplicate-search?q=${encodeURIComponent(t)}&limit=10`), 250);
+    return () => window.clearTimeout(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q]);
+  const save = (next: Array<{ id: string; title: string }>) => onChange(next.length ? JSON.stringify(next) : "");
+  const results = (fetcher.data?.products ?? []).filter((p) => p.id && p.id !== excludeId && !list.some((x) => x.id === p.id));
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {list.length ? list.map((p) => (
+          <span key={p.id} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "#f1f1f1", border: "1px solid #e3e3e3", borderRadius: 8, padding: "3px 8px", fontSize: 14.5, color: "#303030" }}>
+            {p.title || p.id.replace(/\D/g, "")}
+            {!readOnly && <button type="button" onClick={() => save(list.filter((x) => x.id !== p.id))} title="Remove" style={{ border: "none", background: "transparent", cursor: "pointer", color: "#616161", fontSize: 15, padding: 0 }}>×</button>}
+          </span>
+        )) : <span style={{ fontSize: 14, color: "#616161" }}>None yet</span>}
+      </div>
+      {!readOnly && (
+        <div style={{ position: "relative" }}>
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search products to add…"
+            style={{ border: "1px solid #8a8a8a", borderRadius: 8, padding: "7px 11px", fontSize: 15, width: "100%", boxSizing: "border-box", fontFamily: "inherit" }} />
+          {q.trim().length >= 2 && (
+            <div style={{ position: "absolute", top: "100%", left: 0, right: 0, zIndex: 5, background: "#fff", border: "1px solid #d4d4d4", borderRadius: 8, marginTop: 4, boxShadow: "0 8px 20px rgba(0,0,0,0.12)", maxHeight: 260, overflowY: "auto" }}>
+              {fetcher.state !== "idle" && <div style={{ padding: "8px 11px", fontSize: 14, color: "#616161" }}>Searching…</div>}
+              {fetcher.state === "idle" && !results.length && <div style={{ padding: "8px 11px", fontSize: 14, color: "#616161" }}>No products found</div>}
+              {results.map((p) => (
+                <button key={p.id} type="button" onClick={() => { save([...list, { id: p.id, title: p.title }]); setQ(""); }}
+                  style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", background: "transparent", border: "none", padding: "6px 10px", cursor: "pointer", fontSize: 14.5, color: "#303030" }}>
+                  {p.thumbnail ? <img src={p.thumbnail} alt="" style={{ width: 30, height: 30, objectFit: "cover", borderRadius: 4 }} /> : <span style={{ width: 30, height: 30, background: "#f1f1f1", borderRadius: 4 }} />}
+                  {p.title}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProductEditorModal({
   row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud, templateSuffixes,
 }: {
@@ -24249,6 +24313,7 @@ function ProductEditorModal({
   useEffect(() => { setCostAudText(audFromLocal(String(row.priceRupees ?? ""))); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
   const readOnly = locked && linked;
   const set = (k: string, v: string) => { if (!readOnly) setDraft((d) => ({ ...d, [k]: v })); };
+  const setTick = (k: string, on: boolean) => setDraft((d) => ({ ...d, [k]: on ? "1" : "" }));
   const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
   const dirty = changed.length > 0;
   const close = () => { if (dirty && !window.confirm("Discard your unsaved changes?")) return; onClose(); };
@@ -24321,6 +24386,9 @@ function ProductEditorModal({
         <button type="button" onClick={close} title="Close (Esc)" style={{ background: "transparent", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", lineHeight: 1 }}>←</button>
         <div style={{ fontSize: 17, fontWeight: 700, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{draft.name || "Untitled product"}</div>
         {dirty && !readOnly && <span style={{ fontSize: 14, color: "#fbbf24", fontWeight: 600 }}>Unsaved changes</span>}
+        {readOnly && dirty && (
+          <button type="button" onClick={save} title="Save the checklist ticks (portal-only)" style={{ background: "#fff", color: "#1a1a1a", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>Save</button>
+        )}
         {readOnly ? (
           <button type="button" onClick={onUnlock} disabled={unlocking} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 15, fontWeight: 700, cursor: unlocking ? "wait" : "pointer" }}>
             {unlocking ? "Unlocking…" : "🔓 Unlock to edit"}
@@ -24435,6 +24503,16 @@ function ProductEditorModal({
             </div>
 
             <div style={card}>
+              <h3 style={h}>Product metafields</h3>
+              <div style={lbl}>
+                Complementary products
+                <ProductEditorProductPicker value={draft.complementaryProducts ?? ""} readOnly={readOnly} excludeId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} onChange={(v) => set("complementaryProducts", v)} />
+                <span style={hint}>Shown as "Pairs well with" (Shopify Search &amp; Discovery).</span>
+              </div>
+              {field("colour", "Colour", { placeholder: "White, Blue", help: "Comma-separated (custom.colour)." })}
+            </div>
+
+            <div style={card}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                 <h3 style={h}>Category metafields</h3>
                 <span style={hint}>{catBlob?.categoryName ? catBlob.categoryName.split(">").map((x) => x.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
@@ -24511,6 +24589,17 @@ function ProductEditorModal({
                 <option value="">Default product</option>
                 {templateOptions.filter(Boolean).map((t) => <option key={t} value={t}>{t === "jj" ? "jj (product.jj)" : `product.${t}`}</option>)}
               </select>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Checklist</h3>
+              {([["complProducts", "Complementary products done"], ["schedules", "Schedule (activation) set"], ["reviews", "Reviews done (Judge.me)"], ["swatches", "Swatches done"], ["combineListing", "Combine listing done"], ["imageAltText", "Image alt text added"]] as const).map(([k, l]) => (
+                <label key={k} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, color: "#303030", cursor: "pointer" }}>
+                  <input type="checkbox" checked={(draft[k] ?? "") === "1"} onChange={(e) => setTick(k, e.target.checked)} style={{ width: 17, height: 17, cursor: "pointer" }} />
+                  {l}
+                </label>
+              ))}
+              <span style={hint}>Portal-only ticks — saved with the row, not sent to Shopify.</span>
             </div>
           </div>
         </div>

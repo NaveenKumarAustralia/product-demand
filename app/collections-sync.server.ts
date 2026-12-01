@@ -20,6 +20,9 @@ const K_LOCKED = "__shopifyLocked";
 const K_CATEGORY = "__categoryMetafields";
 const K_EDITED = "__shopifyEditedFields";
 const K_STATUS = "__shopifyStatus";
+// Shopify Search & Discovery "complementary products" metafield.
+const COMPL_NS = "shopify--discovery--product_recommendation";
+const COMPL_KEY = "complementary_products";
 
 
 async function gql(shop: string, token: string, query: string, variables: Record<string, unknown>) {
@@ -76,7 +79,7 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
           nodes {
             namespace key type value
             definition { name }
-            references(first: 40) { nodes { __typename ... on Metaobject { id displayName type } } }
+            references(first: 40) { nodes { __typename ... on Metaobject { id displayName type } ... on Product { id title } } }
             reference { __typename ... on Metaobject { id displayName type } }
           }
         }
@@ -118,6 +121,14 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   if (skuLines.length) pulled.sku = skuLines.join("\n");
   const barcodeLines = vNodes.map((v) => String(v?.barcode ?? "").trim()).filter(Boolean);
   if (barcodeLines.length) pulled.barcode = barcodeLines.join("\n");
+  // Complementary products (Search & Discovery metafield) → [{id,title}] JSON.
+  {
+    const mf = (product.metafields?.nodes ?? []).find((m: any) => String(m?.namespace ?? "") === COMPL_NS && String(m?.key ?? "") === COMPL_KEY);
+    const refs: Array<{ id: string; title: string }> = (mf?.references?.nodes ?? [])
+      .filter((r: any) => r?.__typename === "Product" && r?.id)
+      .map((r: any) => ({ id: String(r.id), title: String(r.title ?? "") }));
+    pulled.complementaryProducts = refs.length ? JSON.stringify(refs) : "";
+  }
   // colour / categories custom metafields (list types come back as JSON arrays).
   for (const key of ["colour", "categories"]) {
     const mf = (product.metafields?.nodes ?? []).find((m: any) => String(m?.namespace ?? "") === "custom" && String(m?.key ?? "") === key);
