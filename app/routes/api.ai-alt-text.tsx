@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
+import { loadColourPrints } from "../colour-print.server";
 
 // AI image ALT TEXT generation for Collections images. Sends the image to the
 // Anthropic Messages API (vision) and returns concise ecommerce alt text.
@@ -17,6 +18,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const form = await request.formData();
   const image = String(form.get("image") ?? "").trim();
   const productName = String(form.get("productName") ?? "").trim();
+  // Optional product context (sent by the sheet's auto-fill; the manual button
+  // sends only the name) — used for Kat's alt-text rules below.
+  const descriptionHtml = String(form.get("description") ?? "");
+  const productType = String(form.get("productType") ?? "").trim();
+  const fabric = String(form.get("fabric") ?? "").trim();
 
   const m = image.match(/^data:([^;]+);base64,(.+)$/s);
   if (!m) return Response.json({ ok: false, error: "No image (expected a base64 data URL)." });
@@ -24,8 +30,33 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const data = m[2];
   if (!ALLOWED_MEDIA.has(mediaType)) return Response.json({ ok: false, error: `Unsupported image type: ${mediaType}` });
 
-  const system = "You write ALT TEXT for fashion product photos on an online store. Be concise and factual: describe the garment type, colour/print, and the view or how it's shown (e.g. flat lay, on a model, close-up). 125 characters max. No quotes, no 'image of' / 'photo of', no marketing language. Output only the alt text.";
-  const user = `Write alt text for this product image.${productName ? ` The product is: ${productName}.` : ""}`;
+  // Plain-words colour/print from the Colours & Prints list: the entry whose
+  // name ends the product name ("Frankie Dress Nila" → "Nila").
+  const nameLc = productName.toLowerCase();
+  const cp = nameLc ? (await loadColourPrints().catch(() => [])).filter((e) => nameLc.endsWith(" " + e.name.toLowerCase()) || nameLc === e.name.toLowerCase()).sort((a, b) => b.name.length - a.name.length)[0] : undefined;
+  const descText = descriptionHtml.replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim().slice(0, 1500);
+  const isCorduroy = /corduroy/i.test(`${productName} ${productType} ${fabric}`);
+  const isCotton = isCorduroy || /cotton/i.test(fabric) || /100\s*%\s*cotton/i.test(descText);
+
+  // Karma East alt-text rules (from Kat).
+  const system = [
+    "You write ALT TEXT for fashion product photos on the Karma East online store.",
+    "Rules:",
+    "- Name the garment type plainly (e.g. corduroy pants, midi dress, collared top).",
+    "- Always give the colour/print in plain words a shopper would search (e.g. 'chocolate brown', 'white base with a blue floral print'). Never use the brand's own colour/print name on its own (e.g. not just 'Ganache' or 'Nila').",
+    "- If the product is cotton, always say '100% cotton'.",
+    "- Mention key features that show or are in the description: pockets, lining, collar, sleeve length, length (midi/maxi), buttons. All corduroy pants have pockets.",
+    "- Say how it's shown when useful (on a model, back view, flat lay, close-up of the print).",
+    "- 125 characters max. No quotes, no 'image of' / 'photo of', no marketing words. Output only the alt text.",
+  ].join("\n");
+  const facts = [
+    productName && `Product: ${productName}`,
+    productType && `Product type: ${productType}`,
+    cp && `${cp.kind === "colour" ? "Colour" : "Print"} "${cp.name}" in plain words: ${cp.description}`,
+    isCotton ? "Fabric: 100% cotton" : fabric ? `Fabric: ${fabric}` : "",
+    descText && `Description: ${descText}`,
+  ].filter(Boolean).join("\n");
+  const user = `Write alt text for this product image.\n${facts}`;
 
   try {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -33,7 +64,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
       body: JSON.stringify({
         model: MODEL,
-        max_tokens: 100,
+        max_tokens: 120,
         system,
         messages: [{
           role: "user",

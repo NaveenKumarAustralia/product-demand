@@ -22190,6 +22190,74 @@ function CollectionSpreadsheetPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listItem.id]);
 
+  // ── Auto alt text ─────────────────────────────────────────────────────
+  // While the sheet is open, fill missing image alt text one image at a time
+  // with the AI (Kat's rules + Colours & Prints list), so nobody has to press
+  // ✨ AI. Only rows NOT yet in Shopify: on a linked product an image change
+  // would re-upload its media on the next push. When every image of a row has
+  // alt text, the "Image alt text" tick is set.
+  const [altTick, setAltTick] = useState(0);
+  const altBusy = useRef(false);
+  const altTried = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (altBusy.current) return;
+    const entryId = (e: CollectionImageEntry) => e.key ?? e.thumb.slice(-48);
+    let job: { rowKey: string; row: Record<string, string>; entry: CollectionImageEntry; id: string } | null = null;
+    outer: for (const r of rows) {
+      if ((r[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) continue;
+      const rowKey = String(r.__rowKey ?? "");
+      if (!rowKey || !(r.modelPicture ?? "").trim()) continue;
+      for (const e of parseMultiImageValue(r.modelPicture ?? "")) {
+        if (e.kind === "video" || (e.alt ?? "").trim()) continue;
+        const id = `${rowKey}|${entryId(e)}`;
+        if (altTried.current.has(id)) continue;
+        job = { rowKey, row: r, entry: e, id };
+        break outer;
+      }
+    }
+    if (!job) return;
+    const j = job;
+    altBusy.current = true;
+    altTried.current.add(j.id);
+    void (async () => {
+      try {
+        const dataUrl = await collectionImageToDataUrl(j.entry);
+        if (!dataUrl) return;
+        let fabric = "";
+        try { const cat = JSON.parse(j.row[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; fabric = (cat?.metafields ?? []).filter((m) => m.key === "fabric").flatMap((m) => m.names ?? []).join(", "); } catch { /* none */ }
+        const fd = new FormData();
+        fd.set("image", dataUrl);
+        fd.set("productName", j.row.name ?? "");
+        fd.set("description", j.row.description ?? "");
+        fd.set("productType", j.row.productType ?? "");
+        fd.set("fabric", fabric);
+        const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
+        const json = await res.json() as { ok?: boolean; text?: string };
+        const text = (json.ok && json.text ? json.text : "").trim();
+        if (!text) return;
+        setRows((prev) => {
+          const idx = prev.findIndex((r) => String(r.__rowKey ?? "") === j.rowKey);
+          if (idx < 0 || (prev[idx][COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return prev;
+          const imgs = parseMultiImageValue(prev[idx].modelPicture ?? "");
+          const k = imgs.findIndex((e) => entryId(e) === entryId(j.entry) && !(e.alt ?? "").trim());
+          if (k < 0) return prev;
+          imgs[k] = { ...imgs[k], alt: text };
+          const patched: Record<string, string> = { ...prev[idx], modelPicture: serializeMultiImageValue(imgs) };
+          if (imgs.every((e) => e.kind === "video" || (e.alt ?? "").trim())) patched.imageAltText = "1";
+          const next = [...prev];
+          next[idx] = patched;
+          persistRows(next, prev, `AI alt text on row ${idx + 1}`);
+          return next;
+        });
+      } catch { /* skip this image */ }
+      finally {
+        altBusy.current = false;
+        setAltTick((t) => t + 1);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, altTick]);
+
   // Expand "+K" Generate click into per-variant SKU and barcode lines,
   // one line per size that has qty > 0 on this row. Free Size mode
   // (single variant) gets a single value instead of a list.
