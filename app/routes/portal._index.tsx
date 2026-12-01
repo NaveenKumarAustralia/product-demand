@@ -34553,14 +34553,14 @@ function MentionableTextarea({
         flexDirection: "column",
         width: "100%",
         height: "100%",
-        minHeight: 100,
-        // A long note must NOT stretch the whole row: show ~5 lines (scroll
-        // for the rest) and open up while typing. The full note is always in
-        // the 💬 drawer.
-        maxHeight: focused ? 320 : 130,
-        overflow: "hidden",
+        minHeight: 110,
       }
     : s.noteTagWrap;
+  // The textarea sits ABSOLUTELY inside the cell, so its text never adds to the
+  // row height (a %-height textarea in a table cell grows the row as you type).
+  // The row's height comes from the other cells; the note scrolls inside. The
+  // full note is always in the 💬 drawer.
+  const fillLayerStyle: React.CSSProperties = { position: "absolute", inset: 0, display: "flex", flexDirection: "column" };
   const textareaBase: React.CSSProperties = fillCell
     ? {
         ...s.restockNoteTextarea,
@@ -34575,8 +34575,7 @@ function MentionableTextarea({
       }
     : s.restockNoteTextarea;
 
-  return (
-    <div style={cellWrapStyle}>
+  const textareaEl = (
       <textarea
         ref={textareaRef}
         value={text}
@@ -34590,6 +34589,10 @@ function MentionableTextarea({
         style={{ ...textareaBase, ...(textareaStyle ?? {}) }}
         placeholder={placeholder}
       />
+  );
+  return (
+    <div style={cellWrapStyle}>
+      {fillCell ? <div style={fillLayerStyle}>{textareaEl}</div> : textareaEl}
       {focused && suggestions.length > 0 && suggestionsRect && typeof document !== "undefined" && createPortal(
         <div
           style={{
