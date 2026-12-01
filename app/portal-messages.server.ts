@@ -1,3 +1,4 @@
+import { sampleUnreadMentionFilter } from "./mcp/sample-note-notification-filter.js";
 import prisma from "./db.server";
 import { resolveReplyRecipientsOn } from "./mcp/staff-reply-store.js";
 import type { PortalMessage } from "@prisma/client";
@@ -71,7 +72,7 @@ export async function syncSampleIterationMessages({
   const taggedUsers = taggedUsersFromText(text, users);
 
   await prisma.portalMessage.deleteMany({
-    where: { orderId: iterationId, field: "sample_notes", readAt: null },
+    where: sampleUnreadMentionFilter(iterationId),
   });
 
   if (!taggedUsers.length) return;

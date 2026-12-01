@@ -1,3 +1,4 @@
+import { sampleUnreadMentionFilter } from "../app/mcp/sample-note-notification-filter.js";
 // Real PostgreSQL integration check. Deliberately excluded from test:mcp.
 // Run only with the disposable CI PostgreSQL service; never use a live database.
 import assert from "node:assert/strict";
@@ -813,6 +814,20 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
       assert.equal(await db.mcpAuditLog.count({where:{changeId:row.id}}),0);
       assert.deepEqual(await orderActivity(),activityAfter);
       if(mode==="shipment") await db.supplierOrder.update({where:{id:order.id},data:{supplierStatus:"on_order"}});
+    }
+    // Legacy sample-note cleanup must not delete unread replies or unrelated
+    // notifications. Keep the parent read so this test isolates reply retention;
+    // retaining referenced unread parents requires a separate lifecycle change.
+    const sampleMessage = { orderId: 910001, field: "sample_notes", userId: "ci-sample-staff", userName: "Synthetic staff", body: "synthetic note" };
+    const sampleParent = await db.portalMessage.create({data:{...sampleMessage,readAt:new Date()}});
+    const sampleReply = await db.portalMessage.create({data:{...sampleMessage,parentMessageId:sampleParent.id,body:"synthetic unread reply"}});
+    const staleSampleMention = await db.portalMessage.create({data:sampleMessage});
+    const unrelatedSampleMention = await db.portalMessage.create({data:{...sampleMessage,orderId:910002}});
+    const otherFieldMention = await db.portalMessage.create({data:{...sampleMessage,field:"notes"}});
+    assert.equal((await db.portalMessage.deleteMany({where:sampleUnreadMentionFilter(sampleMessage.orderId)})).count,1);
+    assert.equal(await db.portalMessage.findUnique({where:{id:staleSampleMention.id}}),null);
+    for (const preserved of [sampleParent,sampleReply,unrelatedSampleMention,otherFieldMention]) {
+      assert.deepEqual(await db.portalMessage.findUnique({where:{id:preserved.id}}),preserved);
     }
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
