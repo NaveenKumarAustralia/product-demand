@@ -24638,7 +24638,15 @@ function ProductEditorModal({
                 <h3 style={h}>Publishing</h3>
                 {pubs === null ? <span style={hint}>Loading sales channels…</span>
                   : !pubs.ok ? <span style={{ ...hint, color: "#8a4b00" }}>Sales channels need Shopify's publications permission — approve the app update in Shopify admin.</span>
-                  : pubs.list.map((p) => {
+                  : <>
+                    <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, fontWeight: 600, color: "#303030", cursor: readOnly ? "default" : "pointer", paddingBottom: 8, borderBottom: "1px solid #ebebeb" }}>
+                      <input type="checkbox" disabled={readOnly} style={{ width: 17, height: 17 }}
+                        checked={pubs.list.length > 0 && pubs.list.every((p) => pubChannels.includes(p.id))}
+                        ref={(el) => { if (el) el.indeterminate = pubChannels.length > 0 && !pubs.list.every((p) => pubChannels.includes(p.id)); }}
+                        onChange={(e) => set("publishChannels", JSON.stringify(e.target.checked ? pubs.list.map((p) => p.id) : []))} />
+                      Select all
+                    </label>
+                    {pubs.list.map((p) => {
                     const on = pubChannels.includes(p.id);
                     return (
                       <label key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, color: "#303030", cursor: readOnly ? "default" : "pointer" }}>
@@ -24648,6 +24656,7 @@ function ProductEditorModal({
                       </label>
                     );
                   })}
+                  </>}
                 {pubs?.ok && !draft.publishChannels && <span style={hint}>Unlock to load this product's current channels from Shopify.</span>}
               </div>
             )}
