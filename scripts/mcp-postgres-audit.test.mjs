@@ -1,3 +1,4 @@
+import { threadReadSnapshotFilter } from "../app/mcp/thread-read-snapshot.js";
 import { sampleUnreadMentionFilter } from "../app/mcp/sample-note-notification-filter.js";
 // Real PostgreSQL integration check. Deliberately excluded from test:mcp.
 // Run only with the disposable CI PostgreSQL service; never use a live database.
@@ -828,6 +829,21 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await db.portalMessage.findUnique({where:{id:staleSampleMention.id}}),null);
     for (const preserved of [sampleParent,sampleReply,unrelatedSampleMention,otherFieldMention]) {
       assert.deepEqual(await db.portalMessage.findUnique({where:{id:preserved.id}}),preserved);
+    }
+    // A message arriving after the thread read must remain unread.
+    const receiptCell = { orderId: 910003, field: "notes", entityType: "supplier_order", entityKey: null };
+    const receiptOwner = "ci-receipt-staff";
+    const receiptData = { ...receiptCell, userId: receiptOwner, userName: "Synthetic staff", body: "snapshot" };
+    const visible = await db.portalMessage.create({data:receiptData});
+    const otherOwner = await db.portalMessage.create({data:{...receiptData,userId:"ci-other-receipt-staff"}});
+    const snapshot = await db.portalMessage.findMany({where:receiptCell});
+    const later = await db.portalMessage.create({data:{...receiptData,body:"arrived later"}});
+    assert.equal((await db.portalMessage.updateMany({
+      where:{...receiptCell,...threadReadSnapshotFilter(snapshot,receiptOwner)},data:{readAt:new Date()}
+    })).count,1);
+    assert.ok((await db.portalMessage.findUniqueOrThrow({where:{id:visible.id}})).readAt);
+    for (const untouched of [otherOwner,later]) {
+      assert.deepEqual(await db.portalMessage.findUnique({where:{id:untouched.id}}),untouched);
     }
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>

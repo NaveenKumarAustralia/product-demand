@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers, NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server";
 
 // Threads a user has marked "handled". Single settings row: { [threadKey]: {by, at} }.
@@ -123,7 +124,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   if (url.searchParams.get("markRead") === "1" && currentUserId) {
     await prisma.portalMessage.updateMany({
-      where: { ...where, userId: currentUserId, readAt: null },
+      where: { ...where, ...threadReadSnapshotFilter(rawMessages, currentUserId) },
       data: { readAt: new Date() },
     });
   }
