@@ -836,10 +836,10 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     const receiptData = { ...receiptCell, userId: receiptOwner, userName: "Synthetic staff", body: "snapshot" };
     const visible = await db.portalMessage.create({data:receiptData});
     const otherOwner = await db.portalMessage.create({data:{...receiptData,userId:"ci-other-receipt-staff"}});
-    const snapshot = await db.portalMessage.findMany({where:receiptCell});
+    const receiptSnapshot = await db.portalMessage.findMany({where:receiptCell});
     const later = await db.portalMessage.create({data:{...receiptData,body:"arrived later"}});
     assert.equal((await db.portalMessage.updateMany({
-      where:{...receiptCell,...threadReadSnapshotFilter(snapshot,receiptOwner)},data:{readAt:new Date()}
+      where:{...receiptCell,...threadReadSnapshotFilter(receiptSnapshot,receiptOwner)},data:{readAt:new Date()}
     })).count,1);
     assert.ok((await db.portalMessage.findUniqueOrThrow({where:{id:visible.id}})).readAt);
     for (const untouched of [otherOwner,later]) {
