@@ -10,7 +10,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   await requirePreorderPortalUser(request);
   const handle = new URL(request.url).searchParams.get("handle")?.trim() ?? "";
   if (!handle) return Response.json({ ok: false, error: "no_handle" });
-  const token = (process.env.JUDGEME_PRIVATE_API_TOKEN ?? "").trim();
+  // Accept the name as it was added in Railway ("Judge-me-API-Private-tokan") too.
+  const token = (process.env.JUDGEME_PRIVATE_API_TOKEN ?? process.env["Judge-me-API-Private-tokan"] ?? "").trim();
   if (!token) return Response.json({ ok: false, error: "no_token" });
   const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" }, select: { shop: true } }).catch(() => null);
   const shop = session?.shop ?? "";
