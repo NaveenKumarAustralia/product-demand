@@ -15,6 +15,7 @@
  * call from creating a second order.
  */
 import { randomUUID } from "node:crypto";
+import { costingRangeError } from "./costing-range.js";
 import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
@@ -718,13 +719,14 @@ const readTools: ToolDef[] = [
   {
     name: "costing_report",
     title: "Costing report",
-    description: "For shipments dated between from and to (YYYY-MM-DD): pieces, sales to Karma East (₹) and Aisling's variable cost (fabric + 5% wastage + stitching + zip/buttons + lining/trim), worked out with the same formula as the packing list page, plus the products whose cost can't be worked out and why.",
+    description: "For shipments dated between from and to (YYYY-MM-DD; maximum 366 inclusive days): pieces, sales to Karma East (₹) and Aisling's variable cost (fabric + 5% wastage + stitching + zip/buttons + lining/trim), worked out with the same formula as the packing list page, plus the products whose cost can't be worked out and why.",
     inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
     handler: async (args) => {
-      const from = String(args.from ?? ""), to = String(args.to ?? "");
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) throw new ToolInputError("from and to must be YYYY-MM-DD");
+      const error = costingRangeError(args.from, args.to);
+      if (error) throw new ToolInputError(error);
+      const from = String(args.from), to = String(args.to);
       return { structured: await readCostingReport(from, to) as Record<string, unknown> };
     },
   },

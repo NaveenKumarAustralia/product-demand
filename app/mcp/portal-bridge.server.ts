@@ -10,6 +10,7 @@
  * separately in McpAuditLog.
  */
 import prisma from "../db.server";
+import { costingRangeError } from "./costing-range.js";
 import { internalMcpRequests } from "./internal-request.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
 import { PORTAL_USER_COOKIE } from "../preorder/preorder-portal-auth.server";
@@ -90,6 +91,8 @@ export async function readFabric(params: { title?: string; pending?: boolean }):
 
 /** Costing report (price vs Aisling's variable cost) for shipments dated from..to. */
 export async function readCostingReport(from: string, to: string): Promise<unknown> {
+  const error = costingRangeError(from, to);
+  if (error) throw new Error(error);
   const request = new Request("http://portal.internal/portal", {
     method: "POST",
     body: new URLSearchParams({ intent: "mcp_costing_report", from, to }),

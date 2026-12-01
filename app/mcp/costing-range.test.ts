@@ -1,0 +1,100 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { costingRangeError } from "./costing-range.js";
+const cases: Array<[unknown, unknown, boolean]> = [
+  [
+    "2026-12-01",
+    "2026-12-01",
+    true
+  ],
+  [
+    "2026-11-01",
+    "2026-11-30",
+    true
+  ],
+  [
+    "2026-09-02",
+    "2026-11-30",
+    true
+  ],
+  [
+    "2024-01-01",
+    "2024-12-31",
+    true
+  ],
+  [
+    "2024-02-29",
+    "2024-03-01",
+    true
+  ],
+  [
+    "2025-02-29",
+    "2025-03-01",
+    false
+  ],
+  [
+    "2026-04-31",
+    "2026-05-01",
+    false
+  ],
+  [
+    "2026-13-01",
+    "2026-12-01",
+    false
+  ],
+  [
+    "2026-01-00",
+    "2026-01-01",
+    false
+  ],
+  [
+    "2026-12-02",
+    "2026-12-01",
+    false
+  ],
+  [
+    "2024-01-01",
+    "2025-01-01",
+    false
+  ],
+  [
+    "2026-01-01",
+    "2027-01-02",
+    false
+  ],
+  [
+    "2026-1-01",
+    "2026-01-01",
+    false
+  ],
+  [
+    "2026-01-01\n",
+    "2026-01-02",
+    false
+  ],
+  [
+    null,
+    "2026-01-01",
+    false
+  ],
+  [
+    20260101,
+    "2026-01-01",
+    false
+  ],
+  [
+    "0000-01-01",
+    "0000-01-02",
+    false
+  ],
+  [
+    "2026-01-01",
+    "",
+    false
+  ]
+];
+for (const [from, to, ok] of cases) {
+  test(`costing range ${JSON.stringify(from)} to ${JSON.stringify(to)} valid=${ok}`, () => {
+    assert.equal(costingRangeError(from, to) === null, ok);
+  });
+}
