@@ -17564,7 +17564,8 @@ function SamplesPanel({
       </div>
 
       {selectedSample && typeof document !== "undefined" && createPortal(
-        <SampleDetailPanel sample={selectedSample} onClose={() => setSelectedSampleId(null)} users={users} currentUser={currentUser} onIterationLocalUpdate={handleIterationLocalUpdate} onIterationAdded={handleIterationAdded} />,
+        <SampleDetailPanel sample={selectedSample} onClose={() => setSelectedSampleId(null)} users={users} currentUser={currentUser} onIterationLocalUpdate={handleIterationLocalUpdate} onIterationAdded={handleIterationAdded}
+          onRenamed={(id, name) => setLocalSamples((prev) => prev.map((x) => (x.id === id ? { ...x, name } : x)))} />,
         document.body,
       )}
 
@@ -17819,6 +17820,7 @@ function SampleDetailPanel({
   currentUser,
   onIterationLocalUpdate,
   onIterationAdded,
+  onRenamed,
 }: {
   sample: SampleType;
   onClose: () => void;
@@ -17826,6 +17828,7 @@ function SampleDetailPanel({
   currentUser: PortalUser | null;
   onIterationLocalUpdate: (iterationId: number, patch: Partial<SampleIterationType>) => void;
   onIterationAdded: (sampleId: number, iteration: SampleIterationType) => void;
+  onRenamed?: (sampleId: number, name: string) => void;
 }) {
   const fetcher = useFetcher<{ ok?: boolean; iteration?: SampleIterationType }>();
   const [isEditingName, setIsEditingName] = useState(false);
@@ -17852,6 +17855,9 @@ function SampleDetailPanel({
   const saveName = () => {
     setIsEditingName(false);
     if (nameDraft.trim() && nameDraft.trim() !== sample.name) {
+      // The loader isn't re-run for a rename (shouldRevalidate skips it), so show
+      // the new name right away in the drawer AND the grid card.
+      onRenamed?.(sample.id, nameDraft.trim());
       fetcher.submit({ intent: "rename_sample", sampleId: String(sample.id), name: nameDraft.trim() }, { method: "post" });
     } else {
       setNameDraft(sample.name);
