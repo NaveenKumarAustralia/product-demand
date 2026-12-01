@@ -3697,7 +3697,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       select: { fromName: true },
       orderBy: { createdAt: "desc" },
     });
-    if (existing && (existing.fromName ?? "").trim().toLowerCase() !== currentUser.name.trim().toLowerCase()) {
+    if (existing && (existing.fromName ?? "").trim() && (existing.fromName ?? "").trim().toLowerCase() !== currentUser.name.trim().toLowerCase()) {
       return jsonResponse({ ok: false, error: "not_author" });
     }
 
@@ -34549,6 +34549,11 @@ function MentionableTextarea({
         width: "100%",
         height: "100%",
         minHeight: 100,
+        // A long note must NOT stretch the whole row: show ~5 lines (scroll
+        // for the rest) and open up while typing. The full note is always in
+        // the 💬 drawer.
+        maxHeight: focused ? 320 : 130,
+        overflow: "hidden",
       }
     : s.noteTagWrap;
   const textareaBase: React.CSSProperties = fillCell
