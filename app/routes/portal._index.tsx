@@ -24127,12 +24127,15 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
         title="Edit tags"
         style={{
           display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center",
-          width: "100%", minHeight: 26, textAlign: "left", cursor: "pointer",
+          width: "100%", minHeight: 26, maxHeight: 120, overflow: "hidden", textAlign: "left", cursor: "pointer",
           border: "1px dashed #d1d5db", borderRadius: 6, background: "transparent",
           padding: tags.length ? "4px 6px" : "5px 8px",
         }}
       >
-        {tags.length ? tags.map((t) => chip(t)) : <span style={{ fontSize: 15, color: "#6b7280" }}>＋ Add tags</span>}
+        {/* Only the first 3 chips in the cell (+N more) so many tags don't make
+            the whole row tall; all tags are in the popup. */}
+        {tags.length ? tags.slice(0, 3).map((t) => chip(t)) : <span style={{ fontSize: 15, color: "#6b7280" }}>＋ Add tags</span>}
+        {tags.length > 3 && <span style={{ fontSize: 14, fontWeight: 700, color: "#3730a3", padding: "2px 6px" }}>+{tags.length - 3} more</span>}
       </button>
 
       {open && typeof document !== "undefined" && createPortal(
@@ -24348,7 +24351,9 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
   );
 }
 
-const COLLECTION_POPUP_CELL_STYLE: React.CSSProperties = { width: "100%", minHeight: 44, padding: "4px 6px", cursor: "pointer", fontSize: 15, color: "#374151", display: "block", overflow: "hidden" };
+// maxHeight: a long preview (description) must not stretch the whole row —
+// the full text is in the popup.
+const COLLECTION_POPUP_CELL_STYLE: React.CSSProperties = { width: "100%", minHeight: 44, maxHeight: 84, padding: "4px 6px", cursor: "pointer", fontSize: 15, lineHeight: 1.3, color: "#374151", display: "block", overflow: "hidden" };
 
 // Description cell — shows a short plain-text preview; click opens the rich-text
 // editor. Stores HTML.
