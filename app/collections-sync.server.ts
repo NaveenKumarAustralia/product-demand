@@ -128,6 +128,8 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
       .filter((r: any) => r?.__typename === "Product" && r?.id)
       .map((r: any) => ({ id: String(r.id), title: String(r.title ?? "") }));
     pulled.complementaryProducts = refs.length ? JSON.stringify(refs) : "";
+    // 2+ complementary products in Shopify = the checklist item is done.
+    if (refs.length >= 2) pulled.complProducts = "1";
   }
   // colour / categories custom metafields (list types come back as JSON arrays).
   for (const key of ["colour", "categories"]) {

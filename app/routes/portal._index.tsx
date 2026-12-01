@@ -12485,8 +12485,23 @@ async function fetchDuplicateFieldsFromProduct(shop: string, accessToken: string
   // user edits the print wording manually, so we must not alter it here. (Was
   // previously AI-rewritten to swap the print name, which dropped bullet lists.)
   const description = String(product.descriptionHtml ?? "");
+  // A duplicate is a NEW print, so the source's own tags (its print name,
+  // best-seller, sale/BFCM, New Arrivals, release codes…) must not carry over.
+  // Keep ONLY: the product-type tag (e.g. "Short Sleeve Dresses") and the style
+  // tag (e.g. "Frankie Dress" — also what Judge.me groups reviews on).
+  const srcTitle = String(product.title ?? "").trim().toLowerCase();
+  const srcType = String(product.productType ?? "").trim().toLowerCase();
+  const firstTwo = srcTitle.split(/\s+/).slice(0, 2).join(" ");
+  const isPreorder = (s: string) => s === "pre-order" || s.startsWith("pre-order: ") || s.startsWith("pre-order ships ");
   const tags = Array.isArray(product.tags)
-    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => { const s = t.toLowerCase(); return s !== "pre-order" && !s.startsWith("pre-order: ") && !s.startsWith("pre-order ships "); }).join(", ")
+    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => {
+        const s = t.toLowerCase();
+        if (isPreorder(s) || s === srcTitle) return false;
+        if (srcType && s === srcType) return true; // product-type tag
+        const multiWord = s.split(/\s+/).length >= 2;
+        // style tag: the title starts with it, or it starts with the title's first two words
+        return multiWord && (srcTitle.startsWith(s + " ") || (firstTwo.includes(" ") && s.startsWith(firstTwo)));
+      }).join(", ")
     : "";
   const catBlob = buildCategoryMetafieldBlob(product);
   return {
@@ -24354,7 +24369,19 @@ function ProductEditorModal({
   const [costAudText, setCostAudText] = useState(() => audFromLocal(String(row.priceRupees ?? "")));
   useEffect(() => { setCostAudText(audFromLocal(String(row.priceRupees ?? ""))); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
   const readOnly = locked && linked;
-  const set = (k: string, v: string) => { if (!readOnly) setDraft((d) => ({ ...d, [k]: v })); };
+  const set = (k: string, v: string) => {
+    if (readOnly) return;
+    setDraft((d) => {
+      const next = { ...d, [k]: v };
+      // 2+ complementary products = done → tick the checklist automatically.
+      if (k === "complementaryProducts") {
+        let n = 0;
+        try { const a = JSON.parse(v || "[]"); n = Array.isArray(a) ? a.length : 0; } catch { n = 0; }
+        next.complProducts = n >= 2 ? "1" : "";
+      }
+      return next;
+    });
+  };
   const setTick = (k: string, on: boolean) => setDraft((d) => ({ ...d, [k]: on ? "1" : "" }));
   const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
   const dirty = changed.length > 0;
