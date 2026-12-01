@@ -23963,9 +23963,10 @@ function ProductEditorMediaGallery({ value, onChange, readOnly, productInfo, col
     if (!selected.size || !window.confirm(`Delete ${selected.size} file${selected.size > 1 ? "s" : ""}?`)) return;
     commit(items.filter((_, i) => !selected.has(i)));
   };
-  // Shopify shows big + 6 tiles, then "+N" in the 8th slot (two rows of 5 with
-  // the add tile). Show everything once "+N" is clicked.
-  const LIMIT = readOnly ? 8 : 7;
+  // Shopify shows the big tile + small tiles, "+N" in the last slot before the
+  // add tile. Show everything once "+N" is clicked.
+  // 6-column grid: big (2×2) + 4 small per row → 8 small slots in two rows.
+  const LIMIT = readOnly ? 9 : 8;
   const overflow = !showAll && items.length > LIMIT ? items.length - (LIMIT - 1) : 0;
   const visible = overflow ? items.slice(0, LIMIT - 1) : items;
   const tile: React.CSSProperties = { position: "relative", aspectRatio: "1 / 1", borderRadius: 10, overflow: "hidden", background: "#fff", border: "1px solid #d4d4d4" };
@@ -23984,7 +23985,7 @@ function ProductEditorMediaGallery({ value, onChange, readOnly, productInfo, col
           <span style={{ fontSize: 15, fontWeight: 500, color: "#303030" }}>Media</span>
         )}
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 8 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(0, 1fr))", gap: 8 }}>
         {visible.map((e, i) => {
           const isSel = selected.has(i);
           return (
@@ -24024,7 +24025,7 @@ function ProductEditorMediaGallery({ value, onChange, readOnly, productInfo, col
           <button type="button" onClick={() => setManager("dropbox")} title="Add media (Dropbox, upload, product info)"
             onDragOver={(ev) => { if (dragIdx === null) ev.preventDefault(); }}
             onDrop={(ev) => { if (dragIdx === null) { ev.preventDefault(); void addFiles(ev.dataTransfer.files); } }}
-            style={{ ...tile, border: "1px dashed #8a8a8a", background: "#f7f7f7", cursor: "pointer", fontSize: 24, color: "#303030", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, ...(items.length === 0 ? { gridColumn: "span 5", aspectRatio: "auto", minHeight: 150 } : {}) }}>
+            style={{ ...tile, border: "1px dashed #8a8a8a", background: "#f7f7f7", cursor: "pointer", fontSize: 24, color: "#303030", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, ...(items.length === 0 ? { gridColumn: "span 6", aspectRatio: "auto", minHeight: 150 } : {}) }}>
             {busy ? "…" : "+"}
           </button>
         )}
