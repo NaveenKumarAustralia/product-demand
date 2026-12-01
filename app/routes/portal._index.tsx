@@ -21250,6 +21250,19 @@ function collectionColWidth(col: { label: string; width?: number }): number {
   return Math.max(col.width ?? 110, collectionHeadingWidth(col.label));
 }
 
+// Karma East website font (Josefin Sans) for TEXT in the Collections sheet and
+// its popups. Numbers (size quantities, prices) keep the portal's system font.
+const KE_TEXT_FONT_CSS = `
+.ke-text-font { font-family: 'Josefin Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.ke-text-font button, .ke-text-font textarea, .ke-text-font select, .ke-text-font input, .ke-text-font [contenteditable] { font-family: inherit; }
+.ke-text-font input[type="number"] { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+`;
+export const links = () => [
+  { rel: "preconnect", href: "https://fonts.googleapis.com" },
+  { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
+  { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=Josefin+Sans:wght@400;500;600;700;800&display=swap" },
+];
+
 function CollectionSpreadsheetPage({
   listItem,
   search = "",
@@ -22530,6 +22543,7 @@ function CollectionSpreadsheetPage({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, gap: 12 }}>
+      <style dangerouslySetInnerHTML={{ __html: KE_TEXT_FONT_CSS }} />
       <div style={{ ...s.productInfoToolbar, flexShrink: 0 }}>
         {/* Left: "← Collections" (the Collections nav), a Photo Shoot button, then
             the Status/Sample filters. The collection name + product count moved up
@@ -22795,6 +22809,7 @@ function CollectionSpreadsheetPage({
           const tableWidth = 48 + frozenCols.reduce((s, c) => s + collectionColWidth(c), 0) + restCols.reduce((s, c) => s + collectionColWidth(c), 0);
           return (
           <table
+            className="ke-text-font"
             style={{ ...s.table, width: tableWidth, minWidth: 900 }}
             onKeyDown={handleTableGridKeyDown}
           >
@@ -23130,15 +23145,15 @@ function CollectionSpreadsheetPage({
                                     type="button"
                                     onClick={() => setShipGridRowIdx(rIdx)}
                                     title="Which shipment(s) this product is in — click for the per-size breakdown"
-                                    style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 1, fontSize: 10.5, fontWeight: 800, padding: "3px 9px", borderRadius: 12, background: "#ccfbf1", color: "#0f766e", border: "none", cursor: "pointer", fontFamily: "inherit", lineHeight: 1.25, maxWidth: "100%" }}
+                                    style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 1, fontSize: 13.5, fontWeight: 800, padding: "3px 9px", borderRadius: 12, background: "#ccfbf1", color: "#0f766e", border: "none", cursor: "pointer", fontFamily: "inherit", lineHeight: 1.25, maxWidth: "100%" }}
                                   >
                                     {shipHasNumbers && (
-                                      <span style={{ fontSize: 8.5, fontWeight: 700, opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.03em" }}>In shipment</span>
+                                      <span style={{ fontSize: 11.5, fontWeight: 700, opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.03em" }}>In shipment</span>
                                     )}
                                     {shipLabels.map((l) => (
                                       <span key={l} style={{ whiteSpace: "nowrap" }}>{l}</span>
                                     ))}
-                                    <span aria-hidden style={{ fontSize: 8, opacity: 0.7 }}>▼</span>
+                                    <span aria-hidden style={{ fontSize: 11, opacity: 0.7 }}>▼</span>
                                   </button>
                                 )}
                               </div>
@@ -23790,7 +23805,7 @@ function CollectionChipDropdown({
         }}
       >
         <span>{option ? option.label : (emptyLabel ?? "—")}</span>
-        <span style={{ fontSize: 9, opacity: 0.7, lineHeight: 1 }}>▼</span>
+        <span style={{ fontSize: 11, opacity: 0.7, lineHeight: 1 }}>▼</span>
       </button>
       {open && rect && typeof document !== "undefined" && createPortal(
         <div
@@ -23827,7 +23842,7 @@ function CollectionChipDropdown({
                 <button type="button" onClick={() => { onChange(opt.value); setOpen(false); }} style={{ background: opt.bg, color: opt.color, border: "none", borderRadius: 5, padding: "3px 10px", fontSize: 11, fontWeight: 600, cursor: "pointer", flex: 1, textAlign: "left" }}>
                   {opt.label}
                 </button>
-                <button type="button" onClick={() => startEdit(opt)} title="Edit chip" style={{ background: "transparent", border: "1px solid #e5e7eb", borderRadius: 4, padding: "2px 6px", fontSize: 10, color: "#6b7280", cursor: "pointer" }}>Edit</button>
+                <button type="button" onClick={() => startEdit(opt)} title="Edit chip" style={{ background: "transparent", border: "1px solid #e5e7eb", borderRadius: 4, padding: "2px 6px", fontSize: 12, color: "#6b7280", cursor: "pointer" }}>Edit</button>
               </div>
             );
           })}
@@ -24095,10 +24110,10 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
   }, [open]);
 
   const chip = (t: string, onRemove?: () => void) => (
-    <span key={t} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "#eef2ff", color: "#3730a3", borderRadius: 999, padding: onRemove ? "3px 6px 3px 11px" : "2px 8px", fontSize: 12.5, fontWeight: 600, lineHeight: 1.4 }}>
+    <span key={t} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "#eef2ff", color: "#3730a3", borderRadius: 999, padding: onRemove ? "3px 6px 3px 11px" : "2px 8px", fontSize: 15.5, fontWeight: 600, lineHeight: 1.4 }}>
       {t}
       {onRemove && (
-        <button type="button" title="Remove tag" onClick={onRemove} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 16, height: 16, borderRadius: 999, border: "none", background: "rgba(99,102,241,0.18)", color: "#4338ca", cursor: "pointer", fontSize: 12, lineHeight: 1, padding: 0 }}>×</button>
+        <button type="button" title="Remove tag" onClick={onRemove} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 16, height: 16, borderRadius: 999, border: "none", background: "rgba(99,102,241,0.18)", color: "#4338ca", cursor: "pointer", fontSize: 15, lineHeight: 1, padding: 0 }}>×</button>
       )}
     </span>
   );
@@ -24117,11 +24132,11 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
           padding: tags.length ? "4px 6px" : "5px 8px",
         }}
       >
-        {tags.length ? tags.map((t) => chip(t)) : <span style={{ fontSize: 12, color: "#6b7280" }}>＋ Add tags</span>}
+        {tags.length ? tags.map((t) => chip(t)) : <span style={{ fontSize: 15, color: "#6b7280" }}>＋ Add tags</span>}
       </button>
 
       {open && typeof document !== "undefined" && createPortal(
-        <div
+        <div className="ke-text-font"
           style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
           onClick={() => setOpen(false)}
         >
@@ -24132,8 +24147,8 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
             {/* Header */}
             <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, padding: "16px 18px 12px" }}>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 15, color: "#111827" }}>Tags</div>
-                {rowName ? <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>{rowName}</div> : null}
+                <div style={{ fontWeight: 700, fontSize: 18, color: "#111827" }}>Tags</div>
+                {rowName ? <div style={{ fontSize: 15, color: "#6b7280", marginTop: 2 }}>{rowName}</div> : null}
               </div>
               <button type="button" onClick={() => setOpen(false)} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 20, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
             </div>
@@ -24143,7 +24158,7 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
               {tags.length ? (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{tags.map((t) => chip(t, () => remove(t)))}</div>
               ) : (
-                <div style={{ fontSize: 12.5, color: "#9ca3af", fontStyle: "italic" }}>No tags yet.</div>
+                <div style={{ fontSize: 15.5, color: "#9ca3af", fontStyle: "italic" }}>No tags yet.</div>
               )}
             </div>
 
@@ -24158,40 +24173,40 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
                   else if (e.key === "Backspace" && !input && tags.length) remove(tags[tags.length - 1]);
                 }}
                 placeholder="Search tags or create a new one…"
-                style={{ width: "100%", boxSizing: "border-box", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 13.5, outline: "none", fontFamily: "inherit" }}
+                style={{ width: "100%", boxSizing: "border-box", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 16.5, outline: "none", fontFamily: "inherit" }}
               />
             </div>
 
             {/* Results */}
             <div style={{ flex: 1, overflowY: "auto", borderTop: "1px solid #f1f5f9", padding: "6px 0", minHeight: 80 }}>
               {q && !exactExists && (
-                <button type="button" onClick={() => add(input)} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 13.5, cursor: "pointer", color: "#0d9488", fontWeight: 600 }}
+                <button type="button" onClick={() => add(input)} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 16.5, cursor: "pointer", color: "#0d9488", fontWeight: 600 }}
                   onMouseEnter={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "#f0fdfa"; }}
                   onMouseLeave={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "transparent"; }}
                 >
-                  <span style={{ fontSize: 16, lineHeight: 1 }}>＋</span> Create “{input.trim()}”
+                  <span style={{ fontSize: 19, lineHeight: 1 }}>＋</span> Create “{input.trim()}”
                 </button>
               )}
               {loading ? (
-                <div style={{ padding: "12px 18px", fontSize: 13, color: "#9ca3af" }}>Loading tags from Shopify…</div>
+                <div style={{ padding: "12px 18px", fontSize: 16, color: "#9ca3af" }}>Loading tags from Shopify…</div>
               ) : matches.length ? (
                 matches.map((t) => (
-                  <button key={t} type="button" onClick={() => add(t)} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 13.5, cursor: "pointer", color: "#111827" }}
+                  <button key={t} type="button" onClick={() => add(t)} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 16.5, cursor: "pointer", color: "#111827" }}
                     onMouseEnter={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "#f9fafb"; }}
                     onMouseLeave={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "transparent"; }}
                   >{t}</button>
                 ))
               ) : !q ? (
-                <div style={{ padding: "12px 18px", fontSize: 13, color: "#9ca3af" }}>Start typing to search your Shopify tags.</div>
+                <div style={{ padding: "12px 18px", fontSize: 16, color: "#9ca3af" }}>Start typing to search your Shopify tags.</div>
               ) : !exactExists ? null : (
-                <div style={{ padding: "12px 18px", fontSize: 13, color: "#9ca3af" }}>“{input.trim()}” is already added.</div>
+                <div style={{ padding: "12px 18px", fontSize: 16, color: "#9ca3af" }}>“{input.trim()}” is already added.</div>
               )}
             </div>
 
             {/* Footer */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 18px", borderTop: "1px solid #f1f5f9" }}>
-              <span style={{ fontSize: 12, color: "#9ca3af" }}>{tags.length} tag{tags.length === 1 ? "" : "s"}</span>
-              <button type="button" onClick={() => setOpen(false)} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 13.5, fontWeight: 600, cursor: "pointer" }}>Done</button>
+              <span style={{ fontSize: 15, color: "#9ca3af" }}>{tags.length} tag{tags.length === 1 ? "" : "s"}</span>
+              <button type="button" onClick={() => setOpen(false)} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 16.5, fontWeight: 600, cursor: "pointer" }}>Done</button>
             </div>
           </div>
         </div>,
@@ -24213,7 +24228,7 @@ function CollectionProductTypeCell({ value, onCommit }: { value: string; onCommi
       onCommit={(v) => { if (v !== value) onCommit(v); }}
       kind="types"
       placeholder="Search Shopify types…"
-      inputStyle={{ width: "100%", border: "none", outline: "none", padding: "1px 2px", fontSize: 13, fontFamily: "inherit", background: "transparent", boxSizing: "border-box" }}
+      inputStyle={{ width: "100%", border: "none", outline: "none", padding: "1px 2px", fontSize: 16, fontFamily: "inherit", background: "transparent", boxSizing: "border-box" }}
     />
   );
 }
@@ -24277,15 +24292,15 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiFetcher.state, aiFetcher.data]);
   const save = () => { onSave(editorRef.current?.innerHTML ?? ""); onClose(); };
-  const btnStyle: React.CSSProperties = { minWidth: 30, height: 30, border: "1px solid #e5e7eb", background: "#fff", borderRadius: 6, cursor: "pointer", fontSize: 14, color: "#374151", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 8px" };
+  const btnStyle: React.CSSProperties = { minWidth: 30, height: 30, border: "1px solid #e5e7eb", background: "#fff", borderRadius: 6, cursor: "pointer", fontSize: 17, color: "#374151", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 8px" };
   const Btn = ({ label, cmd, arg, title: t }: { label: React.ReactNode; cmd?: string; arg?: string; title: string }) => (
     <button type="button" title={t} onMouseDown={(e) => e.preventDefault()} onClick={cmd ? () => exec(cmd, arg) : addLink} style={btnStyle}>{label}</button>
   );
   return createPortal(
-    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={onClose}>
+    <div className="ke-text-font" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={onClose}>
       <div style={{ background: "#fff", borderRadius: 12, width: 720, maxWidth: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ fontWeight: 700, fontSize: 15 }}>{title}</div>
+          <div style={{ fontWeight: 700, fontSize: 18 }}>{title}</div>
           <button type="button" onClick={onClose} style={{ border: "none", background: "transparent", fontSize: 20, color: "#9ca3af", cursor: "pointer", lineHeight: 1 }}>×</button>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 4, padding: "10px 18px", borderBottom: "1px solid #f3f4f6" }}>
@@ -24310,22 +24325,22 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
               onClick={runAI}
               disabled={generating}
               title={generating ? "Generating…" : "Generate / rewrite the description with AI"}
-              style={{ marginLeft: "auto", height: 30, border: "none", borderRadius: 6, cursor: generating ? "wait" : "pointer", fontSize: 13, fontWeight: 700, color: "#fff", background: generating ? "#9ca3af" : "#111827", padding: "0 12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+              style={{ marginLeft: "auto", height: 30, border: "none", borderRadius: 6, cursor: generating ? "wait" : "pointer", fontSize: 16, fontWeight: 700, color: "#fff", background: generating ? "#9ca3af" : "#111827", padding: "0 12px", display: "inline-flex", alignItems: "center", gap: 4 }}
             >{generating ? "…" : "✨ AI"}</button>
           )}
         </div>
         {aiFetcher.data?.ok === false && aiFetcher.data.error && (
-          <div style={{ padding: "6px 18px", fontSize: 12, color: "#b45309", background: "#fffbeb" }}>{aiFetcher.data.error}</div>
+          <div style={{ padding: "6px 18px", fontSize: 15, color: "#b45309", background: "#fffbeb" }}>{aiFetcher.data.error}</div>
         )}
         <div
           ref={editorRef}
           contentEditable
           suppressContentEditableWarning
-          style={{ flex: 1, overflowY: "auto", padding: "16px 18px", fontSize: 15, lineHeight: 1.6, color: "#111827", outline: "none", minHeight: 240 }}
+          style={{ flex: 1, overflowY: "auto", padding: "16px 18px", fontSize: 18, lineHeight: 1.6, color: "#111827", outline: "none", minHeight: 240 }}
         />
         <div style={{ padding: "12px 18px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" onClick={onClose} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-          <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Save</button>
+          <button type="button" onClick={onClose} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 16, cursor: "pointer" }}>Cancel</button>
+          <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 16, fontWeight: 700, cursor: "pointer" }}>Save</button>
         </div>
       </div>
     </div>,
@@ -24333,7 +24348,7 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
   );
 }
 
-const COLLECTION_POPUP_CELL_STYLE: React.CSSProperties = { width: "100%", minHeight: 44, padding: "4px 6px", cursor: "pointer", fontSize: 12, color: "#374151", display: "block", overflow: "hidden" };
+const COLLECTION_POPUP_CELL_STYLE: React.CSSProperties = { width: "100%", minHeight: 44, padding: "4px 6px", cursor: "pointer", fontSize: 15, color: "#374151", display: "block", overflow: "hidden" };
 
 // Description cell — shows a short plain-text preview; click opens the rich-text
 // editor. Stores HTML.
@@ -24377,7 +24392,7 @@ function CollectionSeoCell({ title, description, onCommit, productName, productT
   const genDesc = () => { if (canAI && aiDescFetcher.state === "idle") aiDescFetcher.submit({ kind: "seoDescription", productName: productName ?? "", productType: productType ?? "", source: d }, { method: "post", action: "/api/ai-generate" }); };
   useEffect(() => { if (aiTitleFetcher.state === "idle" && aiTitleFetcher.data?.ok && aiTitleFetcher.data.text) setT(aiTitleFetcher.data.text.trim()); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [aiTitleFetcher.state, aiTitleFetcher.data]);
   useEffect(() => { if (aiDescFetcher.state === "idle" && aiDescFetcher.data?.ok && aiDescFetcher.data.text) setD(aiDescFetcher.data.text.trim()); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [aiDescFetcher.state, aiDescFetcher.data]);
-  const aiBtnStyle = (busy: boolean): React.CSSProperties => ({ border: "none", borderRadius: 6, cursor: busy ? "wait" : "pointer", fontSize: 12, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "3px 10px" });
+  const aiBtnStyle = (busy: boolean): React.CSSProperties => ({ border: "none", borderRadius: 6, cursor: busy ? "wait" : "pointer", fontSize: 15, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "3px 10px" });
   return (
     <>
       <div style={COLLECTION_POPUP_CELL_STYLE} onClick={() => setOpen(true)} title="Click to edit the SEO page title + meta description">
@@ -24385,54 +24400,54 @@ function CollectionSeoCell({ title, description, onCommit, productName, productT
           ? (
             <span style={{ display: "block" }}>
               <span style={{ fontWeight: 600, color: "#111827", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title || "(no title)"}</span>
-              {description ? <span style={{ color: "#9ca3af", fontSize: 11, display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{description}</span> : null}
+              {description ? <span style={{ color: "#9ca3af", fontSize: 14, display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{description}</span> : null}
             </span>
           )
           : <span style={{ color: "#9ca3af" }}>+ Add SEO</span>}
       </div>
       {open && typeof document !== "undefined" && createPortal(
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
+        <div className="ke-text-font" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
           <div style={{ background: "#fff", borderRadius: 12, width: 640, maxWidth: "100%", maxHeight: "88vh", overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 15 }}>Search engine listing</div>
+            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 18 }}>Search engine listing</div>
             <div style={{ padding: 18, display: "flex", flexDirection: "column", gap: 16 }}>
               {/* Live preview, like Shopify's. */}
               <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 12 }}>
                 <div style={{ fontSize: 18, color: "#1a0dab", lineHeight: 1.3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t || "Page title"}</div>
-                <div style={{ fontSize: 13, color: "#4d5156", marginTop: 4 }}>{d || "Meta description shows here."}</div>
+                <div style={{ fontSize: 16, color: "#4d5156", marginTop: 4 }}>{d || "Meta description shows here."}</div>
               </div>
               <label style={{ display: "block" }}>
                 <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: "#374151" }}>Page title</span>
+                  <span style={{ fontSize: 16, fontWeight: 600, color: "#374151" }}>Page title</span>
                   {canAI && <button type="button" onClick={genTitle} disabled={aiTitleFetcher.state !== "idle"} title="Generate the page title with AI" style={aiBtnStyle(aiTitleFetcher.state !== "idle")}>{aiTitleFetcher.state !== "idle" ? "…" : "✨ AI"}</button>}
                 </span>
                 <input
                   autoFocus
                   value={t}
                   onChange={(e) => setT(e.target.value)}
-                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 14, boxSizing: "border-box", marginTop: 6 }}
+                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 17, boxSizing: "border-box", marginTop: 6 }}
                 />
-                <span style={{ fontSize: 12, color: t.length > 70 ? "#b45309" : "#9ca3af" }}>{t.length} of 70 characters used</span>
+                <span style={{ fontSize: 15, color: t.length > 70 ? "#b45309" : "#9ca3af" }}>{t.length} of 70 characters used</span>
               </label>
               <label style={{ display: "block" }}>
                 <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: "#374151" }}>Meta description</span>
+                  <span style={{ fontSize: 16, fontWeight: 600, color: "#374151" }}>Meta description</span>
                   {canAI && <button type="button" onClick={genDesc} disabled={aiDescFetcher.state !== "idle"} title="Generate the meta description with AI" style={aiBtnStyle(aiDescFetcher.state !== "idle")}>{aiDescFetcher.state !== "idle" ? "…" : "✨ AI"}</button>}
                 </span>
                 <textarea
                   value={d}
                   onChange={(e) => setD(e.target.value)}
                   rows={4}
-                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 14, boxSizing: "border-box", marginTop: 6, resize: "vertical", fontFamily: "inherit" }}
+                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 17, boxSizing: "border-box", marginTop: 6, resize: "vertical", fontFamily: "inherit" }}
                 />
-                <span style={{ fontSize: 12, color: d.length > 160 ? "#b45309" : "#9ca3af" }}>{d.length} of 160 characters used</span>
+                <span style={{ fontSize: 15, color: d.length > 160 ? "#b45309" : "#9ca3af" }}>{d.length} of 160 characters used</span>
                 {(aiTitleFetcher.data?.ok === false || aiDescFetcher.data?.ok === false) && (
-                  <span style={{ display: "block", fontSize: 12, color: "#b45309", marginTop: 4 }}>{aiTitleFetcher.data?.error || aiDescFetcher.data?.error}</span>
+                  <span style={{ display: "block", fontSize: 15, color: "#b45309", marginTop: 4 }}>{aiTitleFetcher.data?.error || aiDescFetcher.data?.error}</span>
                 )}
               </label>
             </div>
             <div style={{ padding: "12px 18px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-              <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Save</button>
+              <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 16, cursor: "pointer" }}>Cancel</button>
+              <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 16, fontWeight: 700, cursor: "pointer" }}>Save</button>
             </div>
           </div>
         </div>,
@@ -24554,7 +24569,7 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
     setOpen(false);
   };
   const chip = (name: string, onRemove?: () => void) => (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#eef2f2", border: "1px solid #d7e0df", borderRadius: 6, padding: "3px 8px", fontSize: 12, color: "#1c2222" }}>
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#eef2f2", border: "1px solid #d7e0df", borderRadius: 6, padding: "3px 8px", fontSize: 15, color: "#1c2222" }}>
       {name}{onRemove && <span onClick={onRemove} style={{ cursor: "pointer", color: "#6b7674", fontWeight: 700 }}>×</span>}
     </span>
   );
@@ -24564,66 +24579,66 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
         {parsedRow?.categoryId || (parsedRow?.metafields?.length ?? 0) > 0
           ? <span style={{ display: "block" }}>
               <span style={{ fontWeight: 600, color: "#006061", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>🏷 {catShort || "Category"}</span>
-              <span style={{ color: "#9ca3af", fontSize: 11 }}>{parsedRow?.metafields?.length ?? 0} field{(parsedRow?.metafields?.length ?? 0) === 1 ? "" : "s"} · edit</span>
+              <span style={{ color: "#9ca3af", fontSize: 14 }}>{parsedRow?.metafields?.length ?? 0} field{(parsedRow?.metafields?.length ?? 0) === 1 ? "" : "s"} · edit</span>
             </span>
           : linked
             ? <span style={{ fontWeight: 600, color: "#006061" }}>🏷 Edit category</span>
             : <span style={{ color: "#9ca3af" }}>— (duplicate to inherit)</span>}
       </div>
       {open && typeof document !== "undefined" && createPortal(
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
+        <div className="ke-text-font" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
           <div style={{ background: "#fff", borderRadius: 12, width: 780, maxWidth: "100%", maxHeight: "88vh", overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 15, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 18, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <span>Category metafields</span>
               <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 {attrs.length > 0 && (
-                  <button type="button" onClick={runAi} disabled={aiFetcher.state !== "idle"} title="Let AI pick fitting values for each field from Shopify's allowed options" style={{ border: "none", borderRadius: 6, cursor: aiFetcher.state !== "idle" ? "wait" : "pointer", fontSize: 12, fontWeight: 700, color: "#fff", background: aiFetcher.state !== "idle" ? "#9ca3af" : "#111827", padding: "5px 12px" }}>{aiFetcher.state !== "idle" ? "Thinking…" : "✨ AI suggest"}</button>
+                  <button type="button" onClick={runAi} disabled={aiFetcher.state !== "idle"} title="Let AI pick fitting values for each field from Shopify's allowed options" style={{ border: "none", borderRadius: 6, cursor: aiFetcher.state !== "idle" ? "wait" : "pointer", fontSize: 15, fontWeight: 700, color: "#fff", background: aiFetcher.state !== "idle" ? "#9ca3af" : "#111827", padding: "5px 12px" }}>{aiFetcher.state !== "idle" ? "Thinking…" : "✨ AI suggest"}</button>
                 )}
-                <span style={{ fontSize: 12, fontWeight: 600, color: "#6b7280", background: "#f3f4f6", padding: "4px 12px", borderRadius: 8 }}>{effCategoryName ? effCategoryName.split(">").map((s) => s.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
+                <span style={{ fontSize: 15, fontWeight: 600, color: "#6b7280", background: "#f3f4f6", padding: "4px 12px", borderRadius: 8 }}>{effCategoryName ? effCategoryName.split(">").map((s) => s.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
               </span>
             </div>
             <div style={{ padding: 18, display: "flex", flexDirection: "column", gap: 14 }}>
               {locked && (
-                <div style={{ background: "#fef3f2", border: "1px solid #fecdc9", borderRadius: 8, padding: "10px 14px", fontSize: 13, color: "#b42318" }}>
+                <div style={{ background: "#fef3f2", border: "1px solid #fecdc9", borderRadius: 8, padding: "10px 14px", fontSize: 16, color: "#b42318" }}>
                   🔒 This product is locked. Click <strong>“Unlock to edit”</strong> in the Name column to change these — you're viewing Shopify's current values.
                 </div>
               )}
               <details style={{ borderBottom: "1px solid #eef0f0", paddingBottom: 12 }}>
-                <summary style={{ fontSize: 12, fontWeight: 600, color: "#6b7280", cursor: "pointer" }}>Copy category &amp; fields from another product</summary>
+                <summary style={{ fontSize: 15, fontWeight: 600, color: "#6b7280", cursor: "pointer" }}>Copy category &amp; fields from another product</summary>
                 <div style={{ marginTop: 8 }}>
-                <input value={q} onChange={(e) => { setQ(e.target.value); runSearch(e.target.value); }} placeholder="Search a product that has the right category…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 14, boxSizing: "border-box" }} />
+                <input value={q} onChange={(e) => { setQ(e.target.value); runSearch(e.target.value); }} placeholder="Search a product that has the right category…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 17, boxSizing: "border-box" }} />
                 {q.trim().length >= 2 && (
                   <div style={{ marginTop: 6, maxHeight: 180, overflowY: "auto", border: (dupSearch.data?.products?.length ?? 0) ? "1px solid #eef0f0" : "none", borderRadius: 8 }}>
                     {(dupSearch.data?.products ?? []).slice(0, 12).map((p) => (
                       <div key={p.id} onClick={() => pickSource(p)} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", cursor: "pointer", borderBottom: "1px solid #f3f4f6" }}>
                         {p.thumbnail ? <img src={p.thumbnail} alt="" style={{ width: 28, height: 34, objectFit: "cover", borderRadius: 4 }} /> : null}
-                        <span style={{ fontSize: 13 }}>{p.title}</span>
+                        <span style={{ fontSize: 16 }}>{p.title}</span>
                       </div>
                     ))}
-                    {dupSearch.state === "idle" && (dupSearch.data?.products?.length ?? 0) === 0 && <div style={{ padding: "6px 8px", color: "#9ca3af", fontSize: 12 }}>No matches</div>}
+                    {dupSearch.state === "idle" && (dupSearch.data?.products?.length ?? 0) === 0 && <div style={{ padding: "6px 8px", color: "#9ca3af", fontSize: 15 }}>No matches</div>}
                   </div>
                 )}
                 </div>
               </details>
               {!effCategoryId && !loading && (
                 <div>
-                  <div style={{ fontSize: 13, fontWeight: 600, color: "#374151", marginBottom: 6 }}>Choose a category</div>
-                  <input value={catQ} onChange={(e) => { setCatQ(e.target.value); runCatSearch(e.target.value); }} placeholder="Search Shopify categories (e.g. Dresses, Tops, Pants)…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 14, boxSizing: "border-box" }} />
+                  <div style={{ fontSize: 16, fontWeight: 600, color: "#374151", marginBottom: 6 }}>Choose a category</div>
+                  <input value={catQ} onChange={(e) => { setCatQ(e.target.value); runCatSearch(e.target.value); }} placeholder="Search Shopify categories (e.g. Dresses, Tops, Pants)…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 17, boxSizing: "border-box" }} />
                   {catQ.trim().length >= 2 && (
                     <div style={{ marginTop: 6, maxHeight: 220, overflowY: "auto", border: (taxSearch.data?.categories?.length ?? 0) ? "1px solid #eef0f0" : "none", borderRadius: 8 }}>
                       {(taxSearch.data?.categories ?? []).map((c) => (
-                        <div key={c.id} onClick={() => pickCategory(c)} style={{ padding: "7px 10px", cursor: "pointer", borderBottom: "1px solid #f3f4f6", fontSize: 13 }}>{c.fullName}</div>
+                        <div key={c.id} onClick={() => pickCategory(c)} style={{ padding: "7px 10px", cursor: "pointer", borderBottom: "1px solid #f3f4f6", fontSize: 16 }}>{c.fullName}</div>
                       ))}
-                      {taxSearch.state === "idle" && (taxSearch.data?.categories?.length ?? 0) === 0 && <div style={{ padding: "7px 10px", color: "#9ca3af", fontSize: 12 }}>No matches</div>}
+                      {taxSearch.state === "idle" && (taxSearch.data?.categories?.length ?? 0) === 0 && <div style={{ padding: "7px 10px", color: "#9ca3af", fontSize: 15 }}>No matches</div>}
                     </div>
                   )}
                 </div>
               )}
               {shownAttrs.length === 0 && loading && effCategoryId
-                ? <div style={{ color: "#6b7280", fontSize: 13 }}>Loading fields from Shopify…</div>
+                ? <div style={{ color: "#6b7280", fontSize: 16 }}>Loading fields from Shopify…</div>
                 : null}
               {shownAttrs.length > 0 && loading && (
-                <div style={{ color: "#9ca3af", fontSize: 12 }}>Loading value options…</div>
+                <div style={{ color: "#9ca3af", fontSize: 15 }}>Loading value options…</div>
               )}
               {shownAttrs.map((a) => {
                       const selected = sel[a.key] ?? [];
@@ -24631,20 +24646,20 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
                       const showAdd = (a.isList || selected.length === 0) && avail.length > 0;
                       return (
                         <div key={a.key} style={{ display: "flex", gap: 16, alignItems: "flex-start" }}>
-                          <div style={{ width: 170, flexShrink: 0, fontSize: 14, color: "#303030", paddingTop: 9 }}>{a.label}</div>
+                          <div style={{ width: 170, flexShrink: 0, fontSize: 17, color: "#303030", paddingTop: 9 }}>{a.label}</div>
                           <div style={{ flex: 1, minWidth: 0 }}>
                             {a.isReference
                               ? <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", border: "1px solid #d1d5db", borderRadius: 8, padding: "7px 10px", minHeight: 38 }}>
                                   {selected.map((gid) => { const nm = a.allowed.find((v) => v.gid === gid)?.name ?? a.current.find((c) => c.gid === gid)?.name ?? gid; return <span key={gid}>{chip(nm, () => setSel((p) => ({ ...p, [a.key]: (p[a.key] ?? []).filter((g) => g !== gid) })))}</span>; })}
                                   {showAdd && (
-                                    <select value="" onChange={(e) => { const g = e.target.value; if (!g) return; setSel((p) => ({ ...p, [a.key]: a.isList ? [...(p[a.key] ?? []), g] : [g] })); }} style={{ border: "none", background: "transparent", color: "#5b6b69", fontSize: 13, cursor: "pointer", padding: "2px 4px", outline: "none" }}>
+                                    <select value="" onChange={(e) => { const g = e.target.value; if (!g) return; setSel((p) => ({ ...p, [a.key]: a.isList ? [...(p[a.key] ?? []), g] : [g] })); }} style={{ border: "none", background: "transparent", color: "#5b6b69", fontSize: 16, cursor: "pointer", padding: "2px 4px", outline: "none" }}>
                                       <option value="">+ add{a.isList ? "" : " / change"}…</option>
                                       {avail.map((v) => <option key={v.gid} value={v.gid}>{v.name}</option>)}
                                     </select>
                                   )}
-                                  {selected.length === 0 && !showAdd && <span style={{ color: "#9ca3af", fontSize: 13 }}>—</span>}
+                                  {selected.length === 0 && !showAdd && <span style={{ color: "#9ca3af", fontSize: 16 }}>—</span>}
                                 </div>
-                              : <input value={txt[a.key] ?? ""} onChange={(e) => setTxt((p) => ({ ...p, [a.key]: e.target.value }))} style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 14, boxSizing: "border-box" }} />}
+                              : <input value={txt[a.key] ?? ""} onChange={(e) => setTxt((p) => ({ ...p, [a.key]: e.target.value }))} style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 17, boxSizing: "border-box" }} />}
                           </div>
                         </div>
                       );
@@ -24652,21 +24667,21 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
               {effCategoryId && (
                 <div style={{ borderTop: "1px solid #eef0f0", paddingTop: 14, display: "flex", alignItems: "center", gap: 10 }}>
                   {addableRemaining.length > 0 ? (
-                    <select value="" onChange={(e) => { const k = e.target.value; if (!k) return; setAddedKeys((prev) => [...prev, k]); setSel((p) => ({ ...p, [k]: [] })); }} style={{ border: "1px dashed #9aa8a6", borderRadius: 8, padding: "9px 14px", fontSize: 14, fontWeight: 600, color: "#006061", background: "#f4faf9", cursor: "pointer" }}>
+                    <select value="" onChange={(e) => { const k = e.target.value; if (!k) return; setAddedKeys((prev) => [...prev, k]); setSel((p) => ({ ...p, [k]: [] })); }} style={{ border: "1px dashed #9aa8a6", borderRadius: 8, padding: "9px 14px", fontSize: 17, fontWeight: 600, color: "#006061", background: "#f4faf9", cursor: "pointer" }}>
                       <option value="">＋ Add a field…</option>
                       {addableRemaining.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}
                     </select>
                   ) : (
-                    <span style={{ fontSize: 13, color: "#9ca3af" }}>{loading ? "Loading more fields…" : `All available fields are shown.${optsFetcher.data?.addableDebug ? ` (${optsFetcher.data.addableDebug})` : ""}`}</span>
+                    <span style={{ fontSize: 16, color: "#9ca3af" }}>{loading ? "Loading more fields…" : `All available fields are shown.${optsFetcher.data?.addableDebug ? ` (${optsFetcher.data.addableDebug})` : ""}`}</span>
                   )}
                 </div>
               )}
             </div>
             <div style={{ padding: "12px 18px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <button type="button" disabled={locked} onClick={() => { if (window.confirm("Clear the category and ALL its metafields from this row?")) { setSel({}); setTxt({}); setAddedKeys([]); setPickedCat(null); onSave(""); setOpen(false); } }} style={{ background: "transparent", border: "none", color: locked ? "#d1a3a0" : "#b42318", fontSize: 13, fontWeight: 600, cursor: locked ? "default" : "pointer" }}>Clear all</button>
+              <button type="button" disabled={locked} onClick={() => { if (window.confirm("Clear the category and ALL its metafields from this row?")) { setSel({}); setTxt({}); setAddedKeys([]); setPickedCat(null); onSave(""); setOpen(false); } }} style={{ background: "transparent", border: "none", color: locked ? "#d1a3a0" : "#b42318", fontSize: 16, fontWeight: 600, cursor: locked ? "default" : "pointer" }}>Clear all</button>
               <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-                <button type="button" onClick={save} disabled={!effCategoryId || locked} title={locked ? "Unlock the row first" : undefined} style={{ background: (effCategoryId && !locked) ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 13, fontWeight: 700, cursor: (effCategoryId && !locked) ? "pointer" : "default" }}>Save</button>
+                <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 16, cursor: "pointer" }}>Cancel</button>
+                <button type="button" onClick={save} disabled={!effCategoryId || locked} title={locked ? "Unlock the row first" : undefined} style={{ background: (effCategoryId && !locked) ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 16, fontWeight: 700, cursor: (effCategoryId && !locked) ? "pointer" : "default" }}>Save</button>
               </div>
             </div>
           </div>
@@ -24696,7 +24711,7 @@ function CollectionSkuCell({
   const trimmed = draft.trim();
   const blank = !trimmed;
   const typedBase = (!blank && !trimmed.includes("\n")) ? deriveCollectionSkuBase(trimmed) : "";
-  const btnStyle: React.CSSProperties = { background: "#eef2ff", border: "1px solid #c7d2fe", color: "#3730a3", borderRadius: 5, padding: "2px 6px", fontSize: 10, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
+  const btnStyle: React.CSSProperties = { background: "#eef2ff", border: "1px solid #c7d2fe", color: "#3730a3", borderRadius: 5, padding: "2px 6px", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
   return (
     <div style={{ display: "flex", flexDirection: "column", width: "100%", gap: 3 }}>
       <CollectionTextCell value={value} draft={draft} setDraft={setDraft} onCommit={onCommit} />
@@ -24732,7 +24747,7 @@ function CollectionPriceAudCell({ rupees, inrPerAud, currency = "INR", thbPerAud
         A${aud.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
       </span>
       {effectiveRate != null && effectiveRate > 0 && (
-        <span style={{ fontSize: 10, color: "#9ca3af" }}>
+        <span style={{ fontSize: 12, color: "#9ca3af" }}>
           {symbol}{effectiveRate.toFixed(2)}/A$
         </span>
       )}
@@ -24877,7 +24892,7 @@ function CollectionPriceRupeesCell({
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3, width: "100%" }}>
             <CollectionStylePicker productInfo={productInfo} currentName={rowName} onPick={(styleId) => { onPickStyleOverride(styleId); setReselect(false); }} pickedStyleName={overrideStyleName || (costBreakdown?.styleName ?? null)} />
             <TitleFabricPicker fabrics={allFabrics} currentTitle={rowName} onPick={(fabricKey) => { onPickFabric(fabricKey); onClearPrice(); setReselect(false); }} />
-            <button type="button" onClick={() => setReselect(false)} style={{ background: "transparent", border: "none", color: "#9ca3af", fontSize: 10, cursor: "pointer", padding: 0, lineHeight: 1.4 }}>cancel</button>
+            <button type="button" onClick={() => setReselect(false)} style={{ background: "transparent", border: "none", color: "#9ca3af", fontSize: 12, cursor: "pointer", padding: 0, lineHeight: 1.4 }}>cancel</button>
           </div>
         ) : (
           <CostFallbacks
@@ -24906,7 +24921,7 @@ function CollectionPriceRupeesCell({
           fabric"). The pick style/fabric/price buttons only show when there's
           no cost yet. */}
       {overrideStyleName && (
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, fontSize: 10, color: "#6b7280", paddingBottom: 2 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, fontSize: 12, color: "#6b7280", paddingBottom: 2 }}>
           <span title="This row uses an explicit style override">Style: {overrideStyleName}</span>
           <button
             type="button"
@@ -24959,7 +24974,7 @@ function CollectionStylePicker({
         style={{
           width: "100%", textAlign: "center",
           background: "transparent", border: "1px dashed #d1d5db",
-          borderRadius: 5, padding: "3px 6px", fontSize: 10,
+          borderRadius: 5, padding: "3px 6px", fontSize: 12,
           color: "#6b7280", cursor: "pointer", whiteSpace: "nowrap",
         }}
         title={pickedStyleName
@@ -25103,11 +25118,11 @@ function CollectionEtaCell({ value, shipmentEta, shipment, onCommit }: { value: 
         {shipmentEta && <span style={{ fontSize: 14, fontWeight: 600, color: "#0e7490" }}>{formatPortalDate(shipmentEta)}</span>}
         {shipment ? (
           <>
-            <span style={{ fontSize: 10, fontWeight: 700, color: "#0369a1", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={shipment.label}>{shipment.label}</span>
-            <span style={{ fontSize: 9, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.3, borderRadius: 4, padding: "1px 6px", background: shipment.partial ? "#fef3c7" : "#dcfce7", color: shipment.partial ? "#92400e" : "#166534" }}>{shipment.partial ? "Partial" : "Whole"}</span>
+            <span style={{ fontSize: 12, fontWeight: 700, color: "#0369a1", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={shipment.label}>{shipment.label}</span>
+            <span style={{ fontSize: 11, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.3, borderRadius: 4, padding: "1px 6px", background: shipment.partial ? "#fef3c7" : "#dcfce7", color: shipment.partial ? "#92400e" : "#166534" }}>{shipment.partial ? "Partial" : "Whole"}</span>
           </>
         ) : (
-          <span style={{ fontSize: 9, color: "#0891b2", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.3 }}>shipment</span>
+          <span style={{ fontSize: 11, color: "#0891b2", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.3 }}>shipment</span>
         )}
       </div>
     );
@@ -25352,9 +25367,9 @@ function DropboxPickerTile({ r, added, selected, onToggle }: {
             style={{ position: "absolute", bottom: 6, left: 6, width: 32, height: 32, borderRadius: "50%", background: "rgba(0,0,0,0.65)", color: "#fff", border: "2px solid rgba(255,255,255,0.85)", cursor: "pointer", fontSize: 13, display: "flex", alignItems: "center", justifyContent: "center", paddingLeft: 3, boxShadow: "0 1px 4px rgba(0,0,0,0.4)" }}
           >▶</button>
         )}
-        {isVideo && <span style={{ position: "absolute", bottom: 6, right: 6, background: "rgba(0,0,0,0.6)", color: "#fff", borderRadius: 4, padding: "1px 6px", fontSize: 10, fontWeight: 800, pointerEvents: "none" }}>video</span>}
+        {isVideo && <span style={{ position: "absolute", bottom: 6, right: 6, background: "rgba(0,0,0,0.6)", color: "#fff", borderRadius: 4, padding: "1px 6px", fontSize: 12, fontWeight: 800, pointerEvents: "none" }}>video</span>}
         {added ? (
-          <span style={{ position: "absolute", top: 4, left: 4, background: "#0d9488", color: "#fff", borderRadius: 4, padding: "2px 6px", fontSize: 10, fontWeight: 800 }}>✓ Added</span>
+          <span style={{ position: "absolute", top: 4, left: 4, background: "#0d9488", color: "#fff", borderRadius: 4, padding: "2px 6px", fontSize: 12, fontWeight: 800 }}>✓ Added</span>
         ) : selected ? (
           <span style={{ position: "absolute", top: 4, left: 4, background: "#0061FF", color: "#fff", borderRadius: "50%", width: 22, height: 22, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 800 }}>✓</span>
         ) : null}
@@ -25363,7 +25378,7 @@ function DropboxPickerTile({ r, added, selected, onToggle }: {
       <div
         onClick={() => { if (!added) onToggle(); }}
         title={r.name}
-        style={{ fontSize: 10.5, lineHeight: 1.25, color: "#374151", fontWeight: 600, padding: "5px 6px", borderTop: "1px solid #eef2f7", cursor: added ? "default" : "pointer", wordBreak: "break-word", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}
+        style={{ fontSize: 12.5, lineHeight: 1.25, color: "#374151", fontWeight: 600, padding: "5px 6px", borderTop: "1px solid #eef2f7", cursor: added ? "default" : "pointer", wordBreak: "break-word", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}
       >{r.name}</div>
       {playing && videoUrl && typeof document !== "undefined" && createPortal(
         <div onClick={() => setPlaying(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.82)", zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
@@ -25500,7 +25515,7 @@ function RowImagePreview({ images }: { images: CollectionImageEntry[] }) {
     return (
       <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 5, color: "#9ca3af", background: "#f3f4f6" }}>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></svg>
-        <span style={{ fontSize: 10.5, fontWeight: 600 }}>No preview</span>
+        <span style={{ fontSize: 12.5, fontWeight: 600 }}>No preview</span>
       </div>
     );
   }
@@ -25777,14 +25792,14 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <span style={{ fontSize: 10, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", letterSpacing: 0.3 }}>Alt text</span>
+        <span style={{ fontSize: 12, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", letterSpacing: 0.3 }}>Alt text</span>
         {!readOnly && (
           <button
             type="button"
             onClick={generate}
             disabled={busy}
             title="Generate alt text from this image with AI"
-            style={{ border: "none", borderRadius: 5, cursor: busy ? "wait" : "pointer", fontSize: 10, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "2px 7px" }}
+            style={{ border: "none", borderRadius: 5, cursor: busy ? "wait" : "pointer", fontSize: 12, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "2px 7px" }}
           >{busy ? "…" : (alt ? "✨ Redo" : "✨ AI")}</button>
         )}
       </div>
@@ -25797,7 +25812,7 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
         rows={5}
         style={{ width: "100%", boxSizing: "border-box", border: "1px solid #e5e7eb", borderRadius: 6, padding: "8px 10px", fontSize: 13, minHeight: 92, resize: "vertical", fontFamily: "inherit", color: "#374151", lineHeight: 1.4, background: readOnly ? "#f9fafb" : "#fff", cursor: readOnly ? "default" : "text" }}
       />
-      {err && <span style={{ fontSize: 10, color: "#b45309" }}>{err}</span>}
+      {err && <span style={{ fontSize: 12, color: "#b45309" }}>{err}</span>}
     </div>
   );
 }
@@ -26128,7 +26143,7 @@ function CollectionImageManagerModal({
                           <img src={s.imageUrl} alt={s.name} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
                         </div>
                         <div style={{ fontSize: 11, fontWeight: 600, color: "#111827", textAlign: "center", lineHeight: 1.2 }}>{s.name}</div>
-                        {alreadyAdded && <div style={{ fontSize: 10, color: "#0d9488", fontWeight: 700 }}>✓ Added</div>}
+                        {alreadyAdded && <div style={{ fontSize: 12, color: "#0d9488", fontWeight: 700 }}>✓ Added</div>}
                       </button>
                     );
                   })}
@@ -26295,7 +26310,7 @@ function CollectionDuplicateFromCell({
         </button>
         {(value || suggestion) && (
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 10, color: isSuggested ? "#059669" : "#9ca3af", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            <span style={{ fontSize: 12, color: isSuggested ? "#059669" : "#9ca3af", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
               {value ? "duplicated" : "suggested — click to apply"}
             </span>
             <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
