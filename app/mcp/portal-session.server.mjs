@@ -250,3 +250,16 @@ export async function requirePortalPageAccess(db, request, key, page, now = Date
   if (!canReadPortalPage(identity, page)) throw new Response('Forbidden', { status: 403, headers: { 'Cache-Control': 'no-store' } });
   return identity;
 }
+
+// Vision Board is Super Admin only; a stored page flag is insufficient.
+export function canReadPortalDesignImage(identity, entity) {
+  if (entity === 'sample') return canReadPortalPage(identity, 'samples');
+  if (entity === 'vision' || entity === 'visionV2') return !!identity && identity.active === true && identity.role === 'superadmin';
+  return false;
+}
+export async function requirePortalDesignImageAccess(db, request, key, entity, now = Date.now()) {
+  const identity = await readPortalRequestIdentity(db, request, key, now);
+  if (!identity) throw new Response('Unauthorized', { status: 401, headers: { 'Cache-Control': 'no-store' } });
+  if (!canReadPortalDesignImage(identity, entity)) throw new Response('Forbidden', { status: 403, headers: { 'Cache-Control': 'no-store' } });
+  return identity;
+}

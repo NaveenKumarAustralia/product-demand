@@ -1,15 +1,16 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { requirePortalDesignImageAccess } from "../mcp/portal-session.server.mjs";
 
 // Serves a single image at a specific index of an item's images array as a
-// real binary image response with long-lived cache headers. Drawers and
+// real binary image response with current staff authorization. Drawers and
 // galleries reference this via <img src=...> so the browser handles parallel
 // downloads, decoding, and caching natively — no big base64-in-JSON payload.
 //
 // URL form: /portal/image/vision/123/2  or  /portal/image/sample/456/0
 // A `?v=<timestamp>` cache-buster is appended by the client when the image
 // list changes (e.g. after a remove that shifted indices).
-export async function loader({ params }: LoaderFunctionArgs) {
+export async function loader({ params, request }: LoaderFunctionArgs) {
   const entity = params.entity;
   const id = Number(params.id);
   const index = Number(params.index);
@@ -20,6 +21,8 @@ export async function loader({ params }: LoaderFunctionArgs) {
   ) {
     return new Response("Not found", { status: 404 });
   }
+
+  await requirePortalDesignImageAccess(prisma, request, process.env.PORTAL_SESSION_SECRET, entity);
 
   // Project ONLY the requested image from the JSONB array — no full row, no
   // multi-MB transfer from the DB to Node.
@@ -54,7 +57,8 @@ export async function loader({ params }: LoaderFunctionArgs) {
     status: 200,
     headers: {
       "Content-Type": mimeType,
-      "Cache-Control": "private, max-age=31536000, immutable",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
       "Content-Length": String(bytes.byteLength),
     },
   });

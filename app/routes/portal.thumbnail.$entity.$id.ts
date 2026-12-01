@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { requirePortalDesignImageAccess } from "../mcp/portal-session.server.mjs";
 
 // Serves a single thumbnail (or first image) as a real binary image response
 // with long-lived cache headers. Cards reference this via <img src=...> so the
@@ -14,6 +15,9 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if (!id || (entity !== "vision" && entity !== "visionV2" && entity !== "sample" && entity !== "collection" && entity !== "photoshoot")) {
     return new Response("Not found", { status: 404 });
   }
+  const protectedDesign = entity === "vision" || entity === "visionV2" || entity === "sample";
+  if (protectedDesign) await requirePortalDesignImageAccess(prisma, request, process.env.PORTAL_SESSION_SECRET, entity);
+  // Collection and photoshoot access are reviewed separately because of cross-page callers.
   // ?size=full serves the higher-resolution stored image (images[0], ~800px)
   // instead of the tiny 240px thumbnail — used by the sample cards to upgrade
   // from a blur-up placeholder to a crisp image once in view.
@@ -90,13 +94,14 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     return new Response("Decode failed", { status: 500 });
   }
 
-  // The cache-buster (?v=) means whenever the underlying image changes the
-  // URL changes, so we can safely cache forever.
+  // Private design thumbnails require current grants on every request.
+  // Preserve the existing collection/photoshoot cache behavior until their scope is mapped.
   return new Response(binary, {
     status: 200,
     headers: {
       "Content-Type": mimeType,
-      "Cache-Control": "private, max-age=31536000, immutable",
+      "Cache-Control": protectedDesign ? "private, no-store" : "private, max-age=31536000, immutable",
+      ...(protectedDesign ? { "X-Content-Type-Options": "nosniff" } : {}),
       "Content-Length": String(binary.byteLength),
     },
   });

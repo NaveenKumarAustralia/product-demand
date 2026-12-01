@@ -231,3 +231,26 @@ test('direct document guard denies anonymous, wrong page and revoked access; acc
   await revokeRegisteredPortalSession(f.store, registered);
   await denied(requirePortalPageAccess(f.db, req, key, 'jj-restock', now), 401);
 });
+
+import { canReadPortalDesignImage, requirePortalDesignImageAccess } from './portal-session.server.mjs';
+test('design image policy follows Samples grant and Super Admin-only Vision Board', async () => {
+  const staff = { active: true, role: 'admin', admin: true, pageAccess: { samples: true, visionboard: true } };
+  assert.equal(canReadPortalDesignImage(staff, 'sample'), true);
+  assert.equal(canReadPortalDesignImage(staff, 'vision'), false);
+  assert.equal(canReadPortalDesignImage(staff, 'visionV2'), false);
+  assert.equal(canReadPortalDesignImage({ ...staff, role: 'superadmin' }, 'visionV2'), true);
+  assert.equal(canReadPortalDesignImage({ ...staff, role: 'superadmin' }, 'unknown'), false);
+  assert.equal(canReadPortalDesignImage({ ...staff, active: false }, 'sample'), false);
+  const f = requestFixture();
+  const denied = async (promise, status) => assert.rejects(promise, err => err instanceof Response && err.status === status && err.headers.get('cache-control') === 'no-store');
+  await denied(requirePortalDesignImageAccess(f.db, requestWithCookie('supplier_portal_user=synthetic-user'), key, 'sample', now), 401);
+  const registered = await createRegisteredPortalSession(f.store, user, key, now);
+  const req = requestWithCookie('supplier_portal_session=' + registered);
+  f.setAccounts([{ ...user, name: 'Synthetic User', role: 'user', pageAccess: { samples: true, visionboard: true } }]);
+  assert.equal((await requirePortalDesignImageAccess(f.db, req, key, 'sample', now)).id, user.id);
+  await denied(requirePortalDesignImageAccess(f.db, req, key, 'visionV2', now), 403);
+  f.setAccounts([{ ...user, name: 'Synthetic User', role: 'user', pageAccess: { samples: false } }]);
+  await denied(requirePortalDesignImageAccess(f.db, req, key, 'sample', now), 403);
+  await revokeRegisteredPortalSession(f.store, registered);
+  await denied(requirePortalDesignImageAccess(f.db, req, key, 'sample', now), 401);
+});
