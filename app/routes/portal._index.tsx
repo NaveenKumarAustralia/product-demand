@@ -11833,7 +11833,7 @@ const SHOPIFY_UNLOCK_PULL_FIELDS = ["name", "price", "compareAtPrice", "sku", "b
 const SHOPIFY_SYNCED_COLUMN_IDS = new Set<string>([
   "name", "sku", "barcode", "description", "productType", "vendor", "tags",
   "seoTitle", "seoDescription", "price", "priceRupees", "compareAtPrice",
-  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture",
+  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture", "templateSuffix",
 ]);
 // JSON blob (stringified) holding the Shopify CATEGORY (taxonomy) node + its
 // category metafields copied from the "Duplicate from" source, so a new product
@@ -12700,6 +12700,8 @@ async function createShopifyProductFromRow(
   if (productType) input.productType = productType;
   const vendor = (row.vendor ?? "").trim();
   if (vendor) input.vendor = vendor;
+  const templateSuffix = (row.templateSuffix ?? "").trim();
+  if (templateSuffix) input.templateSuffix = templateSuffix;
   if (tags.length) input.tags = tags;
 
   // SEO: split columns map to seo.title and seo.description.
@@ -12861,6 +12863,7 @@ async function updateLinkedShopifyProduct(
   if (ed("description")) pin.descriptionHtml = (row.description ?? "").trim();
   if (ed("productType")) pin.productType = (row.productType ?? "").trim();
   if (ed("vendor")) { const v = (row.vendor ?? "").trim(); if (v) pin.vendor = v; }
+  if (ed("templateSuffix")) pin.templateSuffix = (row.templateSuffix ?? "").trim() || null;
   if (ed("tags")) {
     const isPreorderTag = (t: string) => { const x = t.trim().toLowerCase(); return x === "pre-order" || x.startsWith("pre-order: ") || x.startsWith("pre-order ships "); };
     const tags = (row.tags ?? "").split(/\s*,\s*/).map((t) => t.trim()).filter(Boolean).filter((t) => !isPreorderTag(t));
@@ -22564,6 +22567,7 @@ function CollectionSpreadsheetPage({
             costCurrency={costCurrency}
             inrPerAud={inrPerAudCachedRate}
             thbPerAud={thbPerAudCachedRate}
+            templateSuffixes={Array.from(new Set(rows.map((r) => String(r.templateSuffix ?? "").trim()).filter(Boolean)))}
           />
         );
       })()}
@@ -23919,7 +23923,7 @@ function CollectionChipDropdown({
 const PRODUCT_EDITOR_FIELDS = [
   "name", "description", "modelPicture", "sku", "barcode", "price", "compareAtPrice", "priceRupees",
   "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
-  "hsCode", "countryOfOrigin", COL_ROW_CATEGORY_METAFIELDS,
+  "hsCode", "countryOfOrigin", "templateSuffix", COL_ROW_CATEGORY_METAFIELDS,
 ] as const;
 // Shopify-style media gallery for the product editor: first item large (2×2),
 // then square tiles, a "+N" tile when there are more, and a dashed "+" tile that
@@ -24208,7 +24212,7 @@ function ProductEditorRichText({ html, readOnly, onChange, resetKey, collectionI
 }
 
 function ProductEditorModal({
-  row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud,
+  row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud, templateSuffixes,
 }: {
   row: Record<string, string>;
   locked: boolean;
@@ -24223,6 +24227,7 @@ function ProductEditorModal({
   costCurrency?: "INR" | "THB";
   inrPerAud?: number | null;
   thbPerAud?: number | null;
+  templateSuffixes?: string[];
 }) {
   const pick = (r: Record<string, string>) => {
     const d: Record<string, string> = {};
@@ -24279,6 +24284,9 @@ function ProductEditorModal({
     set(k, lines.join("\n").replace(/\n+$/, ""));
   };
 
+  const catBlob = useMemo(() => { try { return JSON.parse(draft[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; } catch { return null; } }, [draft[COL_ROW_CATEGORY_METAFIELDS]]);
+  // "jj" is the store's other product template in use (besides Default product).
+  const templateOptions = Array.from(new Set(["jj", ...(templateSuffixes ?? []), draft.templateSuffix ?? ""])).sort();
   const numericId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/\D/g, "");
   const adminHref = numericId && shopDomain ? `https://${shopDomain}/admin/products/${numericId}` : "";
   const status = (row[COL_ROW_SHOPIFY_STATUS] ?? "").toUpperCase();
@@ -24427,6 +24435,33 @@ function ProductEditorModal({
             </div>
 
             <div style={card}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <h3 style={h}>Category metafields</h3>
+                <span style={hint}>{catBlob?.categoryName ? catBlob.categoryName.split(">").map((x) => x.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
+              </div>
+              {catBlob?.metafields?.length ? (
+                <div style={{ border: "1px solid #ebebeb", borderRadius: 8, overflow: "hidden" }}>
+                  {catBlob.metafields.map((mf, i) => (
+                    <div key={mf.key} style={{ display: "grid", gridTemplateColumns: "190px 1fr", alignItems: "center", gap: 10, padding: "9px 12px", borderTop: i ? "1px solid #f1f1f1" : "none" }}>
+                      <span style={{ fontSize: 15, color: "#303030" }}>{mf.label || mf.key.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}</span>
+                      <span style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                        {(mf.names?.length ? mf.names : [mf.value]).map((n) => <span key={n} style={{ fontSize: 14, background: "#f1f1f1", border: "1px solid #e3e3e3", borderRadius: 7, padding: "2px 8px", color: "#303030" }}>{n}</span>)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : <span style={hint}>No category metafields yet.</span>}
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={hint}>{readOnly ? "Unlock to change these." : "Change category or metafield values:"}</span>
+                <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, minWidth: 180 }}>
+                  <CollectionCategoryCell value={draft[COL_ROW_CATEGORY_METAFIELDS]} productId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} linked={linked} locked={readOnly}
+                    ctx={{ name: draft.name, productType: draft.productType, fabric: row.fabric ?? "", description: draft.description }}
+                    onSave={(blob) => set(COL_ROW_CATEGORY_METAFIELDS, blob)} />
+                </div>
+              </div>
+            </div>
+
+            <div style={card}>
               <h3 style={h}>Search engine listing</h3>
               <div style={{ border: "1px solid #ebebeb", borderRadius: 8, padding: "10px 12px", background: "#fafafa" }}>
                 <div style={{ fontSize: 13, color: "#616161" }}>karmaeast.com.au › products › {(row[COL_ROW_SHOPIFY_HANDLE] ?? "") || "…"}</div>
@@ -24462,13 +24497,20 @@ function ProductEditorModal({
                 </div>
               </div>
               {field("vendor", "Vendor", { placeholder: "Karma East" })}
-              {field("categories", "Collections / categories", { placeholder: "Dresses" })}
-              {field("colour", "Colour", { placeholder: "White, Blue", help: "Comma-separated." })}
+              {field("categories", "Collections", { placeholder: "Dresses" })}
               <div style={lbl}>Tags
                 <div style={{ pointerEvents: readOnly ? "none" : undefined }}>
                   <CollectionTagsCell value={draft.tags} onCommit={(v) => set("tags", v)} rowName={draft.name} />
                 </div>
               </div>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Theme template</h3>
+              <select value={draft.templateSuffix ?? ""} disabled={readOnly} onChange={(e) => set("templateSuffix", e.target.value)} style={{ ...inp, cursor: readOnly ? "default" : "pointer" }}>
+                <option value="">Default product</option>
+                {templateOptions.filter(Boolean).map((t) => <option key={t} value={t}>{t === "jj" ? "jj (product.jj)" : `product.${t}`}</option>)}
+              </select>
             </div>
           </div>
         </div>

@@ -68,7 +68,7 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   const json = await gql(shop, accessToken, `
     query CollectionsSyncPull($id: ID!) {
       product(id: $id) {
-        id status title descriptionHtml productType vendor tags
+        id status title descriptionHtml productType vendor tags templateSuffix
         seo { title description }
         category { id fullName }
         media(first: 25) { nodes { ... on MediaImage { image { url } } } }
@@ -111,6 +111,8 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   const vNodes: Array<{ price?: string; sku?: string | null; barcode?: string | null }> = product.variants?.nodes ?? [];
   const title = String(product.title ?? "").trim();
   if (title) pulled.name = title;
+  // Theme template ("" = Default product).
+  if (product.templateSuffix !== undefined) pulled.templateSuffix = String(product.templateSuffix ?? "");
   if (v0.price != null && String(v0.price).trim() !== "") pulled.price = String(Number(v0.price));
   const skuLines = vNodes.map((v) => String(v?.sku ?? "").trim()).filter(Boolean);
   if (skuLines.length) pulled.sku = skuLines.join("\n");
