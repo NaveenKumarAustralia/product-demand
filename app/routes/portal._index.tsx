@@ -24291,9 +24291,9 @@ function ProductEditorModal({
   if (typeof document === "undefined") return null;
   return createPortal(
     <div className="ke-text-font" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
-      style={{ position: "fixed", inset: 0, zIndex: 1400, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "3vh 3vw" }}>
+      style={{ position: "fixed", inset: 0, zIndex: 1400, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "2vh 1.5vw" }}>
     {/* Large popup — big, but not the whole screen. */}
-    <div style={{ width: "min(1240px, 94vw)", height: "92vh", background: "#f1f1f1", borderRadius: 14, overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 24px 70px rgba(0,0,0,0.35)" }}>
+    <div style={{ width: "min(1600px, 97vw)", height: "96vh", background: "#f1f1f1", borderRadius: 14, overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 24px 70px rgba(0,0,0,0.35)" }}>
       {/* Top bar */}
       <div style={{ background: "#1a1a1a", color: "#fff", padding: "10px 20px", display: "flex", alignItems: "center", gap: 12, flexShrink: 0 }}>
         <button type="button" onClick={close} title="Close (Esc)" style={{ background: "transparent", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", lineHeight: 1 }}>←</button>
