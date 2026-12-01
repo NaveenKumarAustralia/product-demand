@@ -13919,8 +13919,10 @@ function handleTableGridKeyDown(event: React.KeyboardEvent<HTMLTableElement>) {
 
 // ─── Main component ───────────────────────────────────────────────────────────
 
-type Order = Awaited<ReturnType<typeof loader>>["orders"][number];
-type PortalMessageItem = Awaited<ReturnType<typeof loader>>["messages"][number];
+// Redirect responses never render this component; derive types from the loader data.
+type PortalLoaderData = Exclude<Awaited<ReturnType<typeof loader>>, Response>;
+type Order = PortalLoaderData["orders"][number];
+type PortalMessageItem = PortalLoaderData["messages"][number];
 type RowMenuAction = {
   label: string;
   onClick?: () => void;
@@ -16806,7 +16808,7 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
 }
 
 // ─── All Notes page ──────────────────────────────────────────────────────────
-type AllNoteItem = { id: number; fromName: string | null; userName: string; body: string; productTitle: string | null; entityType: string; orderId: number; entityKey: string | null; field: string; createdAt: string; readAt: string | null };
+type AllNoteItem = PortalLoaderData["allNotes"][number];
 function noteThreadHref(n: AllNoteItem): string {
   const entityType = n.entityType || "supplier_order";
   if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
@@ -31591,7 +31593,7 @@ function ActivityLogPanel({
   );
 }
 
-type PackingListWithLines = Awaited<ReturnType<typeof loader>>["packingLists"][number];
+type PackingListWithLines = PortalLoaderData["packingLists"][number];
 
 function PackingListsPanel({
   packingLists,
