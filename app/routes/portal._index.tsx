@@ -24001,7 +24001,7 @@ const PRODUCT_EDITOR_FIELDS = [
   "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
   "hsCode", "countryOfOrigin", "templateSuffix", "complementaryProducts", "publishChannels", "publishAt", COL_ROW_CATEGORY_METAFIELDS,
   // Portal checklist ticks (portal-only, never sent to Shopify).
-  "complProducts", "schedules", "reviews", "swatches", "combineListing", "imageAltText",
+  "complProducts", "schedules", "reviews", "swatches", "imageAltText",
 ] as const;
 // Shopify-style media gallery for the product editor: first item large (2×2),
 // then square tiles, a "+N" tile when there are more, and a dashed "+" tile that
@@ -24900,7 +24900,7 @@ function ProductEditorModal({
 
             <div style={card}>
               <h3 style={h}>Checklist</h3>
-              {([["complProducts", "Complementary products done"], ["schedules", "Schedule (activation) set"], ["reviews", "Reviews done (Judge.me)"], ["swatches", "Swatches done"], ["combineListing", "Combine listing done"], ["imageAltText", "Image alt text added"]] as const).map(([k, l]) => (
+              {([["complProducts", "Complementary products done"], ["schedules", "Schedule (activation) set"], ["reviews", "Reviews done (Judge.me)"], ["swatches", "Swatches done"], ["imageAltText", "Image alt text added"]] as const).map(([k, l]) => (
                 <label key={k} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, color: "#303030", cursor: "pointer" }}>
                   <input type="checkbox" checked={(draft[k] ?? "") === "1"} onChange={(e) => setTick(k, e.target.checked)} style={{ width: 17, height: 17, cursor: "pointer" }} />
                   {l}
