@@ -12490,9 +12490,26 @@ async function fetchDuplicateFieldsFromProduct(shop: string, accessToken: string
   // print shouldn't start life in an old sale.
   const isPreorder = (s: string) => s === "pre-order" || s.startsWith("pre-order: ") || s.startsWith("pre-order ships ");
   const isSaleTag = (s: string) => /\b(bfcm|eofy)/i.test(s) && /(%|\boff\b)/i.test(s);
-  const tags = Array.isArray(product.tags)
-    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => { const s = t.toLowerCase(); return !isPreorder(s) && !isSaleTag(s); }).join(", ")
-    : "";
+  const tagList: string[] = Array.isArray(product.tags)
+    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => { const s = t.toLowerCase(); return !isPreorder(s) && !isSaleTag(s); })
+    : [];
+  // Swap the PRINT tag: the style is the words both names start with ("Frankie
+  // Dress"), the rest is the print. "Frankie Dress Vanilla" → "Frankie Dress
+  // Pomegranate": remove the "Vanilla" tag, add "Pomegranate".
+  {
+    const srcWords = String(product.title ?? "").trim().split(/\s+/).filter(Boolean);
+    const newWords = String(newName ?? "").trim().split(/\s+/).filter(Boolean);
+    let k = 0;
+    while (k < srcWords.length && k < newWords.length && srcWords[k].toLowerCase() === newWords[k].toLowerCase()) k += 1;
+    const oldPrint = srcWords.slice(k).join(" ");
+    const newPrint = newWords.slice(k).join(" ");
+    if (k >= 1 && oldPrint && newPrint && oldPrint.toLowerCase() !== newPrint.toLowerCase()) {
+      const i = tagList.findIndex((t) => t.toLowerCase() === oldPrint.toLowerCase());
+      if (i >= 0) tagList.splice(i, 1);
+      if (!tagList.some((t) => t.toLowerCase() === newPrint.toLowerCase())) tagList.push(newPrint);
+    }
+  }
+  const tags = tagList.join(", ");
   const catBlob = buildCategoryMetafieldBlob(product);
   return {
     description,
