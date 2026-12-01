@@ -11833,7 +11833,7 @@ const SHOPIFY_UNLOCK_PULL_FIELDS = ["name", "price", "compareAtPrice", "sku", "b
 const SHOPIFY_SYNCED_COLUMN_IDS = new Set<string>([
   "name", "sku", "barcode", "description", "productType", "vendor", "tags",
   "seoTitle", "seoDescription", "price", "priceRupees", "compareAtPrice",
-  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture", "templateSuffix", "complementaryProducts",
+  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture", "templateSuffix", "complementaryProducts", "publishChannels", "publishAt",
 ]);
 // JSON blob (stringified) holding the Shopify CATEGORY (taxonomy) node + its
 // category metafields copied from the "Duplicate from" source, so a new product
@@ -13026,6 +13026,39 @@ async function updateLinkedShopifyProduct(
     errors.push(...gqlErr(r, ids.length ? "metafieldsSet" : "metafieldsDelete").map((e) => `Complementary products: ${e}`));
   }
 
+  // ── 3c) Publishing: sales channels + scheduled availability (Online Store).
+  //       Needs the publications permission; failures are warnings only.
+  const publishWarnings: string[] = [];
+  if (ed("publishChannels") || ed("publishAt")) {
+    let want: string[] = [];
+    try { want = (JSON.parse(row.publishChannels || "[]") as unknown[]).map(String).filter(Boolean); } catch { want = []; }
+    const at = (row.publishAt ?? "").trim();
+    const atMs = at ? Date.parse(at) : NaN;
+    const cur = await shopifyGraphql<any>(shop, accessToken, `
+      query KePubs($id: ID!) { product(id: $id) { resourcePublicationsV2(first: 30, onlyPublished: false) { nodes { isPublished publishDate publication { id } } } } }
+    `, { id: gid });
+    const nodes: Array<{ isPublished: boolean; publishDate: string | null; publication: { id: string } }> | undefined = cur?.data?.product?.resourcePublicationsV2?.nodes;
+    if (!nodes) {
+      publishWarnings.push("Publishing/schedule not sent — the app needs Shopify's publications permission (approve the app update in Shopify admin).");
+    } else {
+      const liveIds = new Set(nodes.filter((n) => n.isPublished || (n.publishDate && Date.parse(n.publishDate) > Date.now())).map((n) => n.publication.id));
+      const toPublish = want.filter((id) => !liveIds.has(id) || ed("publishAt"));
+      const toUnpublish = Array.from(liveIds).filter((id) => !want.includes(id));
+      if (toPublish.length) {
+        const r = await shopifyGraphql<any>(shop, accessToken, `
+          mutation KePub($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { userErrors { field message } } }
+        `, { id: gid, input: toPublish.map((publicationId) => ({ publicationId, ...(Number.isFinite(atMs) && atMs > Date.now() ? { publishDate: new Date(atMs).toISOString() } : {}) })) });
+        publishWarnings.push(...gqlErr(r, "publishablePublish").map((e) => `Publishing: ${e}`));
+      }
+      if (toUnpublish.length) {
+        const r = await shopifyGraphql<any>(shop, accessToken, `
+          mutation KeUnpub($id: ID!, $input: [PublicationInput!]!) { publishableUnpublish(id: $id, input: $input) { userErrors { field message } } }
+        `, { id: gid, input: toUnpublish.map((publicationId) => ({ publicationId })) });
+        publishWarnings.push(...gqlErr(r, "publishableUnpublish").map((e) => `Publishing: ${e}`));
+      }
+    }
+  }
+
   // ── 4) Metafields (upsert only) ──
   const mfs: Array<{ namespace: string; key: string; type: string; value: string }> = [];
   const colour = ed("colour") ? (row.colour ?? "").trim() : "";
@@ -13056,7 +13089,7 @@ async function updateLinkedShopifyProduct(
   }
 
   if (errors.length) return { ok: false, errors };
-  return { ok: true, productId: gid, handle: String(product.handle ?? ""), categoryErrors, categoryAttempted: allMfs.length, categoryWrote };
+  return { ok: true, productId: gid, handle: String(product.handle ?? ""), categoryErrors: [...categoryErrors, ...publishWarnings], categoryAttempted: allMfs.length, categoryWrote };
 }
 
 // Upload local image bytes to Shopify via a staged upload; returns the
@@ -22359,7 +22392,7 @@ function CollectionSpreadsheetPage({
         setRows((prev) => { const next = [...prev]; for (const r of data.results) { if (r?.ok && next[r.index]) next[r.index] = { ...next[r.index], ...(data.row && typeof data.row === "object" ? data.row : {}), [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" }; } return next; });
         const r0 = data.results[0];
         if ((r0?.imageErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but some images failed: ${r0.imageErrors.join(" | ")}`, tone: "err" });
-        else if ((r0?.categoryErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but category metafields failed: ${r0.categoryErrors.join("; ")}`, tone: "err" });
+        else if ((r0?.categoryErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, with warnings: ${r0.categoryErrors.join("; ")}`, tone: "err" });
         else setPushStatus({ msg: `Row ${idx + 1}: pushed to Shopify and locked.`, tone: "ok" });
       } else {
         setPushStatus({ msg: `Row ${idx + 1} update failed — ${data?.error ?? "unknown error"}`, tone: "err" });
@@ -23938,7 +23971,7 @@ function CollectionChipDropdown({
 const PRODUCT_EDITOR_FIELDS = [
   "name", "description", "modelPicture", "sku", "barcode", "price", "compareAtPrice", "priceRupees",
   "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
-  "hsCode", "countryOfOrigin", "templateSuffix", "complementaryProducts", COL_ROW_CATEGORY_METAFIELDS,
+  "hsCode", "countryOfOrigin", "templateSuffix", "complementaryProducts", "publishChannels", "publishAt", COL_ROW_CATEGORY_METAFIELDS,
   // Portal checklist ticks (portal-only, never sent to Shopify).
   "complProducts", "schedules", "reviews", "swatches", "combineListing", "imageAltText",
 ] as const;
@@ -24275,6 +24308,15 @@ function ProductEditorProductPicker({ value, onChange, readOnly, excludeId }: { 
   );
 }
 
+// ISO timestamp → value for <input type="datetime-local"> in the viewer's time zone.
+function isoToLocalInput(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 function ProductEditorModal({
   row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud, templateSuffixes,
 }: {
@@ -24349,6 +24391,14 @@ function ProductEditorModal({
     set(k, lines.join("\n").replace(/\n+$/, ""));
   };
 
+  const [pubs, setPubs] = useState<null | { ok: boolean; list: Array<{ id: string; name: string }> }>(null);
+  useEffect(() => {
+    if (!linked) return;
+    let alive = true;
+    fetch("/api/shopify-publications").then((r) => r.json()).then((j: { ok?: boolean; publications?: Array<{ id: string; name: string }> }) => { if (alive) setPubs({ ok: !!j.ok, list: j.publications ?? [] }); }).catch(() => { if (alive) setPubs({ ok: false, list: [] }); });
+    return () => { alive = false; };
+  }, [linked]);
+  const pubChannels: string[] = (() => { try { const a = JSON.parse(draft.publishChannels || "[]"); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } })();
   const catBlob = useMemo(() => { try { return JSON.parse(draft[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; } catch { return null; } }, [draft[COL_ROW_CATEGORY_METAFIELDS]]);
   // "jj" is the store's other product template in use (besides Default product).
   const templateOptions = Array.from(new Set(["jj", ...(templateSuffixes ?? []), draft.templateSuffix ?? ""])).sort();
@@ -24559,7 +24609,34 @@ function ProductEditorModal({
                   {adminHref && <a href={adminHref} target="_blank" rel="noopener noreferrer" style={{ fontSize: 15, color: "#005bd3", textDecoration: "none" }}>Open in Shopify admin ↗</a>}
                 </>
               ) : <span style={hint}>Not in Shopify yet — use “Create in Shopify” on the row.</span>}
+              {linked && (
+                <label style={lbl}>
+                  Schedule availability
+                  <input type="datetime-local" value={isoToLocalInput(draft.publishAt)} readOnly={readOnly}
+                    onChange={(e) => set("publishAt", e.target.value ? new Date(e.target.value).toISOString() : "")} style={inp} />
+                  <span style={hint}>{draft.publishAt ? "Goes live on the Online Store at this time." : "Leave empty to publish now."}</span>
+                </label>
+              )}
             </div>
+
+            {linked && (
+              <div style={card}>
+                <h3 style={h}>Publishing</h3>
+                {pubs === null ? <span style={hint}>Loading sales channels…</span>
+                  : !pubs.ok ? <span style={{ ...hint, color: "#8a4b00" }}>Sales channels need Shopify's publications permission — approve the app update in Shopify admin.</span>
+                  : pubs.list.map((p) => {
+                    const on = pubChannels.includes(p.id);
+                    return (
+                      <label key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, color: "#303030", cursor: readOnly ? "default" : "pointer" }}>
+                        <input type="checkbox" checked={on} disabled={readOnly} style={{ width: 17, height: 17 }}
+                          onChange={(e) => set("publishChannels", JSON.stringify(e.target.checked ? [...pubChannels, p.id] : pubChannels.filter((x) => x !== p.id)))} />
+                        {p.name}
+                      </label>
+                    );
+                  })}
+                {pubs?.ok && !draft.publishChannels && <span style={hint}>Unlock to load this product's current channels from Shopify.</span>}
+              </div>
+            )}
 
             <div style={card}>
               <h3 style={h}>Product organization</h3>

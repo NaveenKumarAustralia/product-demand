@@ -153,6 +153,24 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   if (imageUrls.length) pulled.modelPicture = JSON.stringify(imageUrls);
   const catBlob = buildCategoryBlob(product);
   if (catBlob) pulled[K_CATEGORY] = JSON.stringify(catBlob);
+  // Publishing (sales channels + scheduled date). Separate query because it
+  // needs the read_publications permission — if that's missing it simply
+  // fails and the rest of the pull still works.
+  try {
+    const pj = await gql(shop, accessToken, `
+      query CollectionsSyncPubs($id: ID!) {
+        product(id: $id) { resourcePublicationsV2(first: 30, onlyPublished: false) { nodes { isPublished publishDate publication { id } } } }
+      }
+    `, { id: `gid://shopify/Product/${num}` });
+    const nodes: Array<{ isPublished?: boolean; publishDate?: string | null; publication?: { id?: string } }> | undefined = pj?.data?.product?.resourcePublicationsV2?.nodes;
+    if (Array.isArray(nodes)) {
+      const now = Date.now();
+      const on = nodes.filter((n) => n?.publication?.id && (n.isPublished || (n.publishDate && Date.parse(n.publishDate) > now)));
+      pulled.publishChannels = JSON.stringify(on.map((n) => String(n.publication!.id)));
+      const future = on.map((n) => n.publishDate ? Date.parse(n.publishDate) : 0).filter((t) => t > now).sort((a, b) => a - b)[0];
+      pulled.publishAt = future ? new Date(future).toISOString() : "";
+    }
+  } catch { /* no permission yet — leave publishing untouched */ }
   return pulled;
 }
 
