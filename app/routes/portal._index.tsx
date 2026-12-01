@@ -24060,10 +24060,66 @@ function ProductEditorMediaGallery({ value, onChange, readOnly, productInfo, col
 // Shopify-style rich-text editor (toolbar: paragraph/heading, B I U, text
 // colour, alignment, link, image, lists, outdent/indent, clear formatting and a
 // </> HTML view). contentEditable + execCommand, like the description popup.
-function ProductEditorRichText({ html, readOnly, onChange, resetKey }: { html: string; readOnly: boolean; onChange: (html: string) => void; resetKey: string }) {
+function ProductEditorRichText({ html, readOnly, onChange, resetKey, collectionId }: { html: string; readOnly: boolean; onChange: (html: string) => void; resetKey: string; collectionId?: number }) {
   const ref = useRef<HTMLDivElement>(null);
   const [htmlMode, setHtmlMode] = useState(false);
   const [block, setBlock] = useState("p");
+  // Image / video uploads go to Shopify Files (or the portal if Shopify refuses)
+  // and are inserted at the caret, which we remember while the file dialog is open.
+  const savedRange = useRef<Range | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [mediaMenu, setMediaMenu] = useState<null | "image" | "video">(null);
+  const saveRange = () => {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && ref.current?.contains(sel.anchorNode)) savedRange.current = sel.getRangeAt(0).cloneRange();
+  };
+  const insertHtmlAtCaret = (frag: string) => {
+    if (readOnly || !ref.current) return;
+    ref.current.focus();
+    const sel = window.getSelection();
+    if (savedRange.current && sel) { sel.removeAllRanges(); sel.addRange(savedRange.current); }
+    else if (sel) { const r = document.createRange(); r.selectNodeContents(ref.current); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
+    document.execCommand("insertHTML", false, frag);
+    savedRange.current = null;
+    onChange(ref.current.innerHTML);
+  };
+  const escAttr = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const uploadMedia = async (file: File) => {
+    const isVideo = file.type.startsWith("video/");
+    setUploading(isVideo ? "Uploading video to Shopify… (can take a minute)" : "Uploading image to Shopify…");
+    try {
+      const fd = new FormData();
+      fd.set("file", file);
+      if (collectionId != null) fd.set("collectionId", String(collectionId));
+      const res = await fetch("/api/description-media-upload", { method: "POST", body: fd });
+      const json = await res.json() as { ok?: boolean; url?: string; kind?: string; error?: string };
+      if (!json.ok || !json.url) { window.alert(json.error || "Upload failed."); return; }
+      const alt = escAttr(file.name.replace(/\.[a-z0-9]+$/i, ""));
+      insertHtmlAtCaret(json.kind === "video"
+        ? `<p><video controls playsinline src="${escAttr(json.url)}" style="max-width:100%"></video></p>`
+        : `<p><img src="${escAttr(json.url)}" alt="${alt}" style="max-width:100%"></p>`);
+    } catch { window.alert("Upload failed. Try again."); }
+    finally { setUploading(null); }
+  };
+  const insertVideoLink = () => {
+    const u = window.prompt("YouTube or Vimeo link:", "https://")?.trim();
+    if (!u) return;
+    const yt = u.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+    const vm = u.match(/vimeo\.com\/(?:video\/)?(\d+)/);
+    const src = yt ? `https://www.youtube.com/embed/${yt[1]}` : vm ? `https://player.vimeo.com/video/${vm[1]}` : "";
+    if (!src) { window.alert("That doesn't look like a YouTube or Vimeo link."); return; }
+    insertHtmlAtCaret(`<p><iframe width="560" height="315" src="${src}" frameborder="0" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe></p>`);
+  };
+  const insertTable = () => {
+    const spec = window.prompt("Table size (rows x columns):", "3 x 3")?.trim();
+    if (!spec) return;
+    const m = spec.match(/(\d+)\s*[x×*,]\s*(\d+)/i);
+    const r = Math.min(20, Math.max(1, Number(m?.[1] ?? 3))), c = Math.min(10, Math.max(1, Number(m?.[2] ?? 3)));
+    const cell = '<td style="border:1px solid #d4d4d4;padding:6px 8px">&nbsp;</td>';
+    const rowsHtml = Array.from({ length: r }, () => `<tr>${cell.repeat(c)}</tr>`).join("");
+    insertHtmlAtCaret(`<table style="border-collapse:collapse;width:100%"><tbody>${rowsHtml}</tbody></table><p><br></p>`);
+  };
   useEffect(() => { if (ref.current && ref.current.innerHTML !== html) ref.current.innerHTML = html || ""; /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [resetKey, htmlMode]);
   const emit = () => onChange(ref.current?.innerHTML ?? "");
   const exec = (cmd: string, arg?: string) => { if (readOnly) return; ref.current?.focus(); document.execCommand(cmd, false, arg); emit(); };
@@ -24104,7 +24160,24 @@ function ProductEditorRichText({ html, readOnly, onChange, resetKey }: { html: s
           </select>
           {sep}
           <B t="Insert link" onClick={() => { const u = window.prompt("Link URL:", "https://")?.trim(); if (u) exec("createLink", u); }}>🔗</B>
-          <B t="Insert image (URL)" onClick={() => { const u = window.prompt("Image URL:", "https://")?.trim(); if (u) exec("insertImage", u); }}>🖼</B>
+          <span style={{ position: "relative", display: "inline-flex" }}>
+            <B t="Insert image" onClick={() => { saveRange(); setMediaMenu(mediaMenu === "image" ? null : "image"); }}>🖼</B>
+            <B t="Insert video" onClick={() => { saveRange(); setMediaMenu(mediaMenu === "video" ? null : "video"); }}>▶</B>
+            {mediaMenu && (
+              <span style={{ position: "absolute", top: 34, left: 0, zIndex: 5, background: "#fff", border: "1px solid #d4d4d4", borderRadius: 10, boxShadow: "0 8px 20px rgba(0,0,0,0.12)", padding: 6, display: "flex", flexDirection: "column", minWidth: 210 }}>
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { const k = mediaMenu; setMediaMenu(null); if (fileRef.current) { fileRef.current.accept = k === "video" ? "video/*" : "image/*"; fileRef.current.click(); } }}
+                  style={{ textAlign: "left", background: "transparent", border: "none", padding: "8px 10px", fontSize: 15, cursor: "pointer", borderRadius: 6 }}>⬆ Upload {mediaMenu === "video" ? "video" : "image"} from computer</button>
+                {mediaMenu === "image" ? (
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { setMediaMenu(null); const u = window.prompt("Image URL:", "https://")?.trim(); if (u) insertHtmlAtCaret(`<p><img src="${escAttr(u)}" alt="" style="max-width:100%"></p>`); }}
+                    style={{ textAlign: "left", background: "transparent", border: "none", padding: "8px 10px", fontSize: 15, cursor: "pointer", borderRadius: 6 }}>🔗 Image from URL</button>
+                ) : (
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { setMediaMenu(null); insertVideoLink(); }}
+                    style={{ textAlign: "left", background: "transparent", border: "none", padding: "8px 10px", fontSize: 15, cursor: "pointer", borderRadius: 6 }}>🔗 YouTube / Vimeo link</button>
+                )}
+              </span>
+            )}
+          </span>
+          <B t="Insert table" onClick={() => { saveRange(); insertTable(); }}>▦</B>
           {sep}
           <B t="Bulleted list" onClick={() => exec("insertUnorderedList")}>•≡</B>
           <B t="Numbered list" onClick={() => exec("insertOrderedList")}>1≡</B>
@@ -24116,16 +24189,18 @@ function ProductEditorRichText({ html, readOnly, onChange, resetKey }: { html: s
         <span style={{ marginLeft: "auto" }} />
         <B t={htmlMode ? "Show formatted text" : "Show HTML"} active={htmlMode} onClick={() => setHtmlMode((m) => !m)}>&lt;/&gt;</B>
       </div>
+      <input ref={fileRef} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadMedia(f); }} />
+      {uploading && <div style={{ padding: "6px 14px", fontSize: 14, color: "#1e3a5f", background: "#eef6ff", borderBottom: "1px solid #cfe0f5" }}>⏳ {uploading}</div>}
       {htmlMode ? (
         <textarea value={html} readOnly={readOnly} onChange={(e) => onChange(e.target.value)}
           style={{ display: "block", width: "100%", minHeight: 260, border: "none", outline: "none", resize: "vertical", padding: "12px 14px", fontFamily: "ui-monospace, Menlo, monospace", fontSize: 13.5, lineHeight: 1.5, color: "#303030", background: "transparent", boxSizing: "border-box" }} />
       ) : (
         <div ref={ref} contentEditable={!readOnly} suppressContentEditableWarning
-          onInput={emit} onKeyUp={syncBlock} onMouseUp={syncBlock}
+          onInput={emit} onKeyUp={() => { syncBlock(); saveRange(); }} onMouseUp={() => { syncBlock(); saveRange(); }}
           className="ke-rte"
           style={{ minHeight: 260, maxHeight: 480, overflowY: "auto", padding: "12px 16px", fontSize: 16, lineHeight: 1.55, color: "#303030", outline: "none", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" }} />
       )}
-      <style>{`.ke-rte a{color:#005bd3}.ke-rte p{margin:0 0 0.6em}.ke-rte ul,.ke-rte ol{margin:0 0 0.6em;padding-left:1.6em}.ke-rte img{max-width:100%}`}</style>
+      <style>{`.ke-rte a{color:#005bd3}.ke-rte p{margin:0 0 0.6em}.ke-rte ul,.ke-rte ol{margin:0 0 0.6em;padding-left:1.6em}.ke-rte img,.ke-rte video,.ke-rte iframe{max-width:100%}.ke-rte table{border-collapse:collapse;width:100%;margin:0 0 .6em}.ke-rte td,.ke-rte th{border:1px solid #d4d4d4;padding:6px 8px}`}</style>
     </div>
   );
 }
@@ -24252,7 +24327,7 @@ function ProductEditorModal({
               {field("name", "Title", { placeholder: "Short sleeve t-shirt" })}
               <div style={lbl}>
                 Description
-                <ProductEditorRichText html={draft.description} readOnly={readOnly} resetKey={locked ? "l" : "u"} onChange={(v) => set("description", v)} />
+                <ProductEditorRichText html={draft.description} readOnly={readOnly} resetKey={locked ? "l" : "u"} onChange={(v) => set("description", v)} collectionId={collectionId} />
               </div>
             </div>
 
