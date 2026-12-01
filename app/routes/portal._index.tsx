@@ -21504,6 +21504,8 @@ function CollectionSpreadsheetPage({
   const [dragOverRowIdx, setDragOverRowIdx] = useState<number | null>(null);
   // Which row's "Print barcodes" popup is open (null = none).
   const [printRowIdx, setPrintRowIdx] = useState<number | null>(null);
+  // Row open in the Shopify-style full-screen product editor.
+  const [editRowIdx, setEditRowIdx] = useState<number | null>(null);
   // Row whose shipment-breakdown grid popup is open (click the Status chip).
   const [shipGridRowIdx, setShipGridRowIdx] = useState<number | null>(null);
 
@@ -22095,7 +22097,7 @@ function CollectionSpreadsheetPage({
         // Track edited Shopify-synced fields for the merge push (same as updateCell).
         if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) {
           const edited = new Set((patched[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
-          for (const key of Object.keys(fields)) if (SHOPIFY_SYNCED_COLUMN_IDS.has(key)) edited.add(key);
+          for (const key of Object.keys(fields)) if (SHOPIFY_SYNCED_COLUMN_IDS.has(key) || key === COL_ROW_CATEGORY_METAFIELDS) edited.add(key);
           if (edited.size) patched[COL_ROW_SHOPIFY_EDITED] = Array.from(edited).join(",");
         }
         return patched;
@@ -22544,6 +22546,25 @@ function CollectionSpreadsheetPage({
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, gap: 12 }}>
       <style dangerouslySetInnerHTML={{ __html: KE_TEXT_FONT_CSS }} />
+      {editRowIdx !== null && rows[editRowIdx] && (() => {
+        const er = rows[editRowIdx];
+        const erLinked = !!(er[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
+        return (
+          <ProductEditorModal
+            row={er}
+            linked={erLinked}
+            locked={(er[COL_ROW_SHOPIFY_LOCKED] ?? "") === "1"}
+            unlocking={busyJobs.has(`unlock:${editRowIdx}`)}
+            onUnlock={() => unlockRow(editRowIdx, true)}
+            onSave={(fields) => updateRowFields(editRowIdx, fields)}
+            onClose={() => setEditRowIdx(null)}
+            productInfo={productInfo}
+            collectionId={listItem.id}
+            shopDomain={shopDomain}
+            costCurrency={costCurrency}
+          />
+        );
+      })()}
       <div style={{ ...s.productInfoToolbar, flexShrink: 0 }}>
         {/* Left: "← Collections" (the Collections nav), a Photo Shoot button, then
             the Status/Sample filters. The collection name + product count moved up
@@ -22953,7 +22974,15 @@ function CollectionSpreadsheetPage({
                       // be its own column; it now sits at the TOP of the Name cell.
                       const shopifyContent = linked ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "stretch" }}>
-                          <CollectionShopifyLinkedCell productId={linkedProductId} status={row[COL_ROW_SHOPIFY_STATUS] ?? "DRAFT"} shopDomain={shopDomain} linkOverride={row.link} locked={shopifyLocked} />
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditRowIdx(rIdx)}
+                              title="Edit this product in a Shopify-style page"
+                              style={{ flex: 1, background: "#fff", color: "#0f766e", border: "1px solid #0d9488", borderRadius: 5, padding: "4px 8px", fontSize: 12.5, fontWeight: 700, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5 }}
+                            ><span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: (row[COL_ROW_SHOPIFY_STATUS] ?? "") === "ACTIVE" ? "#10b981" : "#9ca3af" }} />✏️ Edit</button>
+                            <CollectionShopifyLinkedCell productId={linkedProductId} status={row[COL_ROW_SHOPIFY_STATUS] ?? "DRAFT"} shopDomain={shopDomain} linkOverride={row.link} locked={shopifyLocked} compact />
+                          </div>
                           {shopifyLocked ? (
                             <button
                               type="button"
@@ -22975,6 +23004,13 @@ function CollectionSpreadsheetPage({
                           )}
                         </div>
                       ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "stretch" }}>
+                        <button
+                          type="button"
+                          onClick={() => setEditRowIdx(rIdx)}
+                          title="Edit this product in a Shopify-style page"
+                          style={{ background: "#fff", color: "#0f766e", border: "1px solid #0d9488", borderRadius: 5, padding: "4px 8px", fontSize: 12.5, fontWeight: 700, cursor: "pointer", width: "100%" }}
+                        >✏️ Edit</button>
                         <button
                           type="button"
                           onClick={() => pushRow(rIdx)}
@@ -22982,6 +23018,7 @@ function CollectionSpreadsheetPage({
                           style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 5, padding: "5px 10px", fontSize: 12, fontWeight: 600, cursor: isPushing ? "wait" : "pointer", width: "100%", opacity: isPushing && pushingRowIdx !== rIdx ? 0.7 : 1 }}
                           title="Create a Shopify draft product from this row"
                         >{btnLabel(isPushing && pushingRowIdx === rIdx, "Creating…", "Create in Shopify")}</button>
+                        </div>
                       );
                       // Cell-renderer that wraps all the special-case
                       // branches. Called once per column; sticky props
@@ -23872,7 +23909,284 @@ function CollectionChipDropdown({
   );
 }
 
-function CollectionShopifyLinkedCell({ productId, status, shopDomain, linkOverride, locked }: { productId: string; status: string; shopDomain?: string | null; linkOverride?: string; locked?: boolean }) {
+// ── Shopify-style full-screen product editor ──────────────────────────────
+// Opened from the "✏️ Edit" button in a row's Name cell. Lays the row's product
+// info out like Shopify's product page (main column + sidebar). "Save" writes
+// to the PORTAL row only (tracked as edits, so "Update in Shopify" then pushes
+// just those fields). A locked row opens read-only with "Unlock to edit".
+const PRODUCT_EDITOR_FIELDS = [
+  "name", "description", "modelPicture", "sku", "barcode", "price", "compareAtPrice", "priceRupees",
+  "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
+  "hsCode", "countryOfOrigin", COL_ROW_CATEGORY_METAFIELDS,
+] as const;
+function productEditorThumbs(value: string): string[] {
+  try {
+    const arr = JSON.parse(value || "[]");
+    if (!Array.isArray(arr)) return [];
+    return arr.map((x: unknown) => (typeof x === "string" ? x : String((x as { thumb?: string })?.thumb ?? ""))).filter(Boolean);
+  } catch { return value && /^https?:/.test(value) ? [value] : []; }
+}
+function ProductEditorModal({
+  row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency,
+}: {
+  row: Record<string, string>;
+  locked: boolean;
+  linked: boolean;
+  unlocking: boolean;
+  onUnlock: () => void;
+  onSave: (fields: Record<string, string>) => void;
+  onClose: () => void;
+  productInfo?: ProductInfo;
+  collectionId?: number;
+  shopDomain?: string | null;
+  costCurrency?: "INR" | "THB";
+}) {
+  const pick = (r: Record<string, string>) => {
+    const d: Record<string, string> = {};
+    for (const k of PRODUCT_EDITOR_FIELDS) d[k] = String(r[k] ?? "");
+    return d;
+  };
+  const [draft, setDraft] = useState<Record<string, string>>(() => pick(row));
+  // Re-seed from the row when it gets unlocked (unlock pulls Shopify's latest).
+  useEffect(() => { setDraft(pick(row)); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
+  const readOnly = locked && linked;
+  const set = (k: string, v: string) => { if (!readOnly) setDraft((d) => ({ ...d, [k]: v })); };
+  const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
+  const dirty = changed.length > 0;
+  const close = () => { if (dirty && !window.confirm("Discard your unsaved changes?")) return; onClose(); };
+  const save = () => {
+    const fields: Record<string, string> = {};
+    for (const k of changed) fields[k] = draft[k];
+    if (Object.keys(fields).length) onSave(fields);
+    onClose();
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
+
+  // Rich-text description (same commands as the description popup).
+  const editorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (editorRef.current && editorRef.current.innerHTML !== draft.description) editorRef.current.innerHTML = draft.description || "";
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locked]);
+  const exec = (cmd: string, arg?: string) => { document.execCommand(cmd, false, arg); editorRef.current?.focus(); set("description", editorRef.current?.innerHTML ?? ""); };
+
+  // Variants: one line per size in the SKU / barcode cells.
+  const orderedSizes = COLLECTION_SIZE_COLUMN_LABELS.filter(([id]) => (Number(row[id]) || 0) > 0).map(([id, label]) => ({ label, qty: Number(row[id]) || 0 }));
+  const skuLines = (draft.sku ?? "").split(/\r?\n/);
+  const bcLines = (draft.barcode ?? "").split(/\r?\n/);
+  const variantCount = Math.max(skuLines.filter(Boolean).length, bcLines.filter(Boolean).length, Number(row.freeSize) > 0 ? 1 : orderedSizes.length, 1);
+  const sizeLabelFor = (i: number): string => {
+    if (Number(row.freeSize) > 0) return "Free Size";
+    const sku = (skuLines[i] ?? "").toUpperCase();
+    const bySfx = [...COLLECTION_SIZE_COLUMN_LABELS].map(([, l]) => l).sort((a, b) => collectionSizeSfx(b).length - collectionSizeSfx(a).length)
+      .find((l) => sku && sku.endsWith(collectionSizeSfx(l).toUpperCase()) && /\d$/.test(sku.slice(0, sku.length - collectionSizeSfx(l).length)));
+    return bySfx ?? orderedSizes[i]?.label ?? `Variant ${i + 1}`;
+  };
+  const qtyFor = (label: string) => (label === "Free Size" ? Number(row.freeSize) || 0 : (orderedSizes.find((s) => s.label === label)?.qty ?? 0));
+  const setLine = (k: "sku" | "barcode", i: number, v: string) => {
+    const lines = (draft[k] ?? "").split(/\r?\n/);
+    while (lines.length < variantCount) lines.push("");
+    lines[i] = v;
+    set(k, lines.join("\n").replace(/\n+$/, ""));
+  };
+
+  const thumbs = productEditorThumbs(draft.modelPicture);
+  const numericId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/\D/g, "");
+  const adminHref = numericId && shopDomain ? `https://${shopDomain}/admin/products/${numericId}` : "";
+  const status = (row[COL_ROW_SHOPIFY_STATUS] ?? "").toUpperCase();
+
+  // Shopify admin look.
+  const card: React.CSSProperties = { background: "#fff", borderRadius: 12, boxShadow: "0 1px 0 rgba(26,26,26,0.07), 0 0 0 1px rgba(26,26,26,0.06)", padding: 16, display: "flex", flexDirection: "column", gap: 12 };
+  const h: React.CSSProperties = { fontSize: 16, fontWeight: 700, color: "#303030", margin: 0 };
+  const lbl: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 5, fontSize: 15, color: "#303030", fontWeight: 500 };
+  const inp: React.CSSProperties = { border: "1px solid #8a8a8a", borderRadius: 8, padding: "8px 11px", fontSize: 16, fontFamily: "inherit", color: "#303030", background: readOnly ? "#f7f7f7" : "#fff", outline: "none", width: "100%", boxSizing: "border-box" };
+  const hint: React.CSSProperties = { fontSize: 14, color: "#616161" };
+  const tbBtn: React.CSSProperties = { minWidth: 30, height: 30, border: "none", background: "transparent", borderRadius: 6, cursor: "pointer", fontSize: 16, color: "#303030", padding: "0 7px" };
+  const field = (k: string, label: string, opts: { type?: string; placeholder?: string; prefix?: string; help?: string } = {}) => (
+    <label style={lbl}>
+      {label}
+      <span style={{ position: "relative", display: "flex", alignItems: "center" }}>
+        {opts.prefix && <span style={{ position: "absolute", left: 11, color: "#616161", fontSize: 16 }}>{opts.prefix}</span>}
+        <input type={opts.type ?? "text"} value={draft[k] ?? ""} readOnly={readOnly} placeholder={opts.placeholder} onChange={(e) => set(k, e.target.value)}
+          className={opts.type === "number" ? "no-number-arrows" : undefined}
+          style={{ ...inp, ...(opts.prefix ? { paddingLeft: 11 + opts.prefix.length * 10 } : {}) }} />
+      </span>
+      {opts.help && <span style={hint}>{opts.help}</span>}
+    </label>
+  );
+
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div className="ke-text-font" style={{ position: "fixed", inset: 0, zIndex: 1400, background: "#f1f1f1", display: "flex", flexDirection: "column" }}>
+      {/* Top bar */}
+      <div style={{ background: "#1a1a1a", color: "#fff", padding: "10px 20px", display: "flex", alignItems: "center", gap: 12, flexShrink: 0 }}>
+        <button type="button" onClick={close} title="Close (Esc)" style={{ background: "transparent", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", lineHeight: 1 }}>←</button>
+        <div style={{ fontSize: 17, fontWeight: 700, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{draft.name || "Untitled product"}</div>
+        {dirty && !readOnly && <span style={{ fontSize: 14, color: "#fbbf24", fontWeight: 600 }}>Unsaved changes</span>}
+        {readOnly ? (
+          <button type="button" onClick={onUnlock} disabled={unlocking} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 15, fontWeight: 700, cursor: unlocking ? "wait" : "pointer" }}>
+            {unlocking ? "Unlocking…" : "🔓 Unlock to edit"}
+          </button>
+        ) : (
+          <>
+            <button type="button" onClick={close} style={{ background: "#3a3a3a", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 15, fontWeight: 600, cursor: "pointer" }}>{dirty ? "Discard" : "Close"}</button>
+            <button type="button" onClick={save} disabled={!dirty} style={{ background: dirty ? "#fff" : "#5a5a5a", color: dirty ? "#1a1a1a" : "#bdbdbd", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 15, fontWeight: 700, cursor: dirty ? "pointer" : "default" }}>Save</button>
+          </>
+        )}
+      </div>
+      {readOnly && (
+        <div style={{ background: "#fff4e5", color: "#8a4b00", padding: "9px 20px", fontSize: 15, borderBottom: "1px solid #f5d6a8", flexShrink: 0 }}>
+          🔒 This product is locked — you're seeing Shopify's current details. Click <b>Unlock to edit</b> to pull the latest from Shopify and make changes.
+        </div>
+      )}
+      {!readOnly && linked && (
+        <div style={{ background: "#eef6ff", color: "#1e3a5f", padding: "8px 20px", fontSize: 14.5, borderBottom: "1px solid #cfe0f5", flexShrink: 0 }}>
+          Save keeps your changes in the portal. Press <b>↑ Update in Shopify</b> on the row to send them to Shopify (only the fields you changed are sent).
+        </div>
+      )}
+
+      {/* Body */}
+      <div style={{ flex: 1, overflowY: "auto", padding: "20px 20px 60px" }}>
+        <div style={{ maxWidth: 1100, margin: "0 auto", display: "grid", gridTemplateColumns: "minmax(0, 2fr) minmax(280px, 1fr)", gap: 16, alignItems: "start" }}>
+          {/* Main column */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div style={card}>
+              {field("name", "Title", { placeholder: "Short sleeve t-shirt" })}
+              <div style={lbl}>
+                Description
+                <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, overflow: "hidden", background: readOnly ? "#f7f7f7" : "#fff" }}>
+                  {!readOnly && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 2, padding: 4, borderBottom: "1px solid #e3e3e3", background: "#f7f7f7" }}>
+                      {([["B", "bold"], ["I", "italic"], ["U", "underline"], ["• List", "insertUnorderedList"], ["1. List", "insertOrderedList"], ["Clear", "removeFormat"]] as const).map(([l, c]) => (
+                        <button key={c} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => exec(c)} style={{ ...tbBtn, fontWeight: l === "B" ? 800 : 500, fontStyle: l === "I" ? "italic" : "normal", textDecoration: l === "U" ? "underline" : "none" }}>{l}</button>
+                      ))}
+                      <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { const u = window.prompt("Link URL:", "https://")?.trim(); if (u) exec("createLink", u); }} style={tbBtn}>🔗</button>
+                    </div>
+                  )}
+                  <div ref={editorRef} contentEditable={!readOnly} suppressContentEditableWarning
+                    onInput={() => set("description", editorRef.current?.innerHTML ?? "")}
+                    style={{ minHeight: 220, maxHeight: 460, overflowY: "auto", padding: "12px 14px", fontSize: 16, lineHeight: 1.6, color: "#303030", outline: "none" }} />
+                </div>
+              </div>
+            </div>
+
+            <div style={card}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <h3 style={h}>Media</h3>
+                <div style={{ width: 120 }}>
+                  <CollectionMultiImageCell value={draft.modelPicture} onCommit={(v) => set("modelPicture", v)} productInfo={productInfo} collectionId={collectionId} rowName={draft.name} locked={readOnly} />
+                </div>
+              </div>
+              {thumbs.length ? (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(110px, 1fr))", gap: 10 }}>
+                  {thumbs.map((src, i) => (
+                    <div key={src + i} style={{ position: "relative", aspectRatio: "3 / 4", borderRadius: 8, overflow: "hidden", border: "1px solid #e3e3e3", background: "#f7f7f7", gridColumn: i === 0 ? "span 2" : undefined, gridRow: i === 0 ? "span 2" : undefined }}>
+                      <img src={src} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+                    </div>
+                  ))}
+                </div>
+              ) : <span style={hint}>No media yet — use the picture box above to add photos.</span>}
+              <span style={hint}>Click the picture box to add, remove or reorder photos.</span>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Pricing</h3>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                {field("price", "Price", { type: "number", prefix: "A$" })}
+                {field("compareAtPrice", "Compare-at price", { type: "number", prefix: "A$" })}
+              </div>
+              {field("priceRupees", `Cost per item (production, ${costCurrency === "THB" ? "฿" : "₹"})`, { type: "number", prefix: costCurrency === "THB" ? "฿" : "₹", help: "Converted to AUD for Shopify's cost per item." })}
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Variants</h3>
+              <div style={{ border: "1px solid #e3e3e3", borderRadius: 8, overflow: "hidden" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "110px 1fr 1fr 90px", gap: 0, background: "#f7f7f7", fontSize: 14, fontWeight: 600, color: "#616161" }}>
+                  {["Size", "SKU", "Barcode", "Ordered"].map((t) => <div key={t} style={{ padding: "8px 10px" }}>{t}</div>)}
+                </div>
+                {Array.from({ length: variantCount }).map((_, i) => {
+                  const label = sizeLabelFor(i);
+                  return (
+                    <div key={i} style={{ display: "grid", gridTemplateColumns: "110px 1fr 1fr 90px", borderTop: "1px solid #ebebeb", alignItems: "center" }}>
+                      <div style={{ padding: "8px 10px", fontWeight: 700, fontSize: 15 }}>{label}</div>
+                      <div style={{ padding: 6 }}><input value={skuLines[i] ?? ""} readOnly={readOnly} onChange={(e) => setLine("sku", i, e.target.value)} style={{ ...inp, padding: "6px 9px", fontSize: 15 }} /></div>
+                      <div style={{ padding: 6 }}><input value={bcLines[i] ?? ""} readOnly={readOnly} onChange={(e) => setLine("barcode", i, e.target.value)} style={{ ...inp, padding: "6px 9px", fontSize: 15 }} /></div>
+                      <div style={{ padding: "8px 10px", fontSize: 15, color: "#616161" }}>{qtyFor(label) || "—"}</div>
+                    </div>
+                  );
+                })}
+              </div>
+              <span style={hint}>Size quantities are edited in the sheet's size columns.</span>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                {field("hsCode", "HS code", { placeholder: "6204420090" })}
+                {field("countryOfOrigin", "Country of origin", { placeholder: "IN" })}
+              </div>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Search engine listing</h3>
+              <div style={{ border: "1px solid #ebebeb", borderRadius: 8, padding: "10px 12px", background: "#fafafa" }}>
+                <div style={{ fontSize: 13, color: "#616161" }}>karmaeast.com.au › products › {(row[COL_ROW_SHOPIFY_HANDLE] ?? "") || "…"}</div>
+                <div style={{ fontSize: 18, color: "#1a0dab", margin: "3px 0" }}>{draft.seoTitle || draft.name || "Page title"}</div>
+                <div style={{ fontSize: 14, color: "#4d5156", lineHeight: 1.45 }}>{draft.seoDescription || stripHtmlToText(draft.description).slice(0, 160) || "Meta description"}</div>
+              </div>
+              {field("seoTitle", "Page title", { help: `${(draft.seoTitle ?? "").length} of 70 characters used` })}
+              <label style={lbl}>
+                Meta description
+                <textarea value={draft.seoDescription ?? ""} readOnly={readOnly} onChange={(e) => set("seoDescription", e.target.value)} rows={3} style={{ ...inp, resize: "vertical" }} />
+                <span style={hint}>{(draft.seoDescription ?? "").length} of 160 characters used</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Sidebar */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div style={card}>
+              <h3 style={h}>Status</h3>
+              {linked ? (
+                <>
+                  <span style={{ alignSelf: "flex-start", fontSize: 14, fontWeight: 700, padding: "3px 10px", borderRadius: 8, background: status === "ACTIVE" ? "#cdfee1" : "#e3e3e3", color: status === "ACTIVE" ? "#0c5132" : "#303030" }}>{status ? status.charAt(0) + status.slice(1).toLowerCase() : "Draft"}</span>
+                  {adminHref && <a href={adminHref} target="_blank" rel="noopener noreferrer" style={{ fontSize: 15, color: "#005bd3", textDecoration: "none" }}>Open in Shopify admin ↗</a>}
+                </>
+              ) : <span style={hint}>Not in Shopify yet — use “Create in Shopify” on the row.</span>}
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Product organization</h3>
+              <div style={lbl}>Category &amp; metafields
+                <div style={{ border: "1px solid #e3e3e3", borderRadius: 8 }}>
+                  <CollectionCategoryCell value={draft[COL_ROW_CATEGORY_METAFIELDS]} productId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} linked={linked} locked={readOnly}
+                    ctx={{ name: draft.name, productType: draft.productType, fabric: row.fabric ?? "", description: draft.description }}
+                    onSave={(blob) => set(COL_ROW_CATEGORY_METAFIELDS, blob)} />
+                </div>
+              </div>
+              <div style={lbl}>Type
+                <div style={{ border: "1px solid #e3e3e3", borderRadius: 8, pointerEvents: readOnly ? "none" : undefined }}>
+                  <CollectionProductTypeCell value={draft.productType} onCommit={(v) => set("productType", v)} />
+                </div>
+              </div>
+              {field("vendor", "Vendor", { placeholder: "Karma East" })}
+              {field("categories", "Collections / categories", { placeholder: "Dresses" })}
+              {field("colour", "Colour", { placeholder: "White, Blue", help: "Comma-separated." })}
+              <div style={lbl}>Tags
+                <div style={{ pointerEvents: readOnly ? "none" : undefined }}>
+                  <CollectionTagsCell value={draft.tags} onCommit={(v) => set("tags", v)} rowName={draft.name} />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function CollectionShopifyLinkedCell({ productId, status, shopDomain, linkOverride, locked, compact = false }: { productId: string; status: string; shopDomain?: string | null; linkOverride?: string; locked?: boolean; compact?: boolean }) {
   // Use the store's own admin path (store.myshopify.com/admin/products/<id>) so
   // Shopify resolves the correct store — avoids the "no permission" page.
   const numeric = productId.replace(/^gid:\/\/shopify\/Product\//, "").replace(/\D/g, "");
@@ -23890,8 +24204,12 @@ function CollectionShopifyLinkedCell({ productId, status, shopDomain, linkOverri
       style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#0f766e", fontSize: 12, fontWeight: 600, textDecoration: "none" }}
       title={locked ? `${status} — locked (edit in Shopify). Open in Shopify admin.` : `${status} — open in Shopify admin`}
     >
-      <span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: dot }} />
-      {locked ? "🔒 Linked" : "✓ Linked"}
+      {compact ? (locked ? "🔒↗" : "↗") : (
+        <>
+          <span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: dot }} />
+          {locked ? "🔒 Linked" : "✓ Linked"}
+        </>
+      )}
     </a>
   );
 }
