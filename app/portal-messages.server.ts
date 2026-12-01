@@ -115,6 +115,69 @@ export async function syncOrderNoteMessages({
   });
 }
 
+// A note record is a PortalMessage owned by no real user (userId
+// NOTE_RECORD_USER_ID, already read) that holds a cell's note text, so the 💬
+// drawer shows EVERY note — including ones that tag nobody. It never rings
+// anyone's bell (no real userId, readAt set). Updated in place when the note
+// changes, so replies stay attached to it.
+export const NOTE_RECORD_USER_ID = "__note__";
+export async function upsertNoteRecord({
+  entityType,
+  orderId,
+  entityKey,
+  field,
+  text,
+  fromName,
+  productTitle,
+}: {
+  entityType: string;
+  orderId: number;
+  entityKey: string | null;
+  field: string;
+  text: string | null | undefined;
+  fromName?: string | null;
+  productTitle?: string | null;
+}) {
+  const cell = { entityType, orderId, entityKey: entityKey ?? null, field };
+  const body = (text ?? "").trim();
+  const existing = await prisma.portalMessage.findFirst({
+    where: { ...cell, userId: NOTE_RECORD_USER_ID, parentMessageId: null },
+    orderBy: { id: "asc" },
+  });
+  if (!body) {
+    if (existing) {
+      const replies = await prisma.portalMessage.count({ where: { parentMessageId: existing.id } });
+      if (!replies) await prisma.portalMessage.delete({ where: { id: existing.id } }).catch(() => {});
+    }
+    return;
+  }
+  if (existing) {
+    if (existing.body !== body || (productTitle && existing.productTitle !== productTitle)) {
+      await prisma.portalMessage.update({
+        where: { id: existing.id },
+        data: {
+          body,
+          ...(existing.body !== body ? { editedAt: new Date() } : {}),
+          ...(fromName ? { fromName } : {}),
+          ...(productTitle ? { productTitle } : {}),
+        },
+      });
+    }
+    return;
+  }
+  await prisma.portalMessage.create({
+    data: {
+      ...cell,
+      userId: NOTE_RECORD_USER_ID,
+      userName: fromName || "Note",
+      fromName: fromName || null,
+      productTitle: productTitle || null,
+      body,
+      readAt: new Date(),
+    },
+  });
+}
+
 // Generalised sync — used for ANY note cell across the portal.
 // Top-level mentions sync the way restock notes always have: delete
 // stale unread mentions for this cell, re-create one PortalMessage
@@ -157,6 +220,10 @@ export async function syncEntityNoteMessages({
       readAt: null,
     },
   });
+
+  // Every note (tagged or not) gets a "note record" so it shows in the cell's
+  // 💬 drawer — not only notes that @-mention someone.
+  await upsertNoteRecord({ entityType, orderId, entityKey, field, text, fromName, productTitle });
 
   if (!taggedUsers.length) return;
 

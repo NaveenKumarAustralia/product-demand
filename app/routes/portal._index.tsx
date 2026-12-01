@@ -3739,7 +3739,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       select: { fromName: true },
       orderBy: { createdAt: "desc" },
     });
-    if (existing && (existing.fromName ?? "").trim().toLowerCase() !== currentUser.name.trim().toLowerCase()) {
+    if (existing && (existing.fromName ?? "").trim() && (existing.fromName ?? "").trim().toLowerCase() !== currentUser.name.trim().toLowerCase()) {
       return jsonResponse({ ok: false, error: "not_author" });
     }
 
@@ -6641,9 +6641,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "update_collection_row_in_shopify") {
-    // Push edits for an already-linked row to its Shopify product — FULL sync:
-    // info, variants, price, SKU/barcode, cost, metafields AND images (images
-    // are replaced, not duplicated). Status is preserved. Clears the dirty flag.
+    // Push edits for an already-linked row to its Shopify product — ONLY the
+    // fields edited since unlock (see updateLinkedShopifyProduct). Images only if
+    // edited. Status is preserved. Nothing else in Shopify is changed or wiped.
     const id = Number(form.get("collectionId"));
     const idx = Number(form.get("rowIndex"));
     if (!id) return jsonResponse({ ok: false, error: "no_collection" });
@@ -6662,39 +6662,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const isJJNew = (collection as { kind?: string }).kind === "jj-new";
     const inrPerAud = await getCachedInrPerAud().catch(() => null);
     const thbPerAud = isJJNew ? await getCachedThbPerAud().catch(() => null) : null;
-    const productInfoForUpdate = await loadProductInfoForAction().catch(() => null);
-    // NEVER send the status on an UPDATE of an existing product. The row's stored
-    // __shopifyStatus is captured at create time (usually DRAFT); if the product
-    // was later ACTIVATED or scheduled in Shopify, sending the stale DRAFT would
-    // revert it to draft when you add images / push. Leaving status undefined
-    // makes productSet keep Shopify's current status untouched.
-    const status: "DRAFT" | "ACTIVE" | undefined = undefined;
+    // Status is never sent on an update (productUpdate below leaves it as-is).
 
-    // MERGE push (so a push can't wipe a Shopify change you didn't touch): pull
-    // Shopify's CURRENT values and apply them to the row for every syncable field
-    // the user has NOT edited since unlock (tracked in __shopifyEditedFields).
-    // The full push then only changes the fields you actually edited.
+    // SAFE push: send ONLY the fields edited since unlock (tracked in
+    // __shopifyEditedFields) with targeted mutations — never productSet, which
+    // would replace variants/options and overwrite anything changed in Shopify.
     const editedSet = new Set((row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
     const imagesEdited = editedSet.has("modelPicture");
-    let pushRow = row;
-    const shopifyNow = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
-    if (shopifyNow) {
-      const patch: Record<string, string> = {};
-      for (const [k, v] of Object.entries(shopifyNow)) {
-        // Images handled separately; category is portal-managed on the row.
-        if (k === "modelPicture" || k === COL_ROW_CATEGORY_METAFIELDS) continue;
-        if (!editedSet.has(k)) patch[k] = v;
-      }
-      pushRow = { ...row, ...patch };
-    }
-
-    const res = await createShopifyProductFromRow(session.shop, session.accessToken, pushRow, {
-      productId: linkedId,
-      status,
+    const res = await updateLinkedShopifyProduct(session.shop, session.accessToken, linkedId, row, editedSet, {
       inrPerAud,
       thbPerAud,
       currency: isJJNew ? "THB" : "INR",
-      productInfo: productInfoForUpdate ?? undefined,
     });
     if (!res.ok) return jsonResponse({ ok: false, error: (res.errors ?? []).join("; ") || "update_failed" });
 
@@ -6703,8 +6681,31 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let imgErrorsOut: string[] = [];
     if (imagesEdited) {
       try {
-        const imgs = parseMultiImageValue(pushRow.modelPicture ?? "");
-        if (imgs.length) {
+        const imgs = parseMultiImageValue(row.modelPicture ?? "");
+        // ALT-ONLY edit? Same Shopify media, same order, only alt text differs →
+        // update the alt on the existing media (fileUpdate) instead of
+        // re-uploading every photo.
+        let altOnlyDone = false;
+        if (imgs.length && imgs.every((e) => e.kind !== "video" && (e.src ?? "").startsWith("shopify-media:"))) {
+          const pgid = linkedId.startsWith("gid://") ? linkedId : `gid://shopify/Product/${linkedId.replace(/\D/g, "")}`;
+          const cur = await shopifyGraphql<any>(session.shop, session.accessToken, `
+            query KeMediaIds($id: ID!) { product(id: $id) { media(first: 50) { nodes { id ... on MediaImage { alt } } } } }
+          `, { id: pgid });
+          const curNodes: Array<{ id: string; alt?: string | null }> | undefined = cur?.data?.product?.media?.nodes;
+          const wantIds = imgs.map((e) => (e.src ?? "").slice("shopify-media:".length));
+          if (curNodes && curNodes.length === wantIds.length && curNodes.every((n, i) => n.id === wantIds[i])) {
+            const changes = imgs.map((e, i) => ({ id: wantIds[i], alt: (e.alt ?? "").trim(), was: String(curNodes[i].alt ?? "").trim() })).filter((c) => c.alt !== c.was);
+            if (changes.length) {
+              const r = await shopifyGraphql<any>(session.shop, session.accessToken, `
+                mutation KeAltOnly($files: [FileUpdateInput!]!) { fileUpdate(files: $files) { files { id } userErrors { field message } } }
+              `, { files: changes.map((c) => ({ id: c.id, alt: c.alt })) });
+              const ue = (r?.data?.fileUpdate?.userErrors ?? []) as Array<{ message?: string }>;
+              if (r === null || r?.errors || ue.length) imgErrorsOut = [`alt text: ${ue[0]?.message ?? "update failed"}`];
+            }
+            altOnlyDone = true;
+          }
+        }
+        if (imgs.length && !altOnlyDone) {
           // replaceExisting: pushRowImagesToShopify stages every new image FIRST
           // (downloading any cdn.shopify.com bytes while they still exist), then
           // deletes the old media, then creates — so re-referenced CDN files
@@ -6721,9 +6722,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Re-lock after a successful push so the product rests protected again —
     // the portal shouldn't be able to overwrite it until explicitly unlocked.
     // Persist the merged values so the portal row matches what's now in Shopify.
-    rows[idx] = { ...pushRow, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
+    // Then re-pull Shopify so the row mirrors exactly what Shopify now has
+    // (keep the row's pictures if we just pushed them — media is still processing).
+    const after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    const afterPatch: Record<string, string> = { ...(after ?? {}) };
+    if (imagesEdited) delete afterPatch.modelPicture;
+    rows[idx] = { ...row, ...afterPatch, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
-    return jsonResponse({ ok: true, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut }] });
+    return jsonResponse({ ok: true, row: afterPatch, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut }] });
   }
 
   if (intent === "match_shopify_and_lock") {
@@ -6782,42 +6788,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const linkedId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
     if (!linkedId) return jsonResponse({ ok: false, error: "not_linked" });
     const gid = linkedId.startsWith("gid://shopify/Product/") ? linkedId : `gid://shopify/Product/${linkedId.replace(/\D/g, "")}`;
-    const resp = await shopifyGraphql<{ data?: { product?: {
-      id?: string; descriptionHtml?: string; productType?: string; tags?: string[]; vendor?: string;
-      seo?: { title?: string; description?: string };
-      variants?: { nodes?: Array<{ compareAtPrice?: string | null; inventoryItem?: { harmonizedSystemCode?: string | null; countryCodeOfOrigin?: string | null } }> };
-    } | null }; errors?: unknown }>(session.shop, session.accessToken, `
-      query UnlockPull($id: ID!) {
-        product(id: $id) {
-          id descriptionHtml productType tags vendor
-          seo { title description }
-          variants(first: 1) { nodes { compareAtPrice inventoryItem { harmonizedSystemCode countryCodeOfOrigin } } }
-        }
-      }
+    // Existence check first (null product = deleted in Shopify).
+    const resp = await shopifyGraphql<{ data?: { product?: { id?: string } | null }; errors?: unknown }>(session.shop, session.accessToken, `
+      query UnlockExists($id: ID!) { product(id: $id) { id } }
     `, { id: gid });
     if (resp === null || resp.errors) return jsonResponse({ ok: false, error: "verify_failed" });
-    const product = resp.data?.product ?? null;
-    if (!product?.id) {
+    if (!resp.data?.product?.id) {
       // Product was deleted in Shopify → clear the whole link so it can be made
       // again (same as the auto-prune), rather than unlocking a ghost.
       rows[idx] = { ...row, [COL_ROW_SHOPIFY_PRODUCT_ID]: "", [COL_ROW_SHOPIFY_HANDLE]: "", [COL_ROW_SHOPIFY_CREATED_AT]: "", [COL_ROW_SHOPIFY_STATUS]: "", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_EDITED]: "" };
       await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
       return jsonResponse({ ok: true, index: idx, deleted: true });
     }
-    const v0 = product.variants?.nodes?.[0] ?? {};
-    const shopTags = Array.isArray(product.tags) ? product.tags.map((t) => String(t).trim()).filter(Boolean).filter((t) => { const s = t.toLowerCase(); return s !== "pre-order" && !s.startsWith("pre-order: ") && !s.startsWith("pre-order ships "); }).join(", ") : "";
-    // Shopify's current values for every field unlock CAN overwrite.
-    const shopifyValues: Record<string, string> = {
-      description: String(product.descriptionHtml ?? ""),
-      productType: String(product.productType ?? ""),
-      vendor: String(product.vendor ?? ""),
-      seoTitle: String(product.seo?.title ?? ""),
-      seoDescription: String(product.seo?.description ?? ""),
-      tags: shopTags,
-      compareAtPrice: v0.compareAtPrice ? String(v0.compareAtPrice) : "",
-      hsCode: String(v0.inventoryItem?.harmonizedSystemCode ?? ""),
-      countryOfOrigin: String(v0.inventoryItem?.countryCodeOfOrigin ?? ""),
-    };
+    // FULL pull of Shopify's current values (name, price, compare-at, SKU,
+    // barcode, description, type, vendor, tags, SEO, HS/country, colour,
+    // categories, category metafields, images, status) so the portal row is an
+    // exact mirror of Shopify before any edit — unlock never pushes anything.
+    const shopifyValues = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    if (!shopifyValues) return jsonResponse({ ok: false, error: "verify_failed" });
     // Preserve the user's in-progress edits: pull from Shopify ONLY for fields the
     // user did NOT edit while locked; leave edited fields as they are in the row.
     const editedSet = new Set((row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
@@ -6825,9 +6813,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     for (const [key, value] of Object.entries(shopifyValues)) {
       if (!editedSet.has(key)) pulled[key] = value;
     }
-    // If edits were preserved they still aren't in Shopify → keep the row "dirty"
-    // so it shows "Update in Shopify". No preserved edits → clean.
-    rows[idx] = { ...row, ...pulled, [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: editedSet.size ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: "" };
+    // Keep the edited-field list (instead of clearing it): those edits still
+    // aren't in Shopify, and the push only sends fields in this list.
+    rows[idx] = { ...row, ...pulled, [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: editedSet.size ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: Array.from(editedSet).join(",") };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
     return jsonResponse({ ok: true, index: idx, unlocked: true, fields: pulled, preserved: Array.from(editedSet) });
   }
@@ -11817,7 +11805,7 @@ const COL_ROW_SHOPIFY_EDITED = "__shopifyEditedFields";
 // The row fields that `unlock_collection_row_shopify` OVERWRITES from Shopify —
 // i.e. the only fields at risk of being wiped by unlock. Kept in one place so the
 // edit-tracking (client) and the unlock pull (server) agree on the exact set.
-const SHOPIFY_UNLOCK_PULL_FIELDS = ["description", "productType", "vendor", "seoTitle", "seoDescription", "tags", "compareAtPrice", "hsCode", "countryOfOrigin"];
+const SHOPIFY_UNLOCK_PULL_FIELDS = ["name", "price", "compareAtPrice", "sku", "barcode", "description", "productType", "vendor", "seoTitle", "seoDescription", "tags", "hsCode", "countryOfOrigin", "colour", "categories", "modelPicture", "__categoryMetafields"];
 // Columns that PUSH to the Shopify product — editing these on a LOCKED row is
 // blocked until the row is unlocked (then they push on "Update in Shopify").
 // Everything NOT in here (status, sample, loading notes, factory notes, ETA,
@@ -11831,7 +11819,7 @@ const SHOPIFY_UNLOCK_PULL_FIELDS = ["description", "productType", "vendor", "seo
 const SHOPIFY_SYNCED_COLUMN_IDS = new Set<string>([
   "name", "sku", "barcode", "description", "productType", "vendor", "tags",
   "seoTitle", "seoDescription", "price", "priceRupees", "compareAtPrice",
-  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture",
+  "hsCode", "countryOfOrigin", "categories", "colour", "modelPicture", "templateSuffix", "complementaryProducts", "publishChannels", "publishAt",
 ]);
 // JSON blob (stringified) holding the Shopify CATEGORY (taxonomy) node + its
 // category metafields copied from the "Duplicate from" source, so a new product
@@ -12483,9 +12471,31 @@ async function fetchDuplicateFieldsFromProduct(shop: string, accessToken: string
   // user edits the print wording manually, so we must not alter it here. (Was
   // previously AI-rewritten to swap the print name, which dropped bullet lists.)
   const description = String(product.descriptionHtml ?? "");
-  const tags = Array.isArray(product.tags)
-    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => { const s = t.toLowerCase(); return s !== "pre-order" && !s.startsWith("pre-order: ") && !s.startsWith("pre-order ships "); }).join(", ")
-    : "";
+  // Copy the source's tags, minus pre-order system tags and SALE tags
+  // (BFCM / EOFY with a % or "off", e.g. "BFCM26 10%", "EOFY 20% off") — a new
+  // print shouldn't start life in an old sale.
+  const isPreorder = (s: string) => s === "pre-order" || s.startsWith("pre-order: ") || s.startsWith("pre-order ships ");
+  const isSaleTag = (s: string) => /\b(bfcm|eofy)/i.test(s) && /(%|\boff\b)/i.test(s);
+  const tagList: string[] = Array.isArray(product.tags)
+    ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean).filter((t: string) => { const s = t.toLowerCase(); return !isPreorder(s) && !isSaleTag(s); })
+    : [];
+  // Swap the PRINT tag: the style is the words both names start with ("Frankie
+  // Dress"), the rest is the print. "Frankie Dress Vanilla" → "Frankie Dress
+  // Pomegranate": remove the "Vanilla" tag, add "Pomegranate".
+  {
+    const srcWords = String(product.title ?? "").trim().split(/\s+/).filter(Boolean);
+    const newWords = String(newName ?? "").trim().split(/\s+/).filter(Boolean);
+    let k = 0;
+    while (k < srcWords.length && k < newWords.length && srcWords[k].toLowerCase() === newWords[k].toLowerCase()) k += 1;
+    const oldPrint = srcWords.slice(k).join(" ");
+    const newPrint = newWords.slice(k).join(" ");
+    if (k >= 1 && oldPrint && newPrint && oldPrint.toLowerCase() !== newPrint.toLowerCase()) {
+      const i = tagList.findIndex((t) => t.toLowerCase() === oldPrint.toLowerCase());
+      if (i >= 0) tagList.splice(i, 1);
+      if (!tagList.some((t) => t.toLowerCase() === newPrint.toLowerCase())) tagList.push(newPrint);
+    }
+  }
+  const tags = tagList.join(", ");
   const catBlob = buildCategoryMetafieldBlob(product);
   return {
     description,
@@ -12698,6 +12708,8 @@ async function createShopifyProductFromRow(
   if (productType) input.productType = productType;
   const vendor = (row.vendor ?? "").trim();
   if (vendor) input.vendor = vendor;
+  const templateSuffix = (row.templateSuffix ?? "").trim();
+  if (templateSuffix) input.templateSuffix = templateSuffix;
   if (tags.length) input.tags = tags;
 
   // SEO: split columns map to seo.title and seo.description.
@@ -12804,6 +12816,288 @@ async function createShopifyProductFromRow(
     console.log(`[collection category metafields] product ${product.id}: attempted ${categoryAttempted}, wrote ${categoryWrote}${categoryErrors.length ? `, errors: ${categoryErrors.join("; ")}` : ""}`);
   }
   return { ok: true, productId: String(product.id), handle: String(product.handle ?? ""), categoryErrors, categoryAttempted, categoryWrote };
+}
+
+// UPDATE an already-linked Shopify product from a collection row — SAFE mode.
+// Sends ONLY the fields the user edited in the portal since unlock (editedSet)
+// and never deletes anything in Shopify:
+//   • product fields  → productUpdate (only edited ones: title, description,
+//                       type, vendor, tags, SEO, category)
+//   • variant fields  → productVariantsBulkUpdate on the EXISTING variants
+//                       (price, compare-at, SKU, barcode, cost, HS, country) —
+//                       variants are never replaced or removed
+//   • new sizes       → productVariantsBulkCreate, only for a size that is in the
+//                       edited SKU list but missing in Shopify
+//   • metafields      → metafieldsSet (upsert, never deletes others)
+// Unlike productSet (used for CREATE), nothing Shopify has that the portal
+// didn't touch is overwritten or wiped.
+async function updateLinkedShopifyProduct(
+  shop: string,
+  accessToken: string,
+  productId: string,
+  row: Record<string, string>,
+  editedSet: Set<string>,
+  opts: { inrPerAud?: number | null; thbPerAud?: number | null; currency?: "INR" | "THB" } = {},
+): Promise<CollectionPushResult> {
+  const gid = productId.startsWith("gid://") ? productId : `gid://shopify/Product/${productId.replace(/\D/g, "")}`;
+  const ed = (k: string) => editedSet.has(k);
+  const errors: string[] = [];
+  const gqlErr = (json: any, path: string): string[] => {
+    const ue = (json?.data?.[path]?.userErrors ?? []).map((e: { field?: string[]; message?: string }) => `${(e.field ?? []).join(".")}: ${e.message || "error"}`);
+    const top = Array.isArray(json?.errors) ? json.errors.map((e: { message?: string }) => String(e?.message ?? "")).filter(Boolean) : [];
+    return json === null ? [`${path}: no response from Shopify`] : [...top, ...ue];
+  };
+
+  // Current state of the product (needed for tags, variants and option names).
+  const cur = await shopifyGraphql<any>(shop, accessToken, `
+    query KeUpdCur($id: ID!) {
+      product(id: $id) {
+        id handle tags
+        options { name }
+        variants(first: 100) {
+          nodes { id price compareAtPrice sku barcode selectedOptions { name value } }
+        }
+      }
+    }
+  `, { id: gid });
+  const product = cur?.data?.product;
+  if (!product?.id) return { ok: false, errors: ["Couldn't read the product from Shopify — nothing was changed."] };
+  type CurVariant = { id: string; price: string; compareAtPrice: string | null; sku: string | null; barcode: string | null; selectedOptions: Array<{ name: string; value: string }> };
+  const curVariants: CurVariant[] = product.variants?.nodes ?? [];
+
+  // ── 1) Product-level fields (only edited ones) ──
+  const pin: Record<string, unknown> = { id: gid };
+  if (ed("name")) { const t = (row.name ?? "").trim(); if (t) pin.title = t; }
+  if (ed("description")) pin.descriptionHtml = (row.description ?? "").trim();
+  if (ed("productType")) pin.productType = (row.productType ?? "").trim();
+  if (ed("vendor")) { const v = (row.vendor ?? "").trim(); if (v) pin.vendor = v; }
+  if (ed("templateSuffix")) pin.templateSuffix = (row.templateSuffix ?? "").trim() || null;
+  if (ed("tags")) {
+    const isPreorderTag = (t: string) => { const x = t.trim().toLowerCase(); return x === "pre-order" || x.startsWith("pre-order: ") || x.startsWith("pre-order ships "); };
+    const tags = (row.tags ?? "").split(/\s*,\s*/).map((t) => t.trim()).filter(Boolean).filter((t) => !isPreorderTag(t));
+    // Pre-order tags are owned by the pre-order system — always keep Shopify's.
+    for (const t of (product.tags ?? []) as string[]) if (isPreorderTag(String(t)) && !tags.some((x) => x.toLowerCase() === String(t).toLowerCase())) tags.push(String(t));
+    pin.tags = tags;
+  }
+  if (ed("seoTitle") || ed("seoDescription")) {
+    const seo: Record<string, string> = {};
+    if (ed("seoTitle")) seo.title = (row.seoTitle ?? "").trim();
+    if (ed("seoDescription")) seo.description = (row.seoDescription ?? "").trim();
+    pin.seo = seo;
+  }
+  let categoryMfs: Array<{ namespace: string; key: string; type: string; value: string }> = [];
+  if (ed(COL_ROW_CATEGORY_METAFIELDS)) {
+    try {
+      const cat = JSON.parse((row[COL_ROW_CATEGORY_METAFIELDS] ?? "").trim() || "null") as CategoryMetafieldBlob | null;
+      if (cat?.categoryId) pin.category = cat.categoryId;
+      categoryMfs = (cat?.metafields ?? [])
+        .filter((mf) => mf?.key && mf?.type && String(mf?.value ?? "").trim())
+        .map((mf) => ({ namespace: "shopify", key: mf.key, type: mf.type, value: mf.value }));
+    } catch { /* malformed blob → leave Shopify's category alone */ }
+  }
+  if (Object.keys(pin).length > 1) {
+    const r = await shopifyGraphql<any>(shop, accessToken, `
+      mutation KeUpdProduct($product: ProductUpdateInput!) {
+        productUpdate(product: $product) { product { id } userErrors { field message } }
+      }
+    `, { product: pin });
+    errors.push(...gqlErr(r, "productUpdate"));
+  }
+
+  // ── 2) Variant-level fields (existing variants only) ──
+  const sizeOf = (v: CurVariant): string => {
+    const opt = v.selectedOptions.find((o) => o.name.toLowerCase() !== "title") ?? v.selectedOptions[0];
+    return opt?.value ?? "";
+  };
+  const canon = (x: string) => collectionCanonSize(x);
+  // Map a multi-line SKU/barcode cell onto Shopify's variants. Same count as
+  // Shopify → by position (that's the order unlock pulled them in). Otherwise
+  // match each line to a variant by its size suffix; a single base value on a
+  // multi-size product expands to base + size suffix. Unmatched variants keep
+  // their current value.
+  const mapLines = (cell: string, isSku: boolean): Map<string, string> => {
+    const out = new Map<string, string>();
+    const lines = (cell ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    if (!lines.length || !curVariants.length) return out;
+    if (lines.length === curVariants.length) { curVariants.forEach((v, i) => out.set(v.id, lines[i])); return out; }
+    if (lines.length === 1 && curVariants.length > 1) {
+      const base = deriveCollectionSkuBase(lines[0]);
+      if (!base) return out;
+      for (const v of curVariants) out.set(v.id, `${isSku ? "K" : ""}${base}${collectionSizeSfx(sizeOf(v))}`);
+      return out;
+    }
+    // Longest suffix first so "XXL" isn't grabbed by "XL" / "L".
+    const bySfx = curVariants.map((v) => ({ v, sfx: collectionSizeSfx(sizeOf(v)).toUpperCase() })).filter((x) => x.sfx).sort((a, b) => b.sfx.length - a.sfx.length);
+    const used = new Set<string>();
+    for (const line of lines) {
+      const u = line.toUpperCase();
+      const hit = bySfx.find((x) => !used.has(x.v.id) && u.endsWith(x.sfx) && /\d$/.test(u.slice(0, u.length - x.sfx.length)));
+      if (hit) { used.add(hit.v.id); out.set(hit.v.id, line); }
+    }
+    return out;
+  };
+  const skuMap = ed("sku") ? mapLines(row.sku ?? "", true) : new Map<string, string>();
+  const barcodeMap = ed("barcode") ? mapLines(row.barcode ?? "", false) : new Map<string, string>();
+
+  const newPrice = ed("price") && (row.price ?? "").trim() && Number(row.price) > 0 ? String(Number(row.price)) : null;
+  const compareEdited = ed("compareAtPrice");
+  const newCompare = compareEdited ? ((row.compareAtPrice ?? "").trim() && Number(row.compareAtPrice) > 0 ? String(Number(row.compareAtPrice)) : null) : undefined;
+  let cost: string | null = null;
+  if (ed("priceRupees")) {
+    const rupees = Number((row.priceRupees ?? "").trim()) || 0;
+    const aud = rupees > 0 ? (opts.currency === "THB" ? convertBahtToAud(rupees, opts.thbPerAud) : convertRupeesToAud(rupees, opts.inrPerAud)) : null;
+    if (aud != null) cost = String(Math.round(aud * 100) / 100);
+  }
+  const hs = ed("hsCode") ? (row.hsCode ?? "").trim() : null;
+  const country = ed("countryOfOrigin") ? (row.countryOfOrigin ?? "").trim().toUpperCase().slice(0, 2) : null;
+
+  const vUpdates: Array<Record<string, unknown>> = [];
+  for (const v of curVariants) {
+    const u: Record<string, unknown> = { id: v.id };
+    const ii: Record<string, unknown> = {};
+    if (newPrice && newPrice !== String(Number(v.price))) {
+      u.price = newPrice;
+      // Karma East convention: compare-at = RRP = price. If this variant followed
+      // it (compare-at equal to the old price), move compare-at with the price;
+      // a different compare-at (e.g. a sale) is left alone.
+      if (!compareEdited && v.compareAtPrice != null && Number(v.compareAtPrice) === Number(v.price)) u.compareAtPrice = newPrice;
+    }
+    if (compareEdited) u.compareAtPrice = newCompare;
+    const sku = skuMap.get(v.id);
+    if (sku && sku !== (v.sku ?? "")) ii.sku = sku;
+    const bc = barcodeMap.get(v.id);
+    if (bc && bc !== (v.barcode ?? "")) u.barcode = bc;
+    if (cost) ii.cost = cost;
+    if (hs) ii.harmonizedSystemCode = hs;
+    if (country && country.length === 2) ii.countryCodeOfOrigin = country;
+    if (Object.keys(ii).length) u.inventoryItem = ii;
+    if (Object.keys(u).length > 1) vUpdates.push(u);
+  }
+  if (vUpdates.length) {
+    const r = await shopifyGraphql<any>(shop, accessToken, `
+      mutation KeUpdVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+        productVariantsBulkUpdate(productId: $productId, variants: $variants) { productVariants { id } userErrors { field message } }
+      }
+    `, { productId: gid, variants: vUpdates });
+    errors.push(...gqlErr(r, "productVariantsBulkUpdate"));
+  }
+
+  // ── 3) New sizes: only sizes the user put in the edited SKU list that Shopify
+  //       doesn't have yet. Existing variants are never removed. ──
+  const sizeOptionName = (product.options ?? []).map((o: { name: string }) => o.name).find((n: string) => n.toLowerCase() === "size") ?? null;
+  if (ed("sku") && sizeOptionName && !(Number(row.freeSize ?? 0) > 0)) {
+    const have = new Set(curVariants.map((v) => canon(sizeOf(v))));
+    const skuLines = (row.sku ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const bcLines = (row.barcode ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const priceForNew = newPrice ?? (curVariants[0]?.price != null ? String(Number(curVariants[0].price)) : null);
+    const compareForNew = compareEdited ? newCompare : (curVariants[0]?.compareAtPrice ?? null);
+    const creates: Array<Record<string, unknown>> = [];
+    for (const [colId, label] of COLLECTION_SIZE_COLUMN_LABELS) {
+      if (!((Number(row[colId]) || 0) > 0) || have.has(canon(label))) continue;
+      const sfx = collectionSizeSfx(label).toUpperCase();
+      const sku = skuLines.find((l) => l.toUpperCase().endsWith(sfx) && /\d$/.test(l.toUpperCase().slice(0, l.length - sfx.length)));
+      if (!sku) continue; // not in the SKU list the user pushed → don't add
+      const bc = bcLines.find((l) => l.toUpperCase().endsWith(sfx) && /\d$/.test(l.toUpperCase().slice(0, l.length - sfx.length)));
+      const ii: Record<string, unknown> = { tracked: true, sku };
+      if (cost) ii.cost = cost;
+      creates.push({
+        optionValues: [{ optionName: sizeOptionName, name: label }],
+        ...(priceForNew ? { price: priceForNew } : {}),
+        ...(compareForNew ? { compareAtPrice: compareForNew } : {}),
+        ...(bc ? { barcode: bc } : {}),
+        inventoryPolicy: "DENY",
+        inventoryItem: ii,
+      });
+    }
+    if (creates.length) {
+      const r = await shopifyGraphql<any>(shop, accessToken, `
+        mutation KeAddVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+          productVariantsBulkCreate(productId: $productId, variants: $variants) { productVariants { id } userErrors { field message } }
+        }
+      `, { productId: gid, variants: creates });
+      errors.push(...gqlErr(r, "productVariantsBulkCreate"));
+    }
+  }
+
+  // ── 3b) Complementary products (Search & Discovery metafield) ──
+  if (ed("complementaryProducts")) {
+    let ids: string[] = [];
+    try { ids = (JSON.parse(row.complementaryProducts || "[]") as Array<{ id?: string }>).map((x) => String(x?.id ?? "")).filter(Boolean); } catch { ids = []; }
+    const ns = "shopify--discovery--product_recommendation", key = "complementary_products";
+    const r = ids.length
+      ? await shopifyGraphql<any>(shop, accessToken, `
+          mutation KeComplSet($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { metafields { id } userErrors { field message } } }
+        `, { m: [{ ownerId: gid, namespace: ns, key, type: "list.product_reference", value: JSON.stringify(ids) }] })
+      : await shopifyGraphql<any>(shop, accessToken, `
+          mutation KeComplDel($m: [MetafieldIdentifierInput!]!) { metafieldsDelete(metafields: $m) { deletedMetafields { key } userErrors { field message } } }
+        `, { m: [{ ownerId: gid, namespace: ns, key }] });
+    errors.push(...gqlErr(r, ids.length ? "metafieldsSet" : "metafieldsDelete").map((e) => `Complementary products: ${e}`));
+  }
+
+  // ── 3c) Publishing: sales channels + scheduled availability (Online Store).
+  //       Needs the publications permission; failures are warnings only.
+  const publishWarnings: string[] = [];
+  if (ed("publishChannels") || ed("publishAt")) {
+    let want: string[] = [];
+    try { want = (JSON.parse(row.publishChannels || "[]") as unknown[]).map(String).filter(Boolean); } catch { want = []; }
+    const at = (row.publishAt ?? "").trim();
+    const atMs = at ? Date.parse(at) : NaN;
+    const cur = await shopifyGraphql<any>(shop, accessToken, `
+      query KePubs($id: ID!) { product(id: $id) { resourcePublicationsV2(first: 30, onlyPublished: false) { nodes { isPublished publishDate publication { id } } } } }
+    `, { id: gid });
+    const nodes: Array<{ isPublished: boolean; publishDate: string | null; publication: { id: string } }> | undefined = cur?.data?.product?.resourcePublicationsV2?.nodes;
+    if (!nodes) {
+      publishWarnings.push("Publishing/schedule not sent — the app needs Shopify's publications permission (approve the app update in Shopify admin).");
+    } else {
+      const liveIds = new Set(nodes.filter((n) => n.isPublished || (n.publishDate && Date.parse(n.publishDate) > Date.now())).map((n) => n.publication.id));
+      const toPublish = want.filter((id) => !liveIds.has(id) || ed("publishAt"));
+      const toUnpublish = Array.from(liveIds).filter((id) => !want.includes(id));
+      if (toPublish.length) {
+        const r = await shopifyGraphql<any>(shop, accessToken, `
+          mutation KePub($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { userErrors { field message } } }
+        `, { id: gid, input: toPublish.map((publicationId) => ({ publicationId, ...(Number.isFinite(atMs) && atMs > Date.now() ? { publishDate: new Date(atMs).toISOString() } : {}) })) });
+        publishWarnings.push(...gqlErr(r, "publishablePublish").map((e) => `Publishing: ${e}`));
+      }
+      if (toUnpublish.length) {
+        const r = await shopifyGraphql<any>(shop, accessToken, `
+          mutation KeUnpub($id: ID!, $input: [PublicationInput!]!) { publishableUnpublish(id: $id, input: $input) { userErrors { field message } } }
+        `, { id: gid, input: toUnpublish.map((publicationId) => ({ publicationId })) });
+        publishWarnings.push(...gqlErr(r, "publishableUnpublish").map((e) => `Publishing: ${e}`));
+      }
+    }
+  }
+
+  // ── 4) Metafields (upsert only) ──
+  const mfs: Array<{ namespace: string; key: string; type: string; value: string }> = [];
+  const colour = ed("colour") ? (row.colour ?? "").trim() : "";
+  const categories = ed("categories") ? (row.categories ?? "").trim() : "";
+  if (colour || categories) {
+    const mfTypes = await getProductMetafieldTypes(shop, accessToken).catch(() => ({} as Record<string, string>));
+    const pushMf = (key: string, value: string) => {
+      const defType = mfTypes[key] || "single_line_text_field";
+      if (defType.startsWith("list.")) {
+        const arr = value.split(",").map((x) => x.trim()).filter(Boolean);
+        mfs.push({ namespace: "custom", key, type: defType, value: JSON.stringify(arr.length ? arr : [value]) });
+      } else mfs.push({ namespace: "custom", key, type: defType, value });
+    };
+    if (colour) pushMf("colour", colour);
+    if (categories) pushMf("categories", categories);
+  }
+  const allMfs = [...mfs, ...categoryMfs];
+  let categoryWrote = 0;
+  const categoryErrors: string[] = [];
+  if (allMfs.length) {
+    const r = await shopifyGraphql<any>(shop, accessToken, `
+      mutation KeUpdMetafields($metafields: [MetafieldsSetInput!]!) {
+        metafieldsSet(metafields: $metafields) { metafields { id } userErrors { field message } }
+      }
+    `, { metafields: allMfs.map((m) => ({ ownerId: gid, ...m })) });
+    categoryErrors.push(...gqlErr(r, "metafieldsSet"));
+    categoryWrote = (r?.data?.metafieldsSet?.metafields ?? []).length;
+  }
+
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, productId: gid, handle: String(product.handle ?? ""), categoryErrors: [...categoryErrors, ...publishWarnings], categoryAttempted: allMfs.length, categoryWrote };
 }
 
 // Upload local image bytes to Shopify via a staged upload; returns the
@@ -14681,6 +14975,7 @@ export default function PortalDashboard() {
               <MessagesMenu messages={messages} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
+              <ColourPrintsModal />
               <div style={s.activeUsers} title="Currently active">
                 <span style={s.activeUsersLabel}>Active</span>
                 {activeUsers.length ? activeUsers.map((user) => (
@@ -16408,6 +16703,7 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
       if (pt) hp.set("hubname", String(pt));
       return `/portal?${hp.toString()}`;
     }
+    if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
     const threadKey = `${entityType}:${m.orderId}:${entityKey}:${m.field}`;
     const page = entityType === "collection_row" ? "collections"
       : entityType === "sample_iteration" ? "samples"
@@ -16512,6 +16808,7 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
 type AllNoteItem = { id: number; fromName: string | null; userName: string; body: string; productTitle: string | null; entityType: string; orderId: number; entityKey: string | null; field: string; createdAt: string; readAt: string | null };
 function noteThreadHref(n: AllNoteItem): string {
   const entityType = n.entityType || "supplier_order";
+  if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
   const threadKey = `${entityType}:${n.orderId}:${n.entityKey ?? ""}:${n.field}`;
   const page = entityType === "collection_row" ? "collections"
     : entityType === "sample_iteration" ? "samples"
@@ -17253,7 +17550,8 @@ function SamplesPanel({
       </div>
 
       {selectedSample && typeof document !== "undefined" && createPortal(
-        <SampleDetailPanel sample={selectedSample} onClose={() => setSelectedSampleId(null)} users={users} currentUser={currentUser} onIterationLocalUpdate={handleIterationLocalUpdate} onIterationAdded={handleIterationAdded} />,
+        <SampleDetailPanel sample={selectedSample} onClose={() => setSelectedSampleId(null)} users={users} currentUser={currentUser} onIterationLocalUpdate={handleIterationLocalUpdate} onIterationAdded={handleIterationAdded}
+          onRenamed={(id, name) => setLocalSamples((prev) => prev.map((x) => (x.id === id ? { ...x, name } : x)))} />,
         document.body,
       )}
 
@@ -17508,6 +17806,7 @@ function SampleDetailPanel({
   currentUser,
   onIterationLocalUpdate,
   onIterationAdded,
+  onRenamed,
 }: {
   sample: SampleType;
   onClose: () => void;
@@ -17515,6 +17814,7 @@ function SampleDetailPanel({
   currentUser: PortalUser | null;
   onIterationLocalUpdate: (iterationId: number, patch: Partial<SampleIterationType>) => void;
   onIterationAdded: (sampleId: number, iteration: SampleIterationType) => void;
+  onRenamed?: (sampleId: number, name: string) => void;
 }) {
   const fetcher = useFetcher<{ ok?: boolean; iteration?: SampleIterationType }>();
   const [isEditingName, setIsEditingName] = useState(false);
@@ -17541,6 +17841,9 @@ function SampleDetailPanel({
   const saveName = () => {
     setIsEditingName(false);
     if (nameDraft.trim() && nameDraft.trim() !== sample.name) {
+      // The loader isn't re-run for a rename (shouldRevalidate skips it), so show
+      // the new name right away in the drawer AND the grid card.
+      onRenamed?.(sample.id, nameDraft.trim());
       fetcher.submit({ intent: "rename_sample", sampleId: String(sample.id), name: nameDraft.trim() }, { method: "post" });
     } else {
       setNameDraft(sample.name);
@@ -21015,6 +21318,19 @@ function collectionColWidth(col: { label: string; width?: number }): number {
   return Math.max(col.width ?? 110, collectionHeadingWidth(col.label));
 }
 
+// Karma East website font (Josefin Sans) for TEXT in the Collections sheet and
+// its popups. Numbers (size quantities, prices) keep the portal's system font.
+const KE_TEXT_FONT_CSS = `
+.ke-text-font { font-family: 'Josefin Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+.ke-text-font button, .ke-text-font textarea, .ke-text-font select, .ke-text-font input, .ke-text-font [contenteditable] { font-family: inherit; }
+.ke-text-font input[type="number"] { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+`;
+export const links = () => [
+  { rel: "preconnect", href: "https://fonts.googleapis.com" },
+  { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
+  { rel: "stylesheet", href: "https://fonts.googleapis.com/css2?family=Josefin+Sans:wght@400;500;600;700;800&display=swap" },
+];
+
 function CollectionSpreadsheetPage({
   listItem,
   search = "",
@@ -21256,6 +21572,8 @@ function CollectionSpreadsheetPage({
   const [dragOverRowIdx, setDragOverRowIdx] = useState<number | null>(null);
   // Which row's "Print barcodes" popup is open (null = none).
   const [printRowIdx, setPrintRowIdx] = useState<number | null>(null);
+  // Row open in the Shopify-style full-screen product editor.
+  const [editRowIdx, setEditRowIdx] = useState<number | null>(null);
   // Row whose shipment-breakdown grid popup is open (click the Status chip).
   const [shipGridRowIdx, setShipGridRowIdx] = useState<number | null>(null);
 
@@ -21801,6 +22119,13 @@ function CollectionSpreadsheetPage({
           const base = deriveCollectionSkuBase(patched.sku ?? "");
           if (base) {
             const gen = buildCollectionSkuBarcode(patched, base);
+            // On a linked row a regenerated SKU/barcode is a real Shopify-bound
+            // change (e.g. a new size) — track it so the push sends it.
+            if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim() && (gen.sku !== (r.sku ?? "") || gen.barcode !== (r.barcode ?? ""))) {
+              const edited = new Set((patched[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+              edited.add("sku"); edited.add("barcode");
+              patched[COL_ROW_SHOPIFY_EDITED] = Array.from(edited).join(",");
+            }
             patched.sku = gen.sku;
             patched.barcode = gen.barcode;
           }
@@ -21840,7 +22165,7 @@ function CollectionSpreadsheetPage({
         // Track edited Shopify-synced fields for the merge push (same as updateCell).
         if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) {
           const edited = new Set((patched[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
-          for (const key of Object.keys(fields)) if (SHOPIFY_SYNCED_COLUMN_IDS.has(key)) edited.add(key);
+          for (const key of Object.keys(fields)) if (SHOPIFY_SYNCED_COLUMN_IDS.has(key) || key === COL_ROW_CATEGORY_METAFIELDS) edited.add(key);
           if (edited.size) patched[COL_ROW_SHOPIFY_EDITED] = Array.from(edited).join(",");
         }
         return patched;
@@ -21850,6 +22175,75 @@ function CollectionSpreadsheetPage({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listItem.id]);
+
+  // ── Auto alt text ─────────────────────────────────────────────────────
+  // While the sheet is open, fill missing image alt text one image at a time
+  // with the AI (Kat's rules + Colours & Prints list), so nobody has to press
+  // ✨ AI. Only rows NOT yet in Shopify: on a linked product an image change
+  // would re-upload its media on the next push. When every image of a row has
+  // alt text, the "Image alt text" tick is set.
+  const [altTick, setAltTick] = useState(0);
+  const altBusy = useRef(false);
+  const altTried = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (altBusy.current) return;
+    const entryId = (e: CollectionImageEntry) => e.key ?? e.thumb.slice(-48);
+    let job: { rowKey: string; row: Record<string, string>; entry: CollectionImageEntry; id: string } | null = null;
+    outer: for (const r of rows) {
+      if ((r[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) continue;
+      const rowKey = String(r.__rowKey ?? "");
+      if (!rowKey || !(r.modelPicture ?? "").trim()) continue;
+      for (const e of parseMultiImageValue(r.modelPicture ?? "")) {
+        if (e.kind === "video" || (e.alt ?? "").trim()) continue;
+        const id = `${rowKey}|${entryId(e)}`;
+        if (altTried.current.has(id)) continue;
+        job = { rowKey, row: r, entry: e, id };
+        break outer;
+      }
+    }
+    if (!job) return;
+    const j = job;
+    altBusy.current = true;
+    altTried.current.add(j.id);
+    void (async () => {
+      try {
+        const dataUrl = await collectionImageToDataUrl(j.entry);
+        if (!dataUrl) return;
+        let fabric = "";
+        try { const cat = JSON.parse(j.row[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; fabric = (cat?.metafields ?? []).filter((m) => m.key === "fabric").flatMap((m) => m.names ?? []).join(", "); } catch { /* none */ }
+        const fd = new FormData();
+        fd.set("image", dataUrl);
+        fd.set("productName", j.row.name ?? "");
+        fd.set("description", j.row.description ?? "");
+        fd.set("productType", j.row.productType ?? "");
+        fd.set("fabric", fabric);
+        fd.set("fileName", j.entry.filename || (/^https?:/.test(j.entry.thumb) ? j.entry.thumb : ""));
+        const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
+        const json = await res.json() as { ok?: boolean; text?: string };
+        const text = (json.ok && json.text ? json.text : "").trim();
+        if (!text) return;
+        setRows((prev) => {
+          const idx = prev.findIndex((r) => String(r.__rowKey ?? "") === j.rowKey);
+          if (idx < 0 || (prev[idx][COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return prev;
+          const imgs = parseMultiImageValue(prev[idx].modelPicture ?? "");
+          const k = imgs.findIndex((e) => entryId(e) === entryId(j.entry) && !(e.alt ?? "").trim());
+          if (k < 0) return prev;
+          imgs[k] = { ...imgs[k], alt: text };
+          const patched: Record<string, string> = { ...prev[idx], modelPicture: serializeMultiImageValue(imgs) };
+          if (imgs.every((e) => e.kind === "video" || (e.alt ?? "").trim())) patched.imageAltText = "1";
+          const next = [...prev];
+          next[idx] = patched;
+          persistRows(next, prev, `AI alt text on row ${idx + 1}`);
+          return next;
+        });
+      } catch { /* skip this image */ }
+      finally {
+        altBusy.current = false;
+        setAltTick((t) => t + 1);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, altTick]);
 
   // Expand "+K" Generate click into per-variant SKU and barcode lines,
   // one line per size that has qty > 0 on this row. Free Size mode
@@ -22081,10 +22475,10 @@ function CollectionSpreadsheetPage({
     fd.set("rowIndex", String(idx));
     enqueueJob(`update:${idx}`, fd, (data) => {
       if (data?.ok && Array.isArray(data.results)) {
-        setRows((prev) => { const next = [...prev]; for (const r of data.results) { if (r?.ok && next[r.index]) next[r.index] = { ...next[r.index], [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1" }; } return next; });
+        setRows((prev) => { const next = [...prev]; for (const r of data.results) { if (r?.ok && next[r.index]) next[r.index] = { ...next[r.index], ...(data.row && typeof data.row === "object" ? data.row : {}), [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" }; } return next; });
         const r0 = data.results[0];
         if ((r0?.imageErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but some images failed: ${r0.imageErrors.join(" | ")}`, tone: "err" });
-        else if ((r0?.categoryErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but category metafields failed: ${r0.categoryErrors.join("; ")}`, tone: "err" });
+        else if ((r0?.categoryErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, with warnings: ${r0.categoryErrors.join("; ")}`, tone: "err" });
         else setPushStatus({ msg: `Row ${idx + 1}: pushed to Shopify and locked.`, tone: "ok" });
       } else {
         setPushStatus({ msg: `Row ${idx + 1} update failed — ${data?.error ?? "unknown error"}`, tone: "err" });
@@ -22095,7 +22489,7 @@ function CollectionSpreadsheetPage({
   // haven't edited (your in-progress edits are kept), then resume portal control.
   const unlockRow = (idx: number, skipConfirm = false) => {
     if (!(rows[idx]?.[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return;
-    if (!skipConfirm && !window.confirm("Unlock and pull the latest from Shopify?\n\nFields you've already edited here are KEPT. For everything you haven't touched (description, tags, product type, vendor, SEO, etc.), Shopify's current values are pulled in. Then you can push changes from the portal again.")) return;
+    if (!skipConfirm && !window.confirm("Unlock and pull the latest from Shopify?\n\nNothing is sent to Shopify by unlocking. Shopify's current name, price, SKU, barcode, description, tags, SEO, colour, category, images etc. are pulled in here (fields you've already edited are kept). \"Update in Shopify\" then sends ONLY the fields you change — nothing else in Shopify is touched.")) return;
     const fd = new FormData();
     fd.set("intent", "unlock_collection_row_shopify");
     fd.set("collectionId", String(listItem.id));
@@ -22105,7 +22499,7 @@ function CollectionSpreadsheetPage({
       const i = typeof data.index === "number" ? data.index : idx;
       if (data.unlocked) {
         const preserved = Array.isArray(data.preserved) ? data.preserved : [];
-        setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
+        setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: preserved.join(",") }; return next; });
         setPushStatus({ msg: preserved.length ? `Row ${i + 1}: unlocked — kept your edits, pulled the rest from Shopify.` : `Row ${i + 1}: unlocked — pulled the latest from Shopify.`, tone: "ok" });
       } else if (data.deleted) {
         setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], [COL_ROW_SHOPIFY_PRODUCT_ID]: "", [COL_ROW_SHOPIFY_HANDLE]: "", [COL_ROW_SHOPIFY_CREATED_AT]: "", [COL_ROW_SHOPIFY_STATUS]: "", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
@@ -22125,7 +22519,7 @@ function CollectionSpreadsheetPage({
     const i = data.index;
     if (data.unlocked) {
       const preserved = Array.isArray((data as { preserved?: unknown }).preserved) ? (data as { preserved: string[] }).preserved : [];
-      setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
+      setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...(data.fields ?? {}), [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_DIRTY]: preserved.length ? "1" : "", [COL_ROW_SHOPIFY_EDITED]: preserved.join(",") }; return next; });
       setPushStatus({ msg: preserved.length ? `Unlocked — kept your edit${preserved.length > 1 ? "s" : ""} and pulled the rest from Shopify. Press "Update in Shopify" to push.` : "Unlocked — pulled the latest from Shopify. You can edit and push again.", tone: "ok" });
     } else if (data.deleted) {
       setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], [COL_ROW_SHOPIFY_PRODUCT_ID]: "", [COL_ROW_SHOPIFY_HANDLE]: "", [COL_ROW_SHOPIFY_CREATED_AT]: "", [COL_ROW_SHOPIFY_STATUS]: "", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "", [COL_ROW_SHOPIFY_EDITED]: "" }; return next; });
@@ -22288,6 +22682,29 @@ function CollectionSpreadsheetPage({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, gap: 12 }}>
+      <style dangerouslySetInnerHTML={{ __html: KE_TEXT_FONT_CSS }} />
+      {editRowIdx !== null && rows[editRowIdx] && (() => {
+        const er = rows[editRowIdx];
+        const erLinked = !!(er[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
+        return (
+          <ProductEditorModal
+            row={er}
+            linked={erLinked}
+            locked={(er[COL_ROW_SHOPIFY_LOCKED] ?? "") === "1"}
+            unlocking={busyJobs.has(`unlock:${editRowIdx}`)}
+            onUnlock={() => unlockRow(editRowIdx, true)}
+            onSave={(fields) => updateRowFields(editRowIdx, fields)}
+            onClose={() => setEditRowIdx(null)}
+            productInfo={productInfo}
+            collectionId={listItem.id}
+            shopDomain={shopDomain}
+            costCurrency={costCurrency}
+            inrPerAud={inrPerAudCachedRate}
+            thbPerAud={thbPerAudCachedRate}
+            templateSuffixes={Array.from(new Set(rows.map((r) => String(r.templateSuffix ?? "").trim()).filter(Boolean)))}
+          />
+        );
+      })()}
       <div style={{ ...s.productInfoToolbar, flexShrink: 0 }}>
         {/* Left: "← Collections" (the Collections nav), a Photo Shoot button, then
             the Status/Sample filters. The collection name + product count moved up
@@ -22312,6 +22729,9 @@ function CollectionSpreadsheetPage({
           {!hidePhotoShootToggle && (
             <button type="button" onClick={goToPhotoShoot} style={{ padding: "8px 20px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", color: "#475569", cursor: "pointer" }}>Photo Shoot</button>
           )}
+          <button type="button" onClick={() => { const n = new URLSearchParams(sheetSearchParams); n.set("colourprints", "1"); setSheetSearchParams(n, { replace: true }); }}
+            title="Our colour & print names in plain words (for alt text / SEO)"
+            style={{ padding: "8px 14px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", color: "#475569", cursor: "pointer" }}>🎨 Colours &amp; Prints</button>
           <div style={{ position: "relative" }}>
             <button
               type="button"
@@ -22553,6 +22973,7 @@ function CollectionSpreadsheetPage({
           const tableWidth = 48 + frozenCols.reduce((s, c) => s + collectionColWidth(c), 0) + restCols.reduce((s, c) => s + collectionColWidth(c), 0);
           return (
           <table
+            className="ke-text-font"
             style={{ ...s.table, width: tableWidth, minWidth: 900 }}
             onKeyDown={handleTableGridKeyDown}
           >
@@ -22696,7 +23117,15 @@ function CollectionSpreadsheetPage({
                       // be its own column; it now sits at the TOP of the Name cell.
                       const shopifyContent = linked ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "stretch" }}>
-                          <CollectionShopifyLinkedCell productId={linkedProductId} status={row[COL_ROW_SHOPIFY_STATUS] ?? "DRAFT"} shopDomain={shopDomain} linkOverride={row.link} locked={shopifyLocked} />
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditRowIdx(rIdx)}
+                              title="Edit this product in a Shopify-style page"
+                              style={{ flex: 1, background: "#fff", color: "#0f766e", border: "1px solid #0d9488", borderRadius: 5, padding: "4px 8px", fontSize: 12.5, fontWeight: 700, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5 }}
+                            ><span style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: (row[COL_ROW_SHOPIFY_STATUS] ?? "") === "ACTIVE" ? "#10b981" : "#9ca3af" }} />✏️ Edit</button>
+                            <CollectionShopifyLinkedCell productId={linkedProductId} status={row[COL_ROW_SHOPIFY_STATUS] ?? "DRAFT"} shopDomain={shopDomain} linkOverride={row.link} locked={shopifyLocked} compact />
+                          </div>
                           {shopifyLocked ? (
                             <button
                               type="button"
@@ -22718,6 +23147,13 @@ function CollectionSpreadsheetPage({
                           )}
                         </div>
                       ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "stretch" }}>
+                        <button
+                          type="button"
+                          onClick={() => setEditRowIdx(rIdx)}
+                          title="Edit this product in a Shopify-style page"
+                          style={{ background: "#fff", color: "#0f766e", border: "1px solid #0d9488", borderRadius: 5, padding: "4px 8px", fontSize: 12.5, fontWeight: 700, cursor: "pointer", width: "100%" }}
+                        >✏️ Edit</button>
                         <button
                           type="button"
                           onClick={() => pushRow(rIdx)}
@@ -22725,6 +23161,7 @@ function CollectionSpreadsheetPage({
                           style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 5, padding: "5px 10px", fontSize: 12, fontWeight: 600, cursor: isPushing ? "wait" : "pointer", width: "100%", opacity: isPushing && pushingRowIdx !== rIdx ? 0.7 : 1 }}
                           title="Create a Shopify draft product from this row"
                         >{btnLabel(isPushing && pushingRowIdx === rIdx, "Creating…", "Create in Shopify")}</button>
+                        </div>
                       );
                       // Cell-renderer that wraps all the special-case
                       // branches. Called once per column; sticky props
@@ -22888,15 +23325,15 @@ function CollectionSpreadsheetPage({
                                     type="button"
                                     onClick={() => setShipGridRowIdx(rIdx)}
                                     title="Which shipment(s) this product is in — click for the per-size breakdown"
-                                    style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 1, fontSize: 10.5, fontWeight: 800, padding: "3px 9px", borderRadius: 12, background: "#ccfbf1", color: "#0f766e", border: "none", cursor: "pointer", fontFamily: "inherit", lineHeight: 1.25, maxWidth: "100%" }}
+                                    style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 1, fontSize: 13.5, fontWeight: 800, padding: "3px 9px", borderRadius: 12, background: "#ccfbf1", color: "#0f766e", border: "none", cursor: "pointer", fontFamily: "inherit", lineHeight: 1.25, maxWidth: "100%" }}
                                   >
                                     {shipHasNumbers && (
-                                      <span style={{ fontSize: 8.5, fontWeight: 700, opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.03em" }}>In shipment</span>
+                                      <span style={{ fontSize: 11.5, fontWeight: 700, opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.03em" }}>In shipment</span>
                                     )}
                                     {shipLabels.map((l) => (
                                       <span key={l} style={{ whiteSpace: "nowrap" }}>{l}</span>
                                     ))}
-                                    <span aria-hidden style={{ fontSize: 8, opacity: 0.7 }}>▼</span>
+                                    <span aria-hidden style={{ fontSize: 11, opacity: 0.7 }}>▼</span>
                                   </button>
                                 )}
                               </div>
@@ -22979,7 +23416,13 @@ function CollectionSpreadsheetPage({
                                     const next = prev.map((r, i) => {
                                       if (i !== rIdx) return r;
                                       const patched: Record<string, string> = { ...r, [COL_ROW_CATEGORY_METAFIELDS]: blob };
-                                      if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) patched[COL_ROW_SHOPIFY_DIRTY] = "1";
+                                      if ((patched[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) {
+                                        patched[COL_ROW_SHOPIFY_DIRTY] = "1";
+                                        // Track it so "Update in Shopify" pushes the category (it only sends edited fields).
+                                        const edited = new Set((patched[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+                                        edited.add(COL_ROW_CATEGORY_METAFIELDS);
+                                        patched[COL_ROW_SHOPIFY_EDITED] = Array.from(edited).join(",");
+                                      }
                                       return patched;
                                     });
                                     persistRows(next, prev, `Edit category metafields on row ${rIdx + 1}`);
@@ -23542,7 +23985,7 @@ function CollectionChipDropdown({
         }}
       >
         <span>{option ? option.label : (emptyLabel ?? "—")}</span>
-        <span style={{ fontSize: 9, opacity: 0.7, lineHeight: 1 }}>▼</span>
+        <span style={{ fontSize: 11, opacity: 0.7, lineHeight: 1 }}>▼</span>
       </button>
       {open && rect && typeof document !== "undefined" && createPortal(
         <div
@@ -23579,7 +24022,7 @@ function CollectionChipDropdown({
                 <button type="button" onClick={() => { onChange(opt.value); setOpen(false); }} style={{ background: opt.bg, color: opt.color, border: "none", borderRadius: 5, padding: "3px 10px", fontSize: 11, fontWeight: 600, cursor: "pointer", flex: 1, textAlign: "left" }}>
                   {opt.label}
                 </button>
-                <button type="button" onClick={() => startEdit(opt)} title="Edit chip" style={{ background: "transparent", border: "1px solid #e5e7eb", borderRadius: 4, padding: "2px 6px", fontSize: 10, color: "#6b7280", cursor: "pointer" }}>Edit</button>
+                <button type="button" onClick={() => startEdit(opt)} title="Edit chip" style={{ background: "transparent", border: "1px solid #e5e7eb", borderRadius: 4, padding: "2px 6px", fontSize: 12, color: "#6b7280", cursor: "pointer" }}>Edit</button>
               </div>
             );
           })}
@@ -23609,7 +24052,1007 @@ function CollectionChipDropdown({
   );
 }
 
-function CollectionShopifyLinkedCell({ productId, status, shopDomain, linkOverride, locked }: { productId: string; status: string; shopDomain?: string | null; linkOverride?: string; locked?: boolean }) {
+// ── Shopify-style full-screen product editor ──────────────────────────────
+// Opened from the "✏️ Edit" button in a row's Name cell. Lays the row's product
+// info out like Shopify's product page (main column + sidebar). "Save" writes
+// to the PORTAL row only (tracked as edits, so "Update in Shopify" then pushes
+// just those fields). A locked row opens read-only with "Unlock to edit".
+const PRODUCT_EDITOR_FIELDS = [
+  "name", "description", "modelPicture", "sku", "barcode", "price", "compareAtPrice", "priceRupees",
+  "productType", "vendor", "tags", "colour", "categories", "seoTitle", "seoDescription",
+  "hsCode", "countryOfOrigin", "templateSuffix", "complementaryProducts", "publishChannels", "publishAt", COL_ROW_CATEGORY_METAFIELDS,
+  // Portal checklist ticks (portal-only, never sent to Shopify).
+  "complProducts", "schedules", "reviews", "swatches", "imageAltText",
+] as const;
+// Shopify-style media gallery for the product editor: first item large (2×2),
+// then square tiles, a "+N" tile when there are more, and a dashed "+" tile that
+// opens the photo manager straight on Dropbox. Drag to reorder; hover-checkbox to
+// select + "Delete files". Works on the same modelPicture value as the sheet.
+function ProductEditorMediaGallery({ value, onChange, readOnly, productInfo, collectionId, rowName }: { value: string; onChange: (next: string) => void; readOnly: boolean; productInfo?: ProductInfo; collectionId?: number; rowName?: string }) {
+  const items = useMemo(() => parseMultiImageValue(value), [value]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [overIdx, setOverIdx] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+  const [manager, setManager] = useState<null | "dropbox" | "manage">(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { setSelected(new Set()); }, [value]);
+  const srcOf = (e: CollectionImageEntry) => e.thumb || (e.key ? `/portal/collection-image/${e.key}` : "");
+  const commit = (next: CollectionImageEntry[]) => { if (!readOnly) onChange(serializeMultiImageValue(next)); };
+  const addEntries = (incoming: CollectionImageEntry[]) => {
+    const { kept, skipped } = dropDuplicateImages(items, incoming);
+    if (skipped) { setNotice(`${skipped} duplicate image${skipped > 1 ? "s" : ""} skipped — already added.`); window.setTimeout(() => setNotice(null), 3500); }
+    if (kept.length) commit([...items, ...kept]);
+  };
+  const addFiles = async (files: FileList | File[] | null | undefined) => {
+    if (readOnly || !files) return;
+    const imgs = Array.from(files).filter((f) => f.type.startsWith("image/"));
+    if (!imgs.length) return;
+    setBusy(true);
+    try {
+      const urls = await Promise.all(imgs.map((f) => compressImageToDataUrl(f)));
+      addEntries(imgs.map((f, i) => ({ thumb: urls[i], filename: f.name || undefined })));
+    } finally { setBusy(false); }
+  };
+  const move = (from: number, to: number) => {
+    if (from === to) return;
+    const next = [...items];
+    const [m] = next.splice(from, 1);
+    next.splice(to, 0, m);
+    commit(next);
+  };
+  const toggle = (i: number) => setSelected((s) => { const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n; });
+  const deleteSelected = () => {
+    if (!selected.size || !window.confirm(`Delete ${selected.size} file${selected.size > 1 ? "s" : ""}?`)) return;
+    commit(items.filter((_, i) => !selected.has(i)));
+  };
+  // Shopify shows the big tile + small tiles, "+N" in the last slot before the
+  // add tile. Show everything once "+N" is clicked.
+  // 6-column grid: big (2×2) + 4 small per row → 8 small slots in two rows.
+  const LIMIT = readOnly ? 9 : 8;
+  const overflow = !showAll && items.length > LIMIT ? items.length - (LIMIT - 1) : 0;
+  const visible = overflow ? items.slice(0, LIMIT - 1) : items;
+  const tile: React.CSSProperties = { position: "relative", aspectRatio: "1 / 1", borderRadius: 10, overflow: "hidden", background: "#fff", border: "1px solid #d4d4d4" };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", minHeight: 26 }}>
+        {selected.size ? (
+          <>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, fontWeight: 600, color: "#303030", cursor: "pointer" }}>
+              <input type="checkbox" checked={selected.size === items.length} onChange={(e) => setSelected(e.target.checked ? new Set(items.map((_, i) => i)) : new Set())} style={{ width: 16, height: 16 }} />
+              {selected.size} file{selected.size > 1 ? "s" : ""} selected
+            </label>
+            <button type="button" onClick={deleteSelected} style={{ background: "transparent", border: "none", color: "#8e1f0b", fontSize: 15, fontWeight: 600, cursor: "pointer" }}>Delete files</button>
+          </>
+        ) : (
+          <span style={{ fontSize: 15, fontWeight: 500, color: "#303030" }}>Media</span>
+        )}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(0, 1fr))", gap: 8 }}>
+        {visible.map((e, i) => {
+          const isSel = selected.has(i);
+          return (
+            <div
+              key={i + (e.key ?? e.thumb.slice(-24))}
+              draggable={!readOnly}
+              onDragStart={() => setDragIdx(i)}
+              onDragOver={(ev) => { if (dragIdx !== null) { ev.preventDefault(); setOverIdx(i); } }}
+              onDragEnd={() => { setDragIdx(null); setOverIdx(null); }}
+              onDrop={(ev) => { ev.preventDefault(); if (dragIdx !== null) move(dragIdx, i); setDragIdx(null); setOverIdx(null); }}
+              className="ke-media-tile"
+              style={{
+                ...tile,
+                gridColumn: i === 0 ? "span 2" : undefined, gridRow: i === 0 ? "span 2" : undefined,
+                border: overIdx === i && dragIdx !== i ? "2px solid #005bd3" : isSel ? "2px solid #303030" : tile.border,
+                cursor: readOnly ? "default" : "grab", opacity: dragIdx === i ? 0.4 : 1,
+              }}
+            >
+              {e.kind === "video"
+                ? <div style={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", background: "#f1f1f1", fontSize: 26 }}>▶</div>
+                : <img src={srcOf(e)} alt={e.alt ?? ""} draggable={false} style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }} />}
+              {!readOnly && (
+                <input type="checkbox" checked={isSel} onChange={() => toggle(i)} onClick={(ev) => ev.stopPropagation()} className="ke-media-check"
+                  style={{ position: "absolute", top: 8, left: 8, width: 18, height: 18, cursor: "pointer", ...(isSel || selected.size ? { opacity: 1 } : {}) }} />
+              )}
+            </div>
+          );
+        })}
+        {overflow > 0 && (
+          <button type="button" onClick={() => setShowAll(true)} title="Show all media"
+            style={{ ...tile, border: "none", cursor: "pointer", background: "#6b6b6b", color: "#fff", fontSize: 20, fontWeight: 600, padding: 0 }}>
+            {items[LIMIT - 1] && items[LIMIT - 1].kind !== "video" && <img src={srcOf(items[LIMIT - 1])} alt="" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "cover", filter: "blur(6px)", opacity: 0.35 }} />}
+            <span style={{ position: "relative" }}>+{overflow}</span>
+          </button>
+        )}
+        {!readOnly && (
+          <button type="button" onClick={() => setManager("dropbox")} title="Add media (Dropbox, upload, product info)"
+            onDragOver={(ev) => { if (dragIdx === null) ev.preventDefault(); }}
+            onDrop={(ev) => { if (dragIdx === null) { ev.preventDefault(); void addFiles(ev.dataTransfer.files); } }}
+            style={{ ...tile, border: "1px dashed #8a8a8a", background: "#f7f7f7", cursor: "pointer", fontSize: 24, color: "#303030", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, ...(items.length === 0 ? { gridColumn: "span 6", aspectRatio: "auto", minHeight: 150 } : {}) }}>
+            {busy ? "…" : "+"}
+          </button>
+        )}
+      </div>
+      {notice && <span style={{ fontSize: 14, color: "#8a4b00" }}>{notice}</span>}
+      {!readOnly && items.length > 0 && (
+        <button type="button" onClick={() => setManager("manage")} style={{ alignSelf: "flex-start", background: "transparent", border: "none", color: "#005bd3", fontSize: 14, cursor: "pointer", padding: 0 }}>Edit alt text &amp; more options</button>
+      )}
+      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => { void addFiles(e.target.files); e.target.value = ""; }} />
+      <style>{`.ke-media-tile .ke-media-check{opacity:0;transition:opacity .12s}.ke-media-tile:hover .ke-media-check{opacity:1}`}</style>
+      {manager && (
+        <CollectionImageManagerModal
+          images={items}
+          busy={busy}
+          productInfo={productInfo}
+          collectionId={collectionId}
+          rowName={rowName}
+          onClose={() => setManager(null)}
+          onAddFiles={addFiles}
+          onCommit={commit}
+          onAddEntries={addEntries}
+          dupNotice={notice}
+          onPickFile={() => fileRef.current?.click()}
+          fileRef={fileRef}
+          startWithDropbox={manager === "dropbox"}
+        />
+      )}
+    </div>
+  );
+}
+
+// Shopify-style rich-text editor (toolbar: paragraph/heading, B I U, text
+// colour, alignment, link, image, lists, outdent/indent, clear formatting and a
+// </> HTML view). contentEditable + execCommand, like the description popup.
+function ProductEditorRichText({ html, readOnly, onChange, resetKey, collectionId }: { html: string; readOnly: boolean; onChange: (html: string) => void; resetKey: string; collectionId?: number }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [htmlMode, setHtmlMode] = useState(false);
+  const [block, setBlock] = useState("p");
+  // Image / video uploads go to Shopify Files (or the portal if Shopify refuses)
+  // and are inserted at the caret, which we remember while the file dialog is open.
+  const savedRange = useRef<Range | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [mediaMenu, setMediaMenu] = useState<null | "image" | "video">(null);
+  const saveRange = () => {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount && ref.current?.contains(sel.anchorNode)) savedRange.current = sel.getRangeAt(0).cloneRange();
+  };
+  const insertHtmlAtCaret = (frag: string) => {
+    if (readOnly || !ref.current) return;
+    ref.current.focus();
+    const sel = window.getSelection();
+    if (savedRange.current && sel) { sel.removeAllRanges(); sel.addRange(savedRange.current); }
+    else if (sel) { const r = document.createRange(); r.selectNodeContents(ref.current); r.collapse(false); sel.removeAllRanges(); sel.addRange(r); }
+    document.execCommand("insertHTML", false, frag);
+    savedRange.current = null;
+    onChange(ref.current.innerHTML);
+  };
+  const escAttr = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const uploadMedia = async (file: File) => {
+    const isVideo = file.type.startsWith("video/");
+    setUploading(isVideo ? "Uploading video to Shopify… (can take a minute)" : "Uploading image to Shopify…");
+    try {
+      const fd = new FormData();
+      fd.set("file", file);
+      if (collectionId != null) fd.set("collectionId", String(collectionId));
+      const res = await fetch("/api/description-media-upload", { method: "POST", body: fd });
+      const json = await res.json() as { ok?: boolean; url?: string; kind?: string; error?: string };
+      if (!json.ok || !json.url) { window.alert(json.error || "Upload failed."); return; }
+      const alt = escAttr(file.name.replace(/\.[a-z0-9]+$/i, ""));
+      insertHtmlAtCaret(json.kind === "video"
+        ? `<p><video controls playsinline src="${escAttr(json.url)}" style="max-width:100%"></video></p>`
+        : `<p><img src="${escAttr(json.url)}" alt="${alt}" style="max-width:100%"></p>`);
+    } catch { window.alert("Upload failed. Try again."); }
+    finally { setUploading(null); }
+  };
+  const insertVideoLink = () => {
+    const u = window.prompt("YouTube or Vimeo link:", "https://")?.trim();
+    if (!u) return;
+    const yt = u.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+    const vm = u.match(/vimeo\.com\/(?:video\/)?(\d+)/);
+    const src = yt ? `https://www.youtube.com/embed/${yt[1]}` : vm ? `https://player.vimeo.com/video/${vm[1]}` : "";
+    if (!src) { window.alert("That doesn't look like a YouTube or Vimeo link."); return; }
+    insertHtmlAtCaret(`<p><iframe width="560" height="315" src="${src}" frameborder="0" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen></iframe></p>`);
+  };
+  const insertTable = () => {
+    const spec = window.prompt("Table size (rows x columns):", "3 x 3")?.trim();
+    if (!spec) return;
+    const m = spec.match(/(\d+)\s*[x×*,]\s*(\d+)/i);
+    const r = Math.min(20, Math.max(1, Number(m?.[1] ?? 3))), c = Math.min(10, Math.max(1, Number(m?.[2] ?? 3)));
+    const cell = '<td style="border:1px solid #d4d4d4;padding:6px 8px">&nbsp;</td>';
+    const rowsHtml = Array.from({ length: r }, () => `<tr>${cell.repeat(c)}</tr>`).join("");
+    insertHtmlAtCaret(`<table style="border-collapse:collapse;width:100%"><tbody>${rowsHtml}</tbody></table><p><br></p>`);
+  };
+  useEffect(() => { if (ref.current && ref.current.innerHTML !== html) ref.current.innerHTML = html || ""; /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [resetKey, htmlMode]);
+  const emit = () => onChange(ref.current?.innerHTML ?? "");
+  const exec = (cmd: string, arg?: string) => { if (readOnly) return; ref.current?.focus(); document.execCommand(cmd, false, arg); emit(); };
+  const syncBlock = () => {
+    const v = String(document.queryCommandValue("formatBlock") || "p").toLowerCase().replace(/[<>]/g, "");
+    setBlock(["h1", "h2", "h3", "h4", "h5", "h6", "blockquote"].includes(v) ? v : "p");
+  };
+  const ico: React.CSSProperties = { minWidth: 30, height: 30, border: "none", background: "transparent", borderRadius: 6, cursor: readOnly ? "default" : "pointer", fontSize: 16, color: "#303030", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 6px", fontFamily: "inherit" };
+  const sep = <span style={{ width: 1, height: 20, background: "#e3e3e3", margin: "0 4px" }} />;
+  const B = ({ t, children, onClick, active }: { t: string; children: React.ReactNode; onClick: () => void; active?: boolean }) => (
+    <button type="button" title={t} disabled={readOnly} onMouseDown={(e) => e.preventDefault()} onClick={onClick} style={{ ...ico, background: active ? "#e3e3e3" : "transparent" }}>{children}</button>
+  );
+  return (
+    <div style={{ border: "1px solid #8a8a8a", borderRadius: 12, overflow: "hidden", background: readOnly ? "#f7f7f7" : "#fff" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 2, padding: "5px 8px", borderBottom: "1px solid #e3e3e3", background: "#fff" }}>
+        <select value={block} disabled={readOnly || htmlMode} onChange={(e) => { setBlock(e.target.value); exec("formatBlock", e.target.value === "p" ? "<p>" : `<${e.target.value}>`); }}
+          title="Text style" style={{ height: 30, border: "none", background: "transparent", fontSize: 15, fontWeight: 500, color: "#303030", fontFamily: "inherit", cursor: "pointer", padding: "0 4px" }}>
+          <option value="p">Paragraph</option>
+          <option value="h1">Heading 1</option><option value="h2">Heading 2</option><option value="h3">Heading 3</option>
+          <option value="h4">Heading 4</option><option value="h5">Heading 5</option><option value="h6">Heading 6</option>
+          <option value="blockquote">Blockquote</option>
+        </select>
+        {sep}
+        {!htmlMode && <>
+          <B t="Bold" onClick={() => exec("bold")}><b>B</b></B>
+          <B t="Italic" onClick={() => exec("italic")}><i style={{ fontFamily: "Georgia, serif" }}>I</i></B>
+          <B t="Underline" onClick={() => exec("underline")}><u>U</u></B>
+          <label title="Text colour" style={{ ...ico, position: "relative" }}>
+            <span style={{ textDecoration: "underline", textDecorationThickness: 3, textUnderlineOffset: 2 }}>A</span><span style={{ fontSize: 11, marginLeft: 2 }}>▾</span>
+            <input type="color" disabled={readOnly} onChange={(e) => exec("foreColor", e.target.value)} style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer" }} />
+          </label>
+          {sep}
+          <select disabled={readOnly} defaultValue="" onChange={(e) => { if (e.target.value) exec(e.target.value); e.target.value = ""; }} title="Alignment"
+            style={{ height: 30, border: "none", background: "transparent", fontSize: 15, color: "#303030", cursor: "pointer", fontFamily: "inherit" }}>
+            <option value="" disabled>≡</option>
+            <option value="justifyLeft">Align left</option><option value="justifyCenter">Align centre</option>
+            <option value="justifyRight">Align right</option><option value="justifyFull">Justify</option>
+          </select>
+          {sep}
+          <B t="Insert link" onClick={() => { const u = window.prompt("Link URL:", "https://")?.trim(); if (u) exec("createLink", u); }}>🔗</B>
+          <span style={{ position: "relative", display: "inline-flex" }}>
+            <B t="Insert image" onClick={() => { saveRange(); setMediaMenu(mediaMenu === "image" ? null : "image"); }}>🖼</B>
+            <B t="Insert video" onClick={() => { saveRange(); setMediaMenu(mediaMenu === "video" ? null : "video"); }}>▶</B>
+            {mediaMenu && (
+              <span style={{ position: "absolute", top: 34, left: 0, zIndex: 5, background: "#fff", border: "1px solid #d4d4d4", borderRadius: 10, boxShadow: "0 8px 20px rgba(0,0,0,0.12)", padding: 6, display: "flex", flexDirection: "column", minWidth: 210 }}>
+                <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { const k = mediaMenu; setMediaMenu(null); if (fileRef.current) { fileRef.current.accept = k === "video" ? "video/*" : "image/*"; fileRef.current.click(); } }}
+                  style={{ textAlign: "left", background: "transparent", border: "none", padding: "8px 10px", fontSize: 15, cursor: "pointer", borderRadius: 6 }}>⬆ Upload {mediaMenu === "video" ? "video" : "image"} from computer</button>
+                {mediaMenu === "image" ? (
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { setMediaMenu(null); const u = window.prompt("Image URL:", "https://")?.trim(); if (u) insertHtmlAtCaret(`<p><img src="${escAttr(u)}" alt="" style="max-width:100%"></p>`); }}
+                    style={{ textAlign: "left", background: "transparent", border: "none", padding: "8px 10px", fontSize: 15, cursor: "pointer", borderRadius: 6 }}>🔗 Image from URL</button>
+                ) : (
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => { setMediaMenu(null); insertVideoLink(); }}
+                    style={{ textAlign: "left", background: "transparent", border: "none", padding: "8px 10px", fontSize: 15, cursor: "pointer", borderRadius: 6 }}>🔗 YouTube / Vimeo link</button>
+                )}
+              </span>
+            )}
+          </span>
+          <B t="Insert table" onClick={() => { saveRange(); insertTable(); }}>▦</B>
+          {sep}
+          <B t="Bulleted list" onClick={() => exec("insertUnorderedList")}>•≡</B>
+          <B t="Numbered list" onClick={() => exec("insertOrderedList")}>1≡</B>
+          <B t="Outdent" onClick={() => exec("outdent")}>⇤</B>
+          <B t="Indent" onClick={() => exec("indent")}>⇥</B>
+          {sep}
+          <B t="Clear formatting" onClick={() => exec("removeFormat")}>⊘</B>
+        </>}
+        <span style={{ marginLeft: "auto" }} />
+        <B t={htmlMode ? "Show formatted text" : "Show HTML"} active={htmlMode} onClick={() => setHtmlMode((m) => !m)}>&lt;/&gt;</B>
+      </div>
+      <input ref={fileRef} type="file" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadMedia(f); }} />
+      {uploading && <div style={{ padding: "6px 14px", fontSize: 14, color: "#1e3a5f", background: "#eef6ff", borderBottom: "1px solid #cfe0f5" }}>⏳ {uploading}</div>}
+      {htmlMode ? (
+        <textarea value={html} readOnly={readOnly} onChange={(e) => onChange(e.target.value)}
+          style={{ display: "block", width: "100%", minHeight: 260, border: "none", outline: "none", resize: "vertical", padding: "12px 14px", fontFamily: "ui-monospace, Menlo, monospace", fontSize: 13.5, lineHeight: 1.5, color: "#303030", background: "transparent", boxSizing: "border-box" }} />
+      ) : (
+        <div ref={ref} contentEditable={!readOnly} suppressContentEditableWarning
+          onInput={emit} onKeyUp={() => { syncBlock(); saveRange(); }} onMouseUp={() => { syncBlock(); saveRange(); }}
+          className="ke-rte"
+          style={{ minHeight: 260, maxHeight: 480, overflowY: "auto", padding: "12px 16px", fontSize: 16, lineHeight: 1.55, color: "#303030", outline: "none", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" }} />
+      )}
+      <style>{`.ke-rte a{color:#005bd3}.ke-rte p{margin:0 0 0.6em}.ke-rte ul,.ke-rte ol{margin:0 0 0.6em;padding-left:1.6em}.ke-rte img,.ke-rte video,.ke-rte iframe{max-width:100%}.ke-rte table{border-collapse:collapse;width:100%;margin:0 0 .6em}.ke-rte td,.ke-rte th{border:1px solid #d4d4d4;padding:6px 8px}`}</style>
+    </div>
+  );
+}
+
+// Pick Shopify products (complementary products). Value = JSON [{id,title}].
+function ProductEditorProductPicker({ value, onChange, readOnly, excludeId, suggestStyle, suggestDescription }: { value: string; onChange: (v: string) => void; readOnly: boolean; excludeId?: string; suggestStyle?: string; suggestDescription?: string }) {
+  const list = useMemo(() => { try { const a = JSON.parse(value || "[]"); return Array.isArray(a) ? (a as Array<{ id: string; title: string }>) : []; } catch { return []; } }, [value]);
+  const [q, setQ] = useState("");
+  const fetcher = useFetcher<{ products?: Array<{ id: string; title: string; thumbnail?: string }> }>();
+  useEffect(() => {
+    const t = q.trim();
+    if (t.length < 2) return;
+    const h = window.setTimeout(() => fetcher.load(`/api/collection-duplicate-search?q=${encodeURIComponent(t)}&limit=10`), 250);
+    return () => window.clearTimeout(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q]);
+  const save = (next: Array<{ id: string; title: string }>) => onChange(next.length ? JSON.stringify(next) : "");
+  // ✨ Auto-pick: same style in other ACTIVE in-stock prints + products /
+  // collections linked in the description. Runs once by itself when the list
+  // is empty and the product is editable; the result is only a draft until Save.
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestNote, setSuggestNote] = useState<string | null>(null);
+  const autoRan = useRef(false);
+  const autoPick = async () => {
+    setSuggesting(true); setSuggestNote(null);
+    try {
+      const r = await fetch("/api/complementary-suggest", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ productId: excludeId, style: suggestStyle, description: suggestDescription }) });
+      const j = await r.json() as { ok?: boolean; products?: Array<{ id: string; title: string; why: string }> };
+      const fresh = (j.products ?? []).filter((p) => !list.some((x) => x.id === p.id));
+      if (fresh.length) { save([...list, ...fresh.map((p) => ({ id: p.id, title: p.title }))]); setSuggestNote(`Added ${fresh.length}: ${fresh.map((p) => `${p.title} (${p.why})`).join("; ")}`); }
+      else setSuggestNote("No active, in-stock matches found.");
+    } catch { setSuggestNote("Couldn't auto-pick — try again."); }
+    finally { setSuggesting(false); }
+  };
+  useEffect(() => {
+    if (readOnly || autoRan.current || list.length) return;
+    autoRan.current = true;
+    void autoPick();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly]);
+  const results = (fetcher.data?.products ?? []).filter((p) => p.id && p.id !== excludeId && !list.some((x) => x.id === p.id));
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {list.length ? list.map((p) => (
+          <span key={p.id} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "#f1f1f1", border: "1px solid #e3e3e3", borderRadius: 8, padding: "3px 8px", fontSize: 14.5, color: "#303030" }}>
+            {p.title || p.id.replace(/\D/g, "")}
+            {!readOnly && <button type="button" onClick={() => save(list.filter((x) => x.id !== p.id))} title="Remove" style={{ border: "none", background: "transparent", cursor: "pointer", color: "#616161", fontSize: 15, padding: 0 }}>×</button>}
+          </span>
+        )) : <span style={{ fontSize: 14, color: "#616161" }}>None yet</span>}
+      </div>
+      {!readOnly && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" onClick={() => void autoPick()} disabled={suggesting}
+            style={{ background: "#111827", color: "#fff", border: "none", borderRadius: 8, padding: "6px 12px", fontSize: 14, fontWeight: 700, cursor: suggesting ? "wait" : "pointer" }}>{suggesting ? "Picking…" : "✨ Auto-pick"}</button>
+          {suggestNote && <span style={{ fontSize: 13.5, color: "#616161" }}>{suggestNote}</span>}
+        </div>
+      )}
+      {!readOnly && (
+        <div style={{ position: "relative" }}>
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search products to add…"
+            style={{ border: "1px solid #8a8a8a", borderRadius: 8, padding: "7px 11px", fontSize: 15, width: "100%", boxSizing: "border-box", fontFamily: "inherit" }} />
+          {q.trim().length >= 2 && (
+            <div style={{ position: "absolute", top: "100%", left: 0, right: 0, zIndex: 5, background: "#fff", border: "1px solid #d4d4d4", borderRadius: 8, marginTop: 4, boxShadow: "0 8px 20px rgba(0,0,0,0.12)", maxHeight: 260, overflowY: "auto" }}>
+              {fetcher.state !== "idle" && <div style={{ padding: "8px 11px", fontSize: 14, color: "#616161" }}>Searching…</div>}
+              {fetcher.state === "idle" && !results.length && <div style={{ padding: "8px 11px", fontSize: 14, color: "#616161" }}>No products found</div>}
+              {results.map((p) => (
+                <button key={p.id} type="button" onClick={() => { save([...list, { id: p.id, title: p.title }]); setQ(""); }}
+                  style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", background: "transparent", border: "none", padding: "6px 10px", cursor: "pointer", fontSize: 14.5, color: "#303030" }}>
+                  {p.thumbnail ? <img src={p.thumbnail} alt="" style={{ width: 30, height: 30, objectFit: "cover", borderRadius: 4 }} /> : <span style={{ width: 30, height: 30, background: "#f1f1f1", borderRadius: 4 }} />}
+                  {p.title}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ISO timestamp → value for <input type="datetime-local"> in the viewer's time zone.
+function isoToLocalInput(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// ── Colours & Prints list (opened with ?colourprints=1) ────────────────────
+// Karma East names → plain words for alt text/SEO ("Ganache" → "chocolate
+// brown", "Nila" → "white base with a dense blue folk floral print"). New names
+// are added automatically from the product editor as "Needs checking" and Jani
+// is notified; anyone can edit, approve, delete or add.
+type ColourPrintEntryClient = { name: string; kind: "colour" | "print"; description: string; status: "pending" | "approved"; source: "auto" | "manual"; createdAt: string; productName?: string; imageUrl?: string; approvedBy?: string };
+function ColourPrintsModal() {
+  const [sp, setSp] = useSearchParams();
+  const open = sp.get("colourprints") === "1";
+  const [entries, setEntries] = useState<ColourPrintEntryClient[] | null>(null);
+  const [filter, setFilter] = useState<"all" | "pending" | "colour" | "print">("all");
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [newRow, setNewRow] = useState({ name: "", kind: "print", description: "" });
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const load = () => fetch("/api/colour-print").then((r) => r.json()).then((j) => setEntries(j.entries ?? [])).catch(() => setEntries([]));
+  useEffect(() => { if (open) { setEntries(null); void load(); } }, [open]);
+  const post = async (body: Record<string, string>) => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/colour-print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const j = await r.json() as { ok?: boolean; entries?: ColourPrintEntryClient[]; error?: string };
+      if (!j.ok) window.alert(j.error || "Couldn't save."); else if (j.entries) setEntries(j.entries);
+    } finally { setBusy(false); }
+  };
+  const close = () => { const n = new URLSearchParams(sp); n.delete("colourprints"); setSp(n, { replace: true }); };
+  if (!open || typeof document === "undefined") return null;
+  const list = (entries ?? [])
+    .filter((e) => filter === "all" || (filter === "pending" ? e.status === "pending" : e.kind === filter))
+    .filter((e) => !q.trim() || `${e.name} ${e.description} ${e.productName ?? ""}`.toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a, b) => (a.status === b.status ? a.name.localeCompare(b.name) : a.status === "pending" ? -1 : 1));
+  const pendingCount = (entries ?? []).filter((e) => e.status === "pending").length;
+  const inp: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 7, padding: "6px 9px", fontSize: 14.5, fontFamily: "inherit", width: "100%", boxSizing: "border-box" };
+  return createPortal(
+    <div className="ke-text-font" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+      style={{ position: "fixed", inset: 0, zIndex: 1450, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "3vh 2vw" }}>
+      <div style={{ width: "min(1100px, 96vw)", maxHeight: "92vh", background: "#fff", borderRadius: 14, display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 24px 70px rgba(0,0,0,0.35)" }}>
+        <div style={{ padding: "14px 20px", borderBottom: "1px solid #e5e7eb", display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ fontSize: 19, fontWeight: 800, flex: 1 }}>🎨 Colours &amp; Prints {pendingCount > 0 && <span style={{ fontSize: 13, fontWeight: 700, background: "#fef3c7", color: "#92400e", borderRadius: 999, padding: "2px 10px", marginLeft: 8 }}>{pendingCount} need checking</span>}</div>
+          <button type="button" onClick={close} style={{ border: "none", background: "transparent", fontSize: 24, color: "#6b7280", cursor: "pointer", lineHeight: 1 }}>×</button>
+        </div>
+        <div style={{ padding: "10px 20px", fontSize: 14, color: "#475569", background: "#f8fafc", borderBottom: "1px solid #eef2f7" }}>
+          Our colour &amp; print names in plain words, used for alt text and SEO (e.g. <b>Ganache</b> → “chocolate brown”). New names are added automatically when a product is opened in ✏️ Edit and marked <b>Needs checking</b> — please check the wording and press Approve.
+        </div>
+        <div style={{ padding: "10px 20px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", borderBottom: "1px solid #eef2f7" }}>
+          {(["all", "pending", "colour", "print"] as const).map((f) => (
+            <button key={f} type="button" onClick={() => setFilter(f)} style={{ padding: "5px 12px", borderRadius: 999, border: "1px solid #cbd5e1", background: filter === f ? "#0f766e" : "#fff", color: filter === f ? "#fff" : "#334155", fontSize: 13.5, fontWeight: 700, cursor: "pointer" }}>
+              {f === "all" ? "All" : f === "pending" ? "Needs checking" : f === "colour" ? "Colours" : "Prints"}
+            </button>
+          ))}
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search…" style={{ ...inp, width: 220, marginLeft: "auto" }} />
+        </div>
+        <div style={{ flex: 1, overflowY: "auto", padding: "4px 20px 12px" }}>
+          {entries === null ? <div style={{ padding: 20, color: "#6b7280" }}>Loading…</div> : (
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14.5 }}>
+              <thead><tr style={{ textAlign: "left", color: "#64748b", fontSize: 13 }}>
+                <th style={{ padding: "8px 6px", width: 60 }}></th><th style={{ padding: "8px 6px", width: 170 }}>Name</th><th style={{ padding: "8px 6px", width: 110 }}>Type</th><th style={{ padding: "8px 6px" }}>Plain description</th><th style={{ padding: "8px 6px", width: 190 }}>Status</th><th style={{ width: 40 }}></th>
+              </tr></thead>
+              <tbody>
+                {list.map((e) => {
+                  const key = e.name.toLowerCase();
+                  const draft = edits[key] ?? e.description;
+                  return (
+                    <tr key={key} style={{ borderTop: "1px solid #f1f5f9", background: e.status === "pending" ? "#fffbeb" : undefined }}>
+                      <td style={{ padding: 6 }}>{e.imageUrl ? <img src={e.imageUrl} alt="" style={{ width: 46, height: 46, objectFit: "cover", borderRadius: 6 }} /> : null}</td>
+                      <td style={{ padding: 6, fontWeight: 700 }}>{e.name}{e.productName && <div style={{ fontSize: 12, color: "#94a3b8", fontWeight: 500 }}>{e.productName}</div>}</td>
+                      <td style={{ padding: 6 }}>
+                        <select value={e.kind} disabled={busy} onChange={(ev) => void post({ intent: "update", name: e.name, kind: ev.target.value })} style={{ ...inp, padding: "5px 6px" }}>
+                          <option value="colour">Colour</option><option value="print">Print</option>
+                        </select>
+                      </td>
+                      <td style={{ padding: 6 }}>
+                        <input value={draft} onChange={(ev) => setEdits((m) => ({ ...m, [key]: ev.target.value }))}
+                          onBlur={() => { if (draft.trim() !== e.description) void post({ intent: "update", name: e.name, description: draft }); }} style={inp} />
+                      </td>
+                      <td style={{ padding: 6 }}>
+                        {e.status === "pending"
+                          ? <button type="button" disabled={busy} onClick={() => void post({ intent: "approve", name: e.name })} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "6px 12px", fontSize: 13.5, fontWeight: 700, cursor: "pointer" }}>✓ Approve</button>
+                          : <span style={{ fontSize: 13, color: "#15803d", fontWeight: 700 }}>✓ Approved{e.approvedBy ? ` · ${e.approvedBy}` : ""}</span>}
+                        {e.source === "auto" && <div style={{ fontSize: 12, color: "#94a3b8" }}>added automatically</div>}
+                      </td>
+                      <td style={{ padding: 6 }}><button type="button" title="Delete" disabled={busy} onClick={() => { if (window.confirm(`Delete "${e.name}"?`)) void post({ intent: "delete", name: e.name }); }} style={{ border: "none", background: "transparent", color: "#b91c1c", fontSize: 17, cursor: "pointer" }}>🗑</button></td>
+                    </tr>
+                  );
+                })}
+                {!list.length && <tr><td colSpan={6} style={{ padding: 20, color: "#6b7280" }}>Nothing here yet.</td></tr>}
+              </tbody>
+            </table>
+          )}
+        </div>
+        <div style={{ padding: "12px 20px", borderTop: "1px solid #e5e7eb", display: "grid", gridTemplateColumns: "170px 120px 1fr auto", gap: 8, alignItems: "center", background: "#f8fafc" }}>
+          <input value={newRow.name} onChange={(e) => setNewRow((r) => ({ ...r, name: e.target.value }))} placeholder="Name (e.g. Ganache)" style={inp} />
+          <select value={newRow.kind} onChange={(e) => setNewRow((r) => ({ ...r, kind: e.target.value }))} style={inp}><option value="colour">Colour</option><option value="print">Print</option></select>
+          <input value={newRow.description} onChange={(e) => setNewRow((r) => ({ ...r, description: e.target.value }))} placeholder="Plain description (e.g. chocolate brown)" style={inp} />
+          <button type="button" disabled={busy || !newRow.name.trim()} onClick={() => { void post({ intent: "add", ...newRow }).then(() => setNewRow({ name: "", kind: newRow.kind, description: "" })); }}
+            style={{ background: "#111827", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>+ Add</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function ProductEditorModal({
+  row, locked, linked, unlocking, onUnlock, onSave, onClose, productInfo, collectionId, shopDomain, costCurrency, inrPerAud, thbPerAud, templateSuffixes,
+}: {
+  row: Record<string, string>;
+  locked: boolean;
+  linked: boolean;
+  unlocking: boolean;
+  onUnlock: () => void;
+  onSave: (fields: Record<string, string>) => void;
+  onClose: () => void;
+  productInfo?: ProductInfo;
+  collectionId?: number;
+  shopDomain?: string | null;
+  costCurrency?: "INR" | "THB";
+  inrPerAud?: number | null;
+  thbPerAud?: number | null;
+  templateSuffixes?: string[];
+}) {
+  const pick = (r: Record<string, string>) => {
+    const d: Record<string, string> = {};
+    for (const k of PRODUCT_EDITOR_FIELDS) d[k] = String(r[k] ?? "");
+    return d;
+  };
+  const [draft, setDraft] = useState<Record<string, string>>(() => pick(row));
+  // Re-seed from the row when it gets unlocked (unlock pulls Shopify's latest).
+  useEffect(() => { setDraft(pick(row)); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
+  // Cost per item is shown/edited in A$ (like Shopify). It's stored as the
+  // production price (₹ / ฿) and converted with the same FX rate + buffer the
+  // sheet's "Unit A$" column uses, so both always agree.
+  const isThb = costCurrency === "THB";
+  const fxDiv = isThb
+    ? (thbPerAud && thbPerAud > FX_BAHT_BUFFER ? thbPerAud - FX_BAHT_BUFFER : null)
+    : (inrPerAud && inrPerAud > FX_RUPEE_BUFFER ? inrPerAud - FX_RUPEE_BUFFER : null);
+  const audFromLocal = (local: string) => { const n = Number(local) || 0; return fxDiv && n > 0 ? (Math.round((n / fxDiv) * 100) / 100).toFixed(2) : ""; };
+  const [costAudText, setCostAudText] = useState(() => audFromLocal(String(row.priceRupees ?? "")));
+  useEffect(() => { setCostAudText(audFromLocal(String(row.priceRupees ?? ""))); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [locked]);
+  const readOnly = locked && linked;
+  const set = (k: string, v: string) => {
+    if (readOnly) return;
+    setDraft((d) => {
+      const next = { ...d, [k]: v };
+      // 2+ complementary products = done → tick the checklist automatically.
+      if (k === "complementaryProducts") {
+        let n = 0;
+        try { const a = JSON.parse(v || "[]"); n = Array.isArray(a) ? a.length : 0; } catch { n = 0; }
+        next.complProducts = n >= 2 ? "1" : "";
+      }
+      return next;
+    });
+  };
+  const setTick = (k: string, on: boolean) => setDraft((d) => ({ ...d, [k]: on ? "1" : "" }));
+  const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
+  const dirty = changed.length > 0;
+  const close = () => { if (dirty && !window.confirm("Discard your unsaved changes?")) return; onClose(); };
+  const save = () => {
+    const fields: Record<string, string> = {};
+    for (const k of changed) fields[k] = draft[k];
+    if (Object.keys(fields).length) onSave(fields);
+    onClose();
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
+
+  // Variants: one line per size in the SKU / barcode cells.
+  const orderedSizes = COLLECTION_SIZE_COLUMN_LABELS.filter(([id]) => (Number(row[id]) || 0) > 0).map(([id, label]) => ({ label, qty: Number(row[id]) || 0 }));
+  const skuLines = (draft.sku ?? "").split(/\r?\n/);
+  const bcLines = (draft.barcode ?? "").split(/\r?\n/);
+  const variantCount = Math.max(skuLines.filter(Boolean).length, bcLines.filter(Boolean).length, Number(row.freeSize) > 0 ? 1 : orderedSizes.length, 1);
+  const sizeLabelFor = (i: number): string => {
+    if (Number(row.freeSize) > 0) return "Free Size";
+    const sku = (skuLines[i] ?? "").toUpperCase();
+    const bySfx = [...COLLECTION_SIZE_COLUMN_LABELS].map(([, l]) => l).sort((a, b) => collectionSizeSfx(b).length - collectionSizeSfx(a).length)
+      .find((l) => sku && sku.endsWith(collectionSizeSfx(l).toUpperCase()) && /\d$/.test(sku.slice(0, sku.length - collectionSizeSfx(l).length)));
+    return bySfx ?? orderedSizes[i]?.label ?? `Variant ${i + 1}`;
+  };
+  const qtyFor = (label: string) => (label === "Free Size" ? Number(row.freeSize) || 0 : (orderedSizes.find((s) => s.label === label)?.qty ?? 0));
+  const setLine = (k: "sku" | "barcode", i: number, v: string) => {
+    const lines = (draft[k] ?? "").split(/\r?\n/);
+    while (lines.length < variantCount) lines.push("");
+    lines[i] = v;
+    set(k, lines.join("\n").replace(/\n+$/, ""));
+  };
+
+  // Colour / print name (the words after the style, e.g. "Nila") → make sure it
+  // is on the Colours & Prints list (auto-added + Jani notified if new).
+  const [cpEntry, setCpEntry] = useState<null | { name: string; kind: string; description: string; status: string }>(null);
+  useEffect(() => {
+    const nm = (row.name ?? "").trim();
+    const words = nm.split(/\s+/);
+    const tagStyle = (row.tags ?? "").split(",").map((t) => t.trim()).filter((t) => t.split(/\s+/).length >= 2 && nm.toLowerCase().startsWith(t.toLowerCase() + " "))
+      .sort((a, b) => b.length - a.length)[0];
+    const printName = tagStyle ? nm.slice(tagStyle.length).trim() : (words.length > 2 ? words[words.length - 1] : "");
+    if (!printName) return;
+    const firstImg = (() => { try { const a = JSON.parse(row.modelPicture || "[]"); const x = Array.isArray(a) ? a[0] : null; return typeof x === "string" ? x : String(x?.thumb ?? ""); } catch { return ""; } })();
+    let alive = true;
+    fetch("/api/colour-print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ intent: "ensure", name: printName, productName: nm, imageUrl: firstImg, description: row.description ?? "" }) })
+      .then((r) => r.json()).then((j) => { if (alive && j?.entry) setCpEntry(j.entry); }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // ✨ Auto alt text: when the product is editable, fill every photo that has
+  // no alt text (Kat's rules: SEO file name + description, plain colours,
+  // 100% cotton, features) — on open and whenever photos are added.
+  const [altBusyCount, setAltBusyCount] = useState(0);
+  const [altKick, setAltKick] = useState(0);
+  const altRunning = useRef(false);
+  const altTriedIds = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (readOnly || altRunning.current) return;
+    const idOf = (e: CollectionImageEntry) => e.src ?? e.key ?? e.thumb.slice(-48);
+    const todo = parseMultiImageValue(draft.modelPicture ?? "").filter((e) => e.kind !== "video" && !(e.alt ?? "").trim() && !altTriedIds.current.has(idOf(e)));
+    if (!todo.length) { setAltBusyCount(0); return; }
+    altRunning.current = true;
+    setAltBusyCount(todo.length);
+    const target = todo[0];
+    altTriedIds.current.add(idOf(target));
+    void (async () => {
+      try {
+        const dataUrl = await collectionImageToDataUrl(target);
+        if (!dataUrl) return;
+        let fabric = "";
+        try { const cat = JSON.parse(draft[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; fabric = (cat?.metafields ?? []).filter((m) => m.key === "fabric").flatMap((m) => m.names ?? []).join(", "); } catch { /* none */ }
+        const fd = new FormData();
+        fd.set("image", dataUrl);
+        fd.set("productName", draft.name ?? "");
+        fd.set("description", draft.description ?? "");
+        fd.set("productType", draft.productType ?? "");
+        fd.set("fabric", fabric);
+        fd.set("fileName", target.filename || (/^https?:/.test(target.thumb) ? target.thumb : ""));
+        const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
+        const json = await res.json() as { ok?: boolean; text?: string };
+        const text = (json.ok && json.text ? json.text : "").trim();
+        if (!text) return;
+        setDraft((d) => {
+          const list = parseMultiImageValue(d.modelPicture ?? "");
+          const k = list.findIndex((e) => idOf(e) === idOf(target) && !(e.alt ?? "").trim());
+          if (k < 0) return d;
+          list[k] = { ...list[k], alt: text };
+          const next: Record<string, string> = { ...d, modelPicture: serializeMultiImageValue(list) };
+          if (list.every((e) => e.kind === "video" || (e.alt ?? "").trim())) next.imageAltText = "1";
+          return next;
+        });
+      } catch { /* skip this photo */ }
+      finally { altRunning.current = false; setAltBusyCount((n) => Math.max(0, n - 1)); setAltKick((n) => n + 1); }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [readOnly, draft.modelPicture, altKick]);
+  const [pubs, setPubs] = useState<null | { ok: boolean; list: Array<{ id: string; name: string }> }>(null);
+  // Judge.me stats + the style tag Judge.me groups on (e.g. "Frankie Dress" for
+  // "Frankie Dress Nila") — the tag-based product group shares reviews per style.
+  const [jm, setJm] = useState<null | { ok: boolean; error?: string; reviews?: number; rating?: number | null }>(null);
+  const handle = row[COL_ROW_SHOPIFY_HANDLE] ?? "";
+  useEffect(() => {
+    if (!linked || !handle) { setJm({ ok: false, error: "no_handle" }); return; }
+    let alive = true;
+    fetch(`/api/judgeme-product?handle=${encodeURIComponent(handle)}`).then((r) => r.json()).then((j) => { if (alive) setJm(j); }).catch(() => { if (alive) setJm({ ok: false, error: "failed" }); });
+    return () => { alive = false; };
+  }, [linked, handle]);
+  const nameWords = (draft.name ?? "").trim().split(/\s+/);
+  const styleGuess = nameWords.length > 2 ? nameWords.slice(0, -1).join(" ") : nameWords.join(" ");
+  const styleTag = (draft.tags ?? "").split(",").map((t) => t.trim()).filter((t) => t.split(/\s+/).length >= 2 && (draft.name ?? "").toLowerCase().startsWith(t.toLowerCase()) && t.toLowerCase() !== (draft.name ?? "").toLowerCase())
+    .sort((a, b) => b.length - a.length)[0] ?? "";
+  useEffect(() => {
+    if (!linked) return;
+    let alive = true;
+    fetch("/api/shopify-publications").then((r) => r.json()).then((j: { ok?: boolean; publications?: Array<{ id: string; name: string }> }) => { if (alive) setPubs({ ok: !!j.ok, list: j.publications ?? [] }); }).catch(() => { if (alive) setPubs({ ok: false, list: [] }); });
+    return () => { alive = false; };
+  }, [linked]);
+  const pubChannels: string[] = (() => { try { const a = JSON.parse(draft.publishChannels || "[]"); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } })();
+  const catBlob = useMemo(() => { try { return JSON.parse(draft[COL_ROW_CATEGORY_METAFIELDS] || "null") as CategoryMetafieldBlob | null; } catch { return null; } }, [draft[COL_ROW_CATEGORY_METAFIELDS]]);
+  // "jj" is the store's other product template in use (besides Default product).
+  const templateOptions = Array.from(new Set(["jj", ...(templateSuffixes ?? []), draft.templateSuffix ?? ""])).sort();
+  const numericId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/\D/g, "");
+  const adminHref = numericId && shopDomain ? `https://${shopDomain}/admin/products/${numericId}` : "";
+  const status = (row[COL_ROW_SHOPIFY_STATUS] ?? "").toUpperCase();
+
+  // Shopify admin look.
+  const card: React.CSSProperties = { background: "#fff", borderRadius: 12, boxShadow: "0 1px 0 rgba(26,26,26,0.07), 0 0 0 1px rgba(26,26,26,0.06)", padding: 16, display: "flex", flexDirection: "column", gap: 12 };
+  const h: React.CSSProperties = { fontSize: 16, fontWeight: 700, color: "#303030", margin: 0 };
+  const lbl: React.CSSProperties = { display: "flex", flexDirection: "column", gap: 5, fontSize: 15, color: "#303030", fontWeight: 500 };
+  const inp: React.CSSProperties = { border: "1px solid #8a8a8a", borderRadius: 8, padding: "8px 11px", fontSize: 16, fontFamily: "inherit", color: "#303030", background: readOnly ? "#f7f7f7" : "#fff", outline: "none", width: "100%", boxSizing: "border-box" };
+  const hint: React.CSSProperties = { fontSize: 14, color: "#616161" };
+  const field = (k: string, label: string, opts: { type?: string; placeholder?: string; prefix?: string; help?: string } = {}) => (
+    <label style={lbl}>
+      {label}
+      <span style={{ position: "relative", display: "flex", alignItems: "center" }}>
+        {opts.prefix && <span style={{ position: "absolute", left: 11, color: "#616161", fontSize: 16 }}>{opts.prefix}</span>}
+        <input type={opts.type ?? "text"} value={draft[k] ?? ""} readOnly={readOnly} placeholder={opts.placeholder} onChange={(e) => set(k, e.target.value)}
+          className={opts.type === "number" ? "no-number-arrows" : undefined}
+          style={{ ...inp, ...(opts.prefix ? { paddingLeft: 11 + opts.prefix.length * 10 } : {}) }} />
+      </span>
+      {opts.help && <span style={hint}>{opts.help}</span>}
+    </label>
+  );
+
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div className="ke-text-font" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}
+      style={{ position: "fixed", inset: 0, zIndex: 1400, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", padding: "2vh 1.5vw" }}>
+    {/* Large popup — big, but not the whole screen. */}
+    <div style={{ width: "min(1600px, 97vw)", height: "96vh", background: "#f1f1f1", borderRadius: 14, overflow: "hidden", display: "flex", flexDirection: "column", boxShadow: "0 24px 70px rgba(0,0,0,0.35)" }}>
+      {/* Top bar */}
+      <div style={{ background: "#1a1a1a", color: "#fff", padding: "10px 20px", display: "flex", alignItems: "center", gap: 12, flexShrink: 0 }}>
+        <button type="button" onClick={close} title="Close (Esc)" style={{ background: "transparent", border: "none", color: "#fff", fontSize: 22, cursor: "pointer", lineHeight: 1 }}>←</button>
+        <div style={{ fontSize: 17, fontWeight: 700, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{draft.name || "Untitled product"}</div>
+        {dirty && !readOnly && <span style={{ fontSize: 14, color: "#fbbf24", fontWeight: 600 }}>Unsaved changes</span>}
+        {readOnly && dirty && (
+          <button type="button" onClick={save} title="Save the checklist ticks (portal-only)" style={{ background: "#fff", color: "#1a1a1a", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>Save</button>
+        )}
+        {readOnly ? (
+          <button type="button" onClick={onUnlock} disabled={unlocking} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 15, fontWeight: 700, cursor: unlocking ? "wait" : "pointer" }}>
+            {unlocking ? "Unlocking…" : "🔓 Unlock to edit"}
+          </button>
+        ) : (
+          <>
+            <button type="button" onClick={close} style={{ background: "#3a3a3a", color: "#fff", border: "none", borderRadius: 8, padding: "8px 16px", fontSize: 15, fontWeight: 600, cursor: "pointer" }}>{dirty ? "Discard" : "Close"}</button>
+            <button type="button" onClick={save} disabled={!dirty} style={{ background: dirty ? "#fff" : "#5a5a5a", color: dirty ? "#1a1a1a" : "#bdbdbd", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 15, fontWeight: 700, cursor: dirty ? "pointer" : "default" }}>Save</button>
+          </>
+        )}
+      </div>
+      {readOnly && (
+        <div style={{ background: "#fff4e5", color: "#8a4b00", padding: "9px 20px", fontSize: 15, borderBottom: "1px solid #f5d6a8", flexShrink: 0 }}>
+          🔒 This product is locked — you're seeing Shopify's current details. Click <b>Unlock to edit</b> to pull the latest from Shopify and make changes.
+        </div>
+      )}
+      {!readOnly && linked && (
+        <div style={{ background: "#eef6ff", color: "#1e3a5f", padding: "8px 20px", fontSize: 14.5, borderBottom: "1px solid #cfe0f5", flexShrink: 0 }}>
+          Save keeps your changes in the portal. Press <b>↑ Update in Shopify</b> on the row to send them to Shopify (only the fields you changed are sent).
+        </div>
+      )}
+
+      {/* Body */}
+      <div style={{ flex: 1, overflowY: "auto", padding: "20px 20px 60px" }}>
+        <div style={{ maxWidth: 1100, margin: "0 auto", display: "grid", gridTemplateColumns: "minmax(0, 2fr) minmax(280px, 1fr)", gap: 16, alignItems: "start" }}>
+          {/* Main column */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div style={card}>
+              {field("name", "Title", { placeholder: "Short sleeve t-shirt" })}
+              {cpEntry && (
+                <span style={{ ...hint, marginTop: -6 }}>
+                  {cpEntry.kind === "colour" ? "Colour" : "Print"} <b>{cpEntry.name}</b>: “{cpEntry.description}” {cpEntry.status === "pending" ? <span style={{ color: "#92400e" }}>· needs checking</span> : <span style={{ color: "#15803d" }}>· approved</span>}
+                </span>
+              )}
+              <div style={lbl}>
+                Description
+                <ProductEditorRichText html={draft.description} readOnly={readOnly} resetKey={locked ? "l" : "u"} onChange={(v) => set("description", v)} collectionId={collectionId} />
+              </div>
+            </div>
+
+            <div style={card}>
+              <ProductEditorMediaGallery value={draft.modelPicture} onChange={(v) => set("modelPicture", v)} readOnly={readOnly} productInfo={productInfo} collectionId={collectionId} rowName={draft.name} />
+              {(() => {
+                const imgs = parseMultiImageValue(draft.modelPicture ?? "");
+                const photos = imgs.map((e, i) => ({ e, i })).filter((x) => x.e.kind !== "video");
+                if (!photos.length) return null;
+                const missing = photos.filter((x) => !(x.e.alt ?? "").trim()).length;
+                return (
+                  <details open={missing > 0 || altBusyCount > 0} style={{ border: "1px solid #ebebeb", borderRadius: 8, padding: "8px 12px" }}>
+                    <summary style={{ cursor: "pointer", fontSize: 15, fontWeight: 600, color: "#303030" }}>
+                      Alt text {altBusyCount > 0 ? <span style={{ fontWeight: 500, color: "#005bd3" }}>· ✨ writing… ({altBusyCount} left)</span> : missing ? <span style={{ fontWeight: 500, color: "#8a4b00" }}>· {missing} missing</span> : <span style={{ fontWeight: 500, color: "#15803d" }}>· all {photos.length} done</span>}
+                    </summary>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                      {photos.map(({ e, i }) => (
+                        <div key={i + (e.src ?? e.key ?? e.thumb.slice(-24))} style={{ display: "grid", gridTemplateColumns: "64px 1fr", gap: 10, alignItems: "start" }}>
+                          <img src={e.thumb || (e.key ? `/portal/collection-image/${e.key}` : "")} alt="" style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 6, border: "1px solid #e3e3e3" }} />
+                          <CollectionImageAltEditor entry={e} productName={draft.name} readOnly={readOnly}
+                            onChange={(alt) => setDraft((d) => {
+                              const list = parseMultiImageValue(d.modelPicture ?? "");
+                              if (!list[i]) return d;
+                              list[i] = { ...list[i], alt };
+                              return { ...d, modelPicture: serializeMultiImageValue(list) };
+                            })} />
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                );
+              })()}
+              <div style={lbl}>
+                Category
+                <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, background: readOnly ? "#f7f7f7" : "#fff" }}>
+                  <CollectionCategoryCell value={draft[COL_ROW_CATEGORY_METAFIELDS]} productId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} linked={linked} locked={readOnly}
+                    ctx={{ name: draft.name, productType: draft.productType, fabric: row.fabric ?? "", description: draft.description }}
+                    onSave={(blob) => set(COL_ROW_CATEGORY_METAFIELDS, blob)} />
+                </div>
+                <span style={hint}>Determines tax rates and adds metafields to improve search, filters, and cross-channel sales.</span>
+              </div>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Pricing</h3>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                {field("price", "Price", { type: "number", prefix: "A$" })}
+                {field("compareAtPrice", "Compare-at price", { type: "number", prefix: "A$" })}
+              </div>
+              {(() => {
+                const sym = isThb ? "฿" : "₹";
+                return (
+                  <>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, alignItems: "start" }}>
+                      {fxDiv ? (
+                        <label style={lbl}>
+                          Cost per item
+                          <span style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                            <span style={{ position: "absolute", left: 11, color: "#616161", fontSize: 16 }}>A$</span>
+                            <input type="number" className="no-number-arrows" value={costAudText} readOnly={readOnly}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setCostAudText(v);
+                                const n = Number(v);
+                                set("priceRupees", v.trim() && n > 0 ? String(Math.round(n * fxDiv)) : "");
+                              }}
+                              style={{ ...inp, paddingLeft: 36 }} />
+                          </span>
+                        </label>
+                      ) : field("priceRupees", `Cost per item (${sym})`, { type: "number", prefix: sym, help: "Exchange rate unavailable — enter the production price." })}
+                    </div>
+                    {fxDiv && <span style={hint}>Customers won't see this. Saved as the production price {draft.priceRupees ? `(${sym}${draft.priceRupees})` : ""} at today's rate — same as the sheet's Unit A$.</span>}
+                  </>
+                );
+              })()}
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Variants</h3>
+              <div style={{ border: "1px solid #e3e3e3", borderRadius: 8, overflow: "hidden" }}>
+                <div style={{ display: "grid", gridTemplateColumns: "110px 1fr 1fr 90px", gap: 0, background: "#f7f7f7", fontSize: 14, fontWeight: 600, color: "#616161" }}>
+                  {["Size", "SKU", "Barcode", "Ordered"].map((t) => <div key={t} style={{ padding: "8px 10px" }}>{t}</div>)}
+                </div>
+                {Array.from({ length: variantCount }).map((_, i) => {
+                  const label = sizeLabelFor(i);
+                  return (
+                    <div key={i} style={{ display: "grid", gridTemplateColumns: "110px 1fr 1fr 90px", borderTop: "1px solid #ebebeb", alignItems: "center" }}>
+                      <div style={{ padding: "8px 10px", fontWeight: 700, fontSize: 15 }}>{label}</div>
+                      <div style={{ padding: 6 }}><input value={skuLines[i] ?? ""} readOnly={readOnly} onChange={(e) => setLine("sku", i, e.target.value)} style={{ ...inp, padding: "6px 9px", fontSize: 15 }} /></div>
+                      <div style={{ padding: 6 }}><input value={bcLines[i] ?? ""} readOnly={readOnly} onChange={(e) => setLine("barcode", i, e.target.value)} style={{ ...inp, padding: "6px 9px", fontSize: 15 }} /></div>
+                      <div style={{ padding: "8px 10px", fontSize: 15, color: "#616161" }}>{qtyFor(label) || "—"}</div>
+                    </div>
+                  );
+                })}
+              </div>
+              <span style={hint}>Size quantities are edited in the sheet's size columns.</span>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                {field("hsCode", "HS code", { placeholder: "6204420090" })}
+                {field("countryOfOrigin", "Country of origin", { placeholder: "IN" })}
+              </div>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Product metafields</h3>
+              <div style={lbl}>
+                Complementary products
+                <ProductEditorProductPicker value={draft.complementaryProducts ?? ""} readOnly={readOnly} excludeId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} onChange={(v) => set("complementaryProducts", v)}
+                  suggestStyle={styleTag || styleGuess} suggestDescription={draft.description} />
+                <span style={hint}>Shown as "Pairs well with" (Shopify Search &amp; Discovery). ✨ Auto-pick adds other in-stock prints of this style + items linked in the description.</span>
+              </div>
+              {field("colour", "Colour", { placeholder: "White, Blue", help: "Comma-separated (custom.colour)." })}
+            </div>
+
+            <div style={card}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <h3 style={h}>Category metafields</h3>
+                <span style={hint}>{catBlob?.categoryName ? catBlob.categoryName.split(">").map((x) => x.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
+              </div>
+              {catBlob?.metafields?.length ? (
+                <div style={{ border: "1px solid #ebebeb", borderRadius: 8, overflow: "hidden" }}>
+                  {catBlob.metafields.map((mf, i) => (
+                    <div key={mf.key} style={{ display: "grid", gridTemplateColumns: "190px 1fr", alignItems: "center", gap: 10, padding: "9px 12px", borderTop: i ? "1px solid #f1f1f1" : "none" }}>
+                      <span style={{ fontSize: 15, color: "#303030" }}>{mf.label || mf.key.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}</span>
+                      <span style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                        {(mf.names?.length ? mf.names : [mf.value]).map((n) => <span key={n} style={{ fontSize: 14, background: "#f1f1f1", border: "1px solid #e3e3e3", borderRadius: 7, padding: "2px 8px", color: "#303030" }}>{n}</span>)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : <span style={hint}>No category metafields yet.</span>}
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={hint}>{readOnly ? "Unlock to change these." : "Change category or metafield values:"}</span>
+                <div style={{ border: "1px solid #8a8a8a", borderRadius: 8, minWidth: 180 }}>
+                  <CollectionCategoryCell value={draft[COL_ROW_CATEGORY_METAFIELDS]} productId={row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? ""} linked={linked} locked={readOnly}
+                    ctx={{ name: draft.name, productType: draft.productType, fabric: row.fabric ?? "", description: draft.description }}
+                    onSave={(blob) => set(COL_ROW_CATEGORY_METAFIELDS, blob)} />
+                </div>
+              </div>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Search engine listing</h3>
+              <div style={{ border: "1px solid #ebebeb", borderRadius: 8, padding: "10px 12px", background: "#fafafa" }}>
+                <div style={{ fontSize: 13, color: "#616161" }}>karmaeast.com.au › products › {(row[COL_ROW_SHOPIFY_HANDLE] ?? "") || "…"}</div>
+                <div style={{ fontSize: 18, color: "#1a0dab", margin: "3px 0" }}>{draft.seoTitle || draft.name || "Page title"}</div>
+                <div style={{ fontSize: 14, color: "#4d5156", lineHeight: 1.45 }}>{draft.seoDescription || stripHtmlToText(draft.description).slice(0, 160) || "Meta description"}</div>
+              </div>
+              {field("seoTitle", "Page title", { help: `${(draft.seoTitle ?? "").length} of 70 characters used` })}
+              <label style={lbl}>
+                Meta description
+                <textarea value={draft.seoDescription ?? ""} readOnly={readOnly} onChange={(e) => set("seoDescription", e.target.value)} rows={3} style={{ ...inp, resize: "vertical" }} />
+                <span style={hint}>{(draft.seoDescription ?? "").length} of 160 characters used</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Sidebar */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div style={card}>
+              <h3 style={h}>Status</h3>
+              {linked ? (
+                <>
+                  <span style={{ alignSelf: "flex-start", fontSize: 14, fontWeight: 700, padding: "3px 10px", borderRadius: 8, background: status === "ACTIVE" ? "#cdfee1" : "#e3e3e3", color: status === "ACTIVE" ? "#0c5132" : "#303030" }}>{status ? status.charAt(0) + status.slice(1).toLowerCase() : "Draft"}</span>
+                  {adminHref && <a href={adminHref} target="_blank" rel="noopener noreferrer" style={{ fontSize: 15, color: "#005bd3", textDecoration: "none" }}>Open in Shopify admin ↗</a>}
+                </>
+              ) : <span style={hint}>Not in Shopify yet — use “Create in Shopify” on the row.</span>}
+              {linked && (
+                <label style={lbl}>
+                  Schedule availability
+                  <input type="datetime-local" value={isoToLocalInput(draft.publishAt)} readOnly={readOnly}
+                    onChange={(e) => set("publishAt", e.target.value ? new Date(e.target.value).toISOString() : "")} style={inp} />
+                  <span style={hint}>{draft.publishAt ? "Goes live on the Online Store at this time." : "Leave empty to publish now."}</span>
+                </label>
+              )}
+            </div>
+
+            {linked && (
+              <div style={card}>
+                <h3 style={h}>Publishing</h3>
+                {pubs === null ? <span style={hint}>Loading sales channels…</span>
+                  : !pubs.ok ? <span style={{ ...hint, color: "#8a4b00" }}>Sales channels need Shopify's publications permission — approve the app update in Shopify admin.</span>
+                  : <>
+                    <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, fontWeight: 600, color: "#303030", cursor: readOnly ? "default" : "pointer", paddingBottom: 8, borderBottom: "1px solid #ebebeb" }}>
+                      <input type="checkbox" disabled={readOnly} style={{ width: 17, height: 17 }}
+                        checked={pubs.list.length > 0 && pubs.list.every((p) => pubChannels.includes(p.id))}
+                        ref={(el) => { if (el) el.indeterminate = pubChannels.length > 0 && !pubs.list.every((p) => pubChannels.includes(p.id)); }}
+                        onChange={(e) => set("publishChannels", JSON.stringify(e.target.checked ? pubs.list.map((p) => p.id) : []))} />
+                      Select all
+                    </label>
+                    {pubs.list.map((p) => {
+                    const on = pubChannels.includes(p.id);
+                    return (
+                      <label key={p.id} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, color: "#303030", cursor: readOnly ? "default" : "pointer" }}>
+                        <input type="checkbox" checked={on} disabled={readOnly} style={{ width: 17, height: 17 }}
+                          onChange={(e) => set("publishChannels", JSON.stringify(e.target.checked ? [...pubChannels, p.id] : pubChannels.filter((x) => x !== p.id)))} />
+                        {p.name}
+                      </label>
+                    );
+                  })}
+                  </>}
+                {pubs?.ok && !draft.publishChannels && <span style={hint}>Unlock to load this product's current channels from Shopify.</span>}
+              </div>
+            )}
+
+            <div style={card}>
+              <h3 style={h}>Product organization</h3>
+              <div style={lbl}>Type
+                <div style={{ border: "1px solid #e3e3e3", borderRadius: 8, pointerEvents: readOnly ? "none" : undefined }}>
+                  <CollectionProductTypeCell value={draft.productType} onCommit={(v) => set("productType", v)} />
+                </div>
+              </div>
+              {field("vendor", "Vendor", { placeholder: "Karma East" })}
+              {field("categories", "Collections", { placeholder: "Dresses" })}
+              <div style={lbl}>Tags
+                <div style={{ pointerEvents: readOnly ? "none" : undefined }}>
+                  <CollectionTagsCell value={draft.tags} onCommit={(v) => set("tags", v)} rowName={draft.name} />
+                </div>
+              </div>
+            </div>
+
+            <div style={card}>
+              <h3 style={h}>Theme template</h3>
+              <select value={draft.templateSuffix ?? ""} disabled={readOnly} onChange={(e) => set("templateSuffix", e.target.value)} style={{ ...inp, cursor: readOnly ? "default" : "pointer" }}>
+                <option value="">Default product</option>
+                {templateOptions.filter(Boolean).map((t) => <option key={t} value={t}>{t === "jj" ? "jj (product.jj)" : `product.${t}`}</option>)}
+              </select>
+            </div>
+
+            {linked && (
+              <div style={card}>
+                <h3 style={h}>Reviews (Judge.me)</h3>
+                {jm === null ? <span style={hint}>Loading…</span>
+                  : !jm.ok ? <span style={{ ...hint, color: "#8a4b00" }}>{jm.error === "no_token" ? "Add JUDGEME_PRIVATE_API_TOKEN in Railway to show reviews here." : jm.error === "bad_token" ? "Judge.me token was refused — check it in Railway." : "Couldn't load reviews."}</span>
+                  : (
+                    <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                      <span style={{ fontSize: 20, fontWeight: 700, color: "#303030" }}>{jm.rating != null ? `★ ${jm.rating.toFixed(1)}` : "★ —"}</span>
+                      <span style={{ fontSize: 15, color: "#616161" }}>{jm.reviews} review{jm.reviews === 1 ? "" : "s"}</span>
+                    </div>
+                  )}
+                {styleTag
+                  ? <span style={hint}>Shares reviews with its style via the tag <b>{styleTag}</b> (Judge.me tag-based product group).</span>
+                  : <span style={{ ...hint, color: "#8a4b00" }}>No style tag found (e.g. “{styleGuess}”). Add it under Tags so Judge.me can share this style's reviews.</span>}
+              </div>
+            )}
+
+            <div style={card}>
+              <h3 style={h}>Checklist</h3>
+              {([["complProducts", "Complementary products done"], ["schedules", "Schedule (activation) set"], ["reviews", "Reviews done (Judge.me)"], ["swatches", "Swatches done"], ["imageAltText", "Image alt text added"]] as const).map(([k, l]) => (
+                <label key={k} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 15, color: "#303030", cursor: "pointer" }}>
+                  <input type="checkbox" checked={(draft[k] ?? "") === "1"} onChange={(e) => setTick(k, e.target.checked)} style={{ width: 17, height: 17, cursor: "pointer" }} />
+                  {l}
+                </label>
+              ))}
+              <span style={hint}>Portal-only ticks — saved with the row, not sent to Shopify.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    </div>,
+    document.body,
+  );
+}
+
+function CollectionShopifyLinkedCell({ productId, status, shopDomain, linkOverride, locked, compact = false }: { productId: string; status: string; shopDomain?: string | null; linkOverride?: string; locked?: boolean; compact?: boolean }) {
   // Use the store's own admin path (store.myshopify.com/admin/products/<id>) so
   // Shopify resolves the correct store — avoids the "no permission" page.
   const numeric = productId.replace(/^gid:\/\/shopify\/Product\//, "").replace(/\D/g, "");
@@ -23627,8 +25070,12 @@ function CollectionShopifyLinkedCell({ productId, status, shopDomain, linkOverri
       style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#0f766e", fontSize: 12, fontWeight: 600, textDecoration: "none" }}
       title={locked ? `${status} — locked (edit in Shopify). Open in Shopify admin.` : `${status} — open in Shopify admin`}
     >
-      <span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: dot }} />
-      {locked ? "🔒 Linked" : "✓ Linked"}
+      {compact ? (locked ? "🔒↗" : "↗") : (
+        <>
+          <span style={{ display: "inline-block", width: 8, height: 8, borderRadius: "50%", background: dot }} />
+          {locked ? "🔒 Linked" : "✓ Linked"}
+        </>
+      )}
     </a>
   );
 }
@@ -23847,10 +25294,10 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
   }, [open]);
 
   const chip = (t: string, onRemove?: () => void) => (
-    <span key={t} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "#eef2ff", color: "#3730a3", borderRadius: 999, padding: onRemove ? "3px 6px 3px 11px" : "2px 8px", fontSize: 12.5, fontWeight: 600, lineHeight: 1.4 }}>
+    <span key={t} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "#eef2ff", color: "#3730a3", borderRadius: 999, padding: onRemove ? "3px 6px 3px 11px" : "2px 8px", fontSize: 15.5, fontWeight: 600, lineHeight: 1.4 }}>
       {t}
       {onRemove && (
-        <button type="button" title="Remove tag" onClick={onRemove} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 16, height: 16, borderRadius: 999, border: "none", background: "rgba(99,102,241,0.18)", color: "#4338ca", cursor: "pointer", fontSize: 12, lineHeight: 1, padding: 0 }}>×</button>
+        <button type="button" title="Remove tag" onClick={onRemove} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 16, height: 16, borderRadius: 999, border: "none", background: "rgba(99,102,241,0.18)", color: "#4338ca", cursor: "pointer", fontSize: 15, lineHeight: 1, padding: 0 }}>×</button>
       )}
     </span>
   );
@@ -23864,16 +25311,19 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
         title="Edit tags"
         style={{
           display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center",
-          width: "100%", minHeight: 26, textAlign: "left", cursor: "pointer",
+          width: "100%", minHeight: 26, maxHeight: 120, overflow: "hidden", textAlign: "left", cursor: "pointer",
           border: "1px dashed #d1d5db", borderRadius: 6, background: "transparent",
           padding: tags.length ? "4px 6px" : "5px 8px",
         }}
       >
-        {tags.length ? tags.map((t) => chip(t)) : <span style={{ fontSize: 12, color: "#6b7280" }}>＋ Add tags</span>}
+        {/* Only the first 3 chips in the cell (+N more) so many tags don't make
+            the whole row tall; all tags are in the popup. */}
+        {tags.length ? tags.slice(0, 3).map((t) => chip(t)) : <span style={{ fontSize: 15, color: "#6b7280" }}>＋ Add tags</span>}
+        {tags.length > 3 && <span style={{ fontSize: 14, fontWeight: 700, color: "#3730a3", padding: "2px 6px" }}>+{tags.length - 3} more</span>}
       </button>
 
       {open && typeof document !== "undefined" && createPortal(
-        <div
+        <div className="ke-text-font"
           style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
           onClick={() => setOpen(false)}
         >
@@ -23884,8 +25334,8 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
             {/* Header */}
             <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, padding: "16px 18px 12px" }}>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 15, color: "#111827" }}>Tags</div>
-                {rowName ? <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>{rowName}</div> : null}
+                <div style={{ fontWeight: 700, fontSize: 18, color: "#111827" }}>Tags</div>
+                {rowName ? <div style={{ fontSize: 15, color: "#6b7280", marginTop: 2 }}>{rowName}</div> : null}
               </div>
               <button type="button" onClick={() => setOpen(false)} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 20, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
             </div>
@@ -23895,7 +25345,7 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
               {tags.length ? (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{tags.map((t) => chip(t, () => remove(t)))}</div>
               ) : (
-                <div style={{ fontSize: 12.5, color: "#9ca3af", fontStyle: "italic" }}>No tags yet.</div>
+                <div style={{ fontSize: 15.5, color: "#9ca3af", fontStyle: "italic" }}>No tags yet.</div>
               )}
             </div>
 
@@ -23910,40 +25360,40 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
                   else if (e.key === "Backspace" && !input && tags.length) remove(tags[tags.length - 1]);
                 }}
                 placeholder="Search tags or create a new one…"
-                style={{ width: "100%", boxSizing: "border-box", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 13.5, outline: "none", fontFamily: "inherit" }}
+                style={{ width: "100%", boxSizing: "border-box", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 16.5, outline: "none", fontFamily: "inherit" }}
               />
             </div>
 
             {/* Results */}
             <div style={{ flex: 1, overflowY: "auto", borderTop: "1px solid #f1f5f9", padding: "6px 0", minHeight: 80 }}>
               {q && !exactExists && (
-                <button type="button" onClick={() => add(input)} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 13.5, cursor: "pointer", color: "#0d9488", fontWeight: 600 }}
+                <button type="button" onClick={() => add(input)} style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 16.5, cursor: "pointer", color: "#0d9488", fontWeight: 600 }}
                   onMouseEnter={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "#f0fdfa"; }}
                   onMouseLeave={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "transparent"; }}
                 >
-                  <span style={{ fontSize: 16, lineHeight: 1 }}>＋</span> Create “{input.trim()}”
+                  <span style={{ fontSize: 19, lineHeight: 1 }}>＋</span> Create “{input.trim()}”
                 </button>
               )}
               {loading ? (
-                <div style={{ padding: "12px 18px", fontSize: 13, color: "#9ca3af" }}>Loading tags from Shopify…</div>
+                <div style={{ padding: "12px 18px", fontSize: 16, color: "#9ca3af" }}>Loading tags from Shopify…</div>
               ) : matches.length ? (
                 matches.map((t) => (
-                  <button key={t} type="button" onClick={() => add(t)} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 13.5, cursor: "pointer", color: "#111827" }}
+                  <button key={t} type="button" onClick={() => add(t)} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "9px 18px", fontSize: 16.5, cursor: "pointer", color: "#111827" }}
                     onMouseEnter={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "#f9fafb"; }}
                     onMouseLeave={(e) => { (e.currentTarget as HTMLButtonElement).style.background = "transparent"; }}
                   >{t}</button>
                 ))
               ) : !q ? (
-                <div style={{ padding: "12px 18px", fontSize: 13, color: "#9ca3af" }}>Start typing to search your Shopify tags.</div>
+                <div style={{ padding: "12px 18px", fontSize: 16, color: "#9ca3af" }}>Start typing to search your Shopify tags.</div>
               ) : !exactExists ? null : (
-                <div style={{ padding: "12px 18px", fontSize: 13, color: "#9ca3af" }}>“{input.trim()}” is already added.</div>
+                <div style={{ padding: "12px 18px", fontSize: 16, color: "#9ca3af" }}>“{input.trim()}” is already added.</div>
               )}
             </div>
 
             {/* Footer */}
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 18px", borderTop: "1px solid #f1f5f9" }}>
-              <span style={{ fontSize: 12, color: "#9ca3af" }}>{tags.length} tag{tags.length === 1 ? "" : "s"}</span>
-              <button type="button" onClick={() => setOpen(false)} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 13.5, fontWeight: 600, cursor: "pointer" }}>Done</button>
+              <span style={{ fontSize: 15, color: "#9ca3af" }}>{tags.length} tag{tags.length === 1 ? "" : "s"}</span>
+              <button type="button" onClick={() => setOpen(false)} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 8, padding: "8px 18px", fontSize: 16.5, fontWeight: 600, cursor: "pointer" }}>Done</button>
             </div>
           </div>
         </div>,
@@ -23965,7 +25415,7 @@ function CollectionProductTypeCell({ value, onCommit }: { value: string; onCommi
       onCommit={(v) => { if (v !== value) onCommit(v); }}
       kind="types"
       placeholder="Search Shopify types…"
-      inputStyle={{ width: "100%", border: "none", outline: "none", padding: "1px 2px", fontSize: 13, fontFamily: "inherit", background: "transparent", boxSizing: "border-box" }}
+      inputStyle={{ width: "100%", border: "none", outline: "none", padding: "1px 2px", fontSize: 16, fontFamily: "inherit", background: "transparent", boxSizing: "border-box" }}
     />
   );
 }
@@ -24029,15 +25479,15 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiFetcher.state, aiFetcher.data]);
   const save = () => { onSave(editorRef.current?.innerHTML ?? ""); onClose(); };
-  const btnStyle: React.CSSProperties = { minWidth: 30, height: 30, border: "1px solid #e5e7eb", background: "#fff", borderRadius: 6, cursor: "pointer", fontSize: 14, color: "#374151", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 8px" };
+  const btnStyle: React.CSSProperties = { minWidth: 30, height: 30, border: "1px solid #e5e7eb", background: "#fff", borderRadius: 6, cursor: "pointer", fontSize: 17, color: "#374151", display: "inline-flex", alignItems: "center", justifyContent: "center", padding: "0 8px" };
   const Btn = ({ label, cmd, arg, title: t }: { label: React.ReactNode; cmd?: string; arg?: string; title: string }) => (
     <button type="button" title={t} onMouseDown={(e) => e.preventDefault()} onClick={cmd ? () => exec(cmd, arg) : addLink} style={btnStyle}>{label}</button>
   );
   return createPortal(
-    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={onClose}>
+    <div className="ke-text-font" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={onClose}>
       <div style={{ background: "#fff", borderRadius: 12, width: 720, maxWidth: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ fontWeight: 700, fontSize: 15 }}>{title}</div>
+          <div style={{ fontWeight: 700, fontSize: 18 }}>{title}</div>
           <button type="button" onClick={onClose} style={{ border: "none", background: "transparent", fontSize: 20, color: "#9ca3af", cursor: "pointer", lineHeight: 1 }}>×</button>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 4, padding: "10px 18px", borderBottom: "1px solid #f3f4f6" }}>
@@ -24062,22 +25512,22 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
               onClick={runAI}
               disabled={generating}
               title={generating ? "Generating…" : "Generate / rewrite the description with AI"}
-              style={{ marginLeft: "auto", height: 30, border: "none", borderRadius: 6, cursor: generating ? "wait" : "pointer", fontSize: 13, fontWeight: 700, color: "#fff", background: generating ? "#9ca3af" : "#111827", padding: "0 12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+              style={{ marginLeft: "auto", height: 30, border: "none", borderRadius: 6, cursor: generating ? "wait" : "pointer", fontSize: 16, fontWeight: 700, color: "#fff", background: generating ? "#9ca3af" : "#111827", padding: "0 12px", display: "inline-flex", alignItems: "center", gap: 4 }}
             >{generating ? "…" : "✨ AI"}</button>
           )}
         </div>
         {aiFetcher.data?.ok === false && aiFetcher.data.error && (
-          <div style={{ padding: "6px 18px", fontSize: 12, color: "#b45309", background: "#fffbeb" }}>{aiFetcher.data.error}</div>
+          <div style={{ padding: "6px 18px", fontSize: 15, color: "#b45309", background: "#fffbeb" }}>{aiFetcher.data.error}</div>
         )}
         <div
           ref={editorRef}
           contentEditable
           suppressContentEditableWarning
-          style={{ flex: 1, overflowY: "auto", padding: "16px 18px", fontSize: 15, lineHeight: 1.6, color: "#111827", outline: "none", minHeight: 240 }}
+          style={{ flex: 1, overflowY: "auto", padding: "16px 18px", fontSize: 18, lineHeight: 1.6, color: "#111827", outline: "none", minHeight: 240 }}
         />
         <div style={{ padding: "12px 18px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button type="button" onClick={onClose} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-          <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Save</button>
+          <button type="button" onClick={onClose} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 16, cursor: "pointer" }}>Cancel</button>
+          <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 16, fontWeight: 700, cursor: "pointer" }}>Save</button>
         </div>
       </div>
     </div>,
@@ -24085,7 +25535,9 @@ function CollectionRichTextModal({ title, initialHtml, onSave, onClose, aiProduc
   );
 }
 
-const COLLECTION_POPUP_CELL_STYLE: React.CSSProperties = { width: "100%", minHeight: 44, padding: "4px 6px", cursor: "pointer", fontSize: 12, color: "#374151", display: "block", overflow: "hidden" };
+// maxHeight: a long preview (description) must not stretch the whole row —
+// the full text is in the popup.
+const COLLECTION_POPUP_CELL_STYLE: React.CSSProperties = { width: "100%", minHeight: 44, maxHeight: 84, padding: "4px 6px", cursor: "pointer", fontSize: 15, lineHeight: 1.3, color: "#374151", display: "block", overflow: "hidden" };
 
 // Description cell — shows a short plain-text preview; click opens the rich-text
 // editor. Stores HTML.
@@ -24129,7 +25581,7 @@ function CollectionSeoCell({ title, description, onCommit, productName, productT
   const genDesc = () => { if (canAI && aiDescFetcher.state === "idle") aiDescFetcher.submit({ kind: "seoDescription", productName: productName ?? "", productType: productType ?? "", source: d }, { method: "post", action: "/api/ai-generate" }); };
   useEffect(() => { if (aiTitleFetcher.state === "idle" && aiTitleFetcher.data?.ok && aiTitleFetcher.data.text) setT(aiTitleFetcher.data.text.trim()); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [aiTitleFetcher.state, aiTitleFetcher.data]);
   useEffect(() => { if (aiDescFetcher.state === "idle" && aiDescFetcher.data?.ok && aiDescFetcher.data.text) setD(aiDescFetcher.data.text.trim()); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [aiDescFetcher.state, aiDescFetcher.data]);
-  const aiBtnStyle = (busy: boolean): React.CSSProperties => ({ border: "none", borderRadius: 6, cursor: busy ? "wait" : "pointer", fontSize: 12, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "3px 10px" });
+  const aiBtnStyle = (busy: boolean): React.CSSProperties => ({ border: "none", borderRadius: 6, cursor: busy ? "wait" : "pointer", fontSize: 15, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "3px 10px" });
   return (
     <>
       <div style={COLLECTION_POPUP_CELL_STYLE} onClick={() => setOpen(true)} title="Click to edit the SEO page title + meta description">
@@ -24137,54 +25589,54 @@ function CollectionSeoCell({ title, description, onCommit, productName, productT
           ? (
             <span style={{ display: "block" }}>
               <span style={{ fontWeight: 600, color: "#111827", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title || "(no title)"}</span>
-              {description ? <span style={{ color: "#9ca3af", fontSize: 11, display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{description}</span> : null}
+              {description ? <span style={{ color: "#9ca3af", fontSize: 14, display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{description}</span> : null}
             </span>
           )
           : <span style={{ color: "#9ca3af" }}>+ Add SEO</span>}
       </div>
       {open && typeof document !== "undefined" && createPortal(
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
+        <div className="ke-text-font" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
           <div style={{ background: "#fff", borderRadius: 12, width: 640, maxWidth: "100%", maxHeight: "88vh", overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 15 }}>Search engine listing</div>
+            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 18 }}>Search engine listing</div>
             <div style={{ padding: 18, display: "flex", flexDirection: "column", gap: 16 }}>
               {/* Live preview, like Shopify's. */}
               <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 12 }}>
                 <div style={{ fontSize: 18, color: "#1a0dab", lineHeight: 1.3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t || "Page title"}</div>
-                <div style={{ fontSize: 13, color: "#4d5156", marginTop: 4 }}>{d || "Meta description shows here."}</div>
+                <div style={{ fontSize: 16, color: "#4d5156", marginTop: 4 }}>{d || "Meta description shows here."}</div>
               </div>
               <label style={{ display: "block" }}>
                 <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: "#374151" }}>Page title</span>
+                  <span style={{ fontSize: 16, fontWeight: 600, color: "#374151" }}>Page title</span>
                   {canAI && <button type="button" onClick={genTitle} disabled={aiTitleFetcher.state !== "idle"} title="Generate the page title with AI" style={aiBtnStyle(aiTitleFetcher.state !== "idle")}>{aiTitleFetcher.state !== "idle" ? "…" : "✨ AI"}</button>}
                 </span>
                 <input
                   autoFocus
                   value={t}
                   onChange={(e) => setT(e.target.value)}
-                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 14, boxSizing: "border-box", marginTop: 6 }}
+                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 17, boxSizing: "border-box", marginTop: 6 }}
                 />
-                <span style={{ fontSize: 12, color: t.length > 70 ? "#b45309" : "#9ca3af" }}>{t.length} of 70 characters used</span>
+                <span style={{ fontSize: 15, color: t.length > 70 ? "#b45309" : "#9ca3af" }}>{t.length} of 70 characters used</span>
               </label>
               <label style={{ display: "block" }}>
                 <span style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: "#374151" }}>Meta description</span>
+                  <span style={{ fontSize: 16, fontWeight: 600, color: "#374151" }}>Meta description</span>
                   {canAI && <button type="button" onClick={genDesc} disabled={aiDescFetcher.state !== "idle"} title="Generate the meta description with AI" style={aiBtnStyle(aiDescFetcher.state !== "idle")}>{aiDescFetcher.state !== "idle" ? "…" : "✨ AI"}</button>}
                 </span>
                 <textarea
                   value={d}
                   onChange={(e) => setD(e.target.value)}
                   rows={4}
-                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 14, boxSizing: "border-box", marginTop: 6, resize: "vertical", fontFamily: "inherit" }}
+                  style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "9px 12px", fontSize: 17, boxSizing: "border-box", marginTop: 6, resize: "vertical", fontFamily: "inherit" }}
                 />
-                <span style={{ fontSize: 12, color: d.length > 160 ? "#b45309" : "#9ca3af" }}>{d.length} of 160 characters used</span>
+                <span style={{ fontSize: 15, color: d.length > 160 ? "#b45309" : "#9ca3af" }}>{d.length} of 160 characters used</span>
                 {(aiTitleFetcher.data?.ok === false || aiDescFetcher.data?.ok === false) && (
-                  <span style={{ display: "block", fontSize: 12, color: "#b45309", marginTop: 4 }}>{aiTitleFetcher.data?.error || aiDescFetcher.data?.error}</span>
+                  <span style={{ display: "block", fontSize: 15, color: "#b45309", marginTop: 4 }}>{aiTitleFetcher.data?.error || aiDescFetcher.data?.error}</span>
                 )}
               </label>
             </div>
             <div style={{ padding: "12px 18px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-              <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Save</button>
+              <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 16, cursor: "pointer" }}>Cancel</button>
+              <button type="button" onClick={save} style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 16, fontWeight: 700, cursor: "pointer" }}>Save</button>
             </div>
           </div>
         </div>,
@@ -24306,7 +25758,7 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
     setOpen(false);
   };
   const chip = (name: string, onRemove?: () => void) => (
-    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#eef2f2", border: "1px solid #d7e0df", borderRadius: 6, padding: "3px 8px", fontSize: 12, color: "#1c2222" }}>
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, background: "#eef2f2", border: "1px solid #d7e0df", borderRadius: 6, padding: "3px 8px", fontSize: 15, color: "#1c2222" }}>
       {name}{onRemove && <span onClick={onRemove} style={{ cursor: "pointer", color: "#6b7674", fontWeight: 700 }}>×</span>}
     </span>
   );
@@ -24316,66 +25768,66 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
         {parsedRow?.categoryId || (parsedRow?.metafields?.length ?? 0) > 0
           ? <span style={{ display: "block" }}>
               <span style={{ fontWeight: 600, color: "#006061", display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>🏷 {catShort || "Category"}</span>
-              <span style={{ color: "#9ca3af", fontSize: 11 }}>{parsedRow?.metafields?.length ?? 0} field{(parsedRow?.metafields?.length ?? 0) === 1 ? "" : "s"} · edit</span>
+              <span style={{ color: "#9ca3af", fontSize: 14 }}>{parsedRow?.metafields?.length ?? 0} field{(parsedRow?.metafields?.length ?? 0) === 1 ? "" : "s"} · edit</span>
             </span>
           : linked
             ? <span style={{ fontWeight: 600, color: "#006061" }}>🏷 Edit category</span>
             : <span style={{ color: "#9ca3af" }}>— (duplicate to inherit)</span>}
       </div>
       {open && typeof document !== "undefined" && createPortal(
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
+        <div className="ke-text-font" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setOpen(false)}>
           <div style={{ background: "#fff", borderRadius: 12, width: 780, maxWidth: "100%", maxHeight: "88vh", overflowY: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 15, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+            <div style={{ padding: "14px 18px", borderBottom: "1px solid #e5e7eb", fontWeight: 700, fontSize: 18, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
               <span>Category metafields</span>
               <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 {attrs.length > 0 && (
-                  <button type="button" onClick={runAi} disabled={aiFetcher.state !== "idle"} title="Let AI pick fitting values for each field from Shopify's allowed options" style={{ border: "none", borderRadius: 6, cursor: aiFetcher.state !== "idle" ? "wait" : "pointer", fontSize: 12, fontWeight: 700, color: "#fff", background: aiFetcher.state !== "idle" ? "#9ca3af" : "#111827", padding: "5px 12px" }}>{aiFetcher.state !== "idle" ? "Thinking…" : "✨ AI suggest"}</button>
+                  <button type="button" onClick={runAi} disabled={aiFetcher.state !== "idle"} title="Let AI pick fitting values for each field from Shopify's allowed options" style={{ border: "none", borderRadius: 6, cursor: aiFetcher.state !== "idle" ? "wait" : "pointer", fontSize: 15, fontWeight: 700, color: "#fff", background: aiFetcher.state !== "idle" ? "#9ca3af" : "#111827", padding: "5px 12px" }}>{aiFetcher.state !== "idle" ? "Thinking…" : "✨ AI suggest"}</button>
                 )}
-                <span style={{ fontSize: 12, fontWeight: 600, color: "#6b7280", background: "#f3f4f6", padding: "4px 12px", borderRadius: 8 }}>{effCategoryName ? effCategoryName.split(">").map((s) => s.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
+                <span style={{ fontSize: 15, fontWeight: 600, color: "#6b7280", background: "#f3f4f6", padding: "4px 12px", borderRadius: 8 }}>{effCategoryName ? effCategoryName.split(">").map((s) => s.trim()).slice(-2).reverse().join(" in ") : "No category"}</span>
               </span>
             </div>
             <div style={{ padding: 18, display: "flex", flexDirection: "column", gap: 14 }}>
               {locked && (
-                <div style={{ background: "#fef3f2", border: "1px solid #fecdc9", borderRadius: 8, padding: "10px 14px", fontSize: 13, color: "#b42318" }}>
+                <div style={{ background: "#fef3f2", border: "1px solid #fecdc9", borderRadius: 8, padding: "10px 14px", fontSize: 16, color: "#b42318" }}>
                   🔒 This product is locked. Click <strong>“Unlock to edit”</strong> in the Name column to change these — you're viewing Shopify's current values.
                 </div>
               )}
               <details style={{ borderBottom: "1px solid #eef0f0", paddingBottom: 12 }}>
-                <summary style={{ fontSize: 12, fontWeight: 600, color: "#6b7280", cursor: "pointer" }}>Copy category &amp; fields from another product</summary>
+                <summary style={{ fontSize: 15, fontWeight: 600, color: "#6b7280", cursor: "pointer" }}>Copy category &amp; fields from another product</summary>
                 <div style={{ marginTop: 8 }}>
-                <input value={q} onChange={(e) => { setQ(e.target.value); runSearch(e.target.value); }} placeholder="Search a product that has the right category…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 14, boxSizing: "border-box" }} />
+                <input value={q} onChange={(e) => { setQ(e.target.value); runSearch(e.target.value); }} placeholder="Search a product that has the right category…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 17, boxSizing: "border-box" }} />
                 {q.trim().length >= 2 && (
                   <div style={{ marginTop: 6, maxHeight: 180, overflowY: "auto", border: (dupSearch.data?.products?.length ?? 0) ? "1px solid #eef0f0" : "none", borderRadius: 8 }}>
                     {(dupSearch.data?.products ?? []).slice(0, 12).map((p) => (
                       <div key={p.id} onClick={() => pickSource(p)} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", cursor: "pointer", borderBottom: "1px solid #f3f4f6" }}>
                         {p.thumbnail ? <img src={p.thumbnail} alt="" style={{ width: 28, height: 34, objectFit: "cover", borderRadius: 4 }} /> : null}
-                        <span style={{ fontSize: 13 }}>{p.title}</span>
+                        <span style={{ fontSize: 16 }}>{p.title}</span>
                       </div>
                     ))}
-                    {dupSearch.state === "idle" && (dupSearch.data?.products?.length ?? 0) === 0 && <div style={{ padding: "6px 8px", color: "#9ca3af", fontSize: 12 }}>No matches</div>}
+                    {dupSearch.state === "idle" && (dupSearch.data?.products?.length ?? 0) === 0 && <div style={{ padding: "6px 8px", color: "#9ca3af", fontSize: 15 }}>No matches</div>}
                   </div>
                 )}
                 </div>
               </details>
               {!effCategoryId && !loading && (
                 <div>
-                  <div style={{ fontSize: 13, fontWeight: 600, color: "#374151", marginBottom: 6 }}>Choose a category</div>
-                  <input value={catQ} onChange={(e) => { setCatQ(e.target.value); runCatSearch(e.target.value); }} placeholder="Search Shopify categories (e.g. Dresses, Tops, Pants)…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 14, boxSizing: "border-box" }} />
+                  <div style={{ fontSize: 16, fontWeight: 600, color: "#374151", marginBottom: 6 }}>Choose a category</div>
+                  <input value={catQ} onChange={(e) => { setCatQ(e.target.value); runCatSearch(e.target.value); }} placeholder="Search Shopify categories (e.g. Dresses, Tops, Pants)…" style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 17, boxSizing: "border-box" }} />
                   {catQ.trim().length >= 2 && (
                     <div style={{ marginTop: 6, maxHeight: 220, overflowY: "auto", border: (taxSearch.data?.categories?.length ?? 0) ? "1px solid #eef0f0" : "none", borderRadius: 8 }}>
                       {(taxSearch.data?.categories ?? []).map((c) => (
-                        <div key={c.id} onClick={() => pickCategory(c)} style={{ padding: "7px 10px", cursor: "pointer", borderBottom: "1px solid #f3f4f6", fontSize: 13 }}>{c.fullName}</div>
+                        <div key={c.id} onClick={() => pickCategory(c)} style={{ padding: "7px 10px", cursor: "pointer", borderBottom: "1px solid #f3f4f6", fontSize: 16 }}>{c.fullName}</div>
                       ))}
-                      {taxSearch.state === "idle" && (taxSearch.data?.categories?.length ?? 0) === 0 && <div style={{ padding: "7px 10px", color: "#9ca3af", fontSize: 12 }}>No matches</div>}
+                      {taxSearch.state === "idle" && (taxSearch.data?.categories?.length ?? 0) === 0 && <div style={{ padding: "7px 10px", color: "#9ca3af", fontSize: 15 }}>No matches</div>}
                     </div>
                   )}
                 </div>
               )}
               {shownAttrs.length === 0 && loading && effCategoryId
-                ? <div style={{ color: "#6b7280", fontSize: 13 }}>Loading fields from Shopify…</div>
+                ? <div style={{ color: "#6b7280", fontSize: 16 }}>Loading fields from Shopify…</div>
                 : null}
               {shownAttrs.length > 0 && loading && (
-                <div style={{ color: "#9ca3af", fontSize: 12 }}>Loading value options…</div>
+                <div style={{ color: "#9ca3af", fontSize: 15 }}>Loading value options…</div>
               )}
               {shownAttrs.map((a) => {
                       const selected = sel[a.key] ?? [];
@@ -24383,20 +25835,20 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
                       const showAdd = (a.isList || selected.length === 0) && avail.length > 0;
                       return (
                         <div key={a.key} style={{ display: "flex", gap: 16, alignItems: "flex-start" }}>
-                          <div style={{ width: 170, flexShrink: 0, fontSize: 14, color: "#303030", paddingTop: 9 }}>{a.label}</div>
+                          <div style={{ width: 170, flexShrink: 0, fontSize: 17, color: "#303030", paddingTop: 9 }}>{a.label}</div>
                           <div style={{ flex: 1, minWidth: 0 }}>
                             {a.isReference
                               ? <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", border: "1px solid #d1d5db", borderRadius: 8, padding: "7px 10px", minHeight: 38 }}>
                                   {selected.map((gid) => { const nm = a.allowed.find((v) => v.gid === gid)?.name ?? a.current.find((c) => c.gid === gid)?.name ?? gid; return <span key={gid}>{chip(nm, () => setSel((p) => ({ ...p, [a.key]: (p[a.key] ?? []).filter((g) => g !== gid) })))}</span>; })}
                                   {showAdd && (
-                                    <select value="" onChange={(e) => { const g = e.target.value; if (!g) return; setSel((p) => ({ ...p, [a.key]: a.isList ? [...(p[a.key] ?? []), g] : [g] })); }} style={{ border: "none", background: "transparent", color: "#5b6b69", fontSize: 13, cursor: "pointer", padding: "2px 4px", outline: "none" }}>
+                                    <select value="" onChange={(e) => { const g = e.target.value; if (!g) return; setSel((p) => ({ ...p, [a.key]: a.isList ? [...(p[a.key] ?? []), g] : [g] })); }} style={{ border: "none", background: "transparent", color: "#5b6b69", fontSize: 16, cursor: "pointer", padding: "2px 4px", outline: "none" }}>
                                       <option value="">+ add{a.isList ? "" : " / change"}…</option>
                                       {avail.map((v) => <option key={v.gid} value={v.gid}>{v.name}</option>)}
                                     </select>
                                   )}
-                                  {selected.length === 0 && !showAdd && <span style={{ color: "#9ca3af", fontSize: 13 }}>—</span>}
+                                  {selected.length === 0 && !showAdd && <span style={{ color: "#9ca3af", fontSize: 16 }}>—</span>}
                                 </div>
-                              : <input value={txt[a.key] ?? ""} onChange={(e) => setTxt((p) => ({ ...p, [a.key]: e.target.value }))} style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 14, boxSizing: "border-box" }} />}
+                              : <input value={txt[a.key] ?? ""} onChange={(e) => setTxt((p) => ({ ...p, [a.key]: e.target.value }))} style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 12px", fontSize: 17, boxSizing: "border-box" }} />}
                           </div>
                         </div>
                       );
@@ -24404,21 +25856,21 @@ function CollectionCategoryCell({ value, productId, linked, locked, ctx, onSave 
               {effCategoryId && (
                 <div style={{ borderTop: "1px solid #eef0f0", paddingTop: 14, display: "flex", alignItems: "center", gap: 10 }}>
                   {addableRemaining.length > 0 ? (
-                    <select value="" onChange={(e) => { const k = e.target.value; if (!k) return; setAddedKeys((prev) => [...prev, k]); setSel((p) => ({ ...p, [k]: [] })); }} style={{ border: "1px dashed #9aa8a6", borderRadius: 8, padding: "9px 14px", fontSize: 14, fontWeight: 600, color: "#006061", background: "#f4faf9", cursor: "pointer" }}>
+                    <select value="" onChange={(e) => { const k = e.target.value; if (!k) return; setAddedKeys((prev) => [...prev, k]); setSel((p) => ({ ...p, [k]: [] })); }} style={{ border: "1px dashed #9aa8a6", borderRadius: 8, padding: "9px 14px", fontSize: 17, fontWeight: 600, color: "#006061", background: "#f4faf9", cursor: "pointer" }}>
                       <option value="">＋ Add a field…</option>
                       {addableRemaining.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}
                     </select>
                   ) : (
-                    <span style={{ fontSize: 13, color: "#9ca3af" }}>{loading ? "Loading more fields…" : `All available fields are shown.${optsFetcher.data?.addableDebug ? ` (${optsFetcher.data.addableDebug})` : ""}`}</span>
+                    <span style={{ fontSize: 16, color: "#9ca3af" }}>{loading ? "Loading more fields…" : `All available fields are shown.${optsFetcher.data?.addableDebug ? ` (${optsFetcher.data.addableDebug})` : ""}`}</span>
                   )}
                 </div>
               )}
             </div>
             <div style={{ padding: "12px 18px", borderTop: "1px solid #e5e7eb", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <button type="button" disabled={locked} onClick={() => { if (window.confirm("Clear the category and ALL its metafields from this row?")) { setSel({}); setTxt({}); setAddedKeys([]); setPickedCat(null); onSave(""); setOpen(false); } }} style={{ background: "transparent", border: "none", color: locked ? "#d1a3a0" : "#b42318", fontSize: 13, fontWeight: 600, cursor: locked ? "default" : "pointer" }}>Clear all</button>
+              <button type="button" disabled={locked} onClick={() => { if (window.confirm("Clear the category and ALL its metafields from this row?")) { setSel({}); setTxt({}); setAddedKeys([]); setPickedCat(null); onSave(""); setOpen(false); } }} style={{ background: "transparent", border: "none", color: locked ? "#d1a3a0" : "#b42318", fontSize: 16, fontWeight: 600, cursor: locked ? "default" : "pointer" }}>Clear all</button>
               <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-                <button type="button" onClick={save} disabled={!effCategoryId || locked} title={locked ? "Unlock the row first" : undefined} style={{ background: (effCategoryId && !locked) ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 13, fontWeight: 700, cursor: (effCategoryId && !locked) ? "pointer" : "default" }}>Save</button>
+                <button type="button" onClick={() => setOpen(false)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "8px 16px", fontSize: 16, cursor: "pointer" }}>Cancel</button>
+                <button type="button" onClick={save} disabled={!effCategoryId || locked} title={locked ? "Unlock the row first" : undefined} style={{ background: (effCategoryId && !locked) ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 7, padding: "8px 18px", fontSize: 16, fontWeight: 700, cursor: (effCategoryId && !locked) ? "pointer" : "default" }}>Save</button>
               </div>
             </div>
           </div>
@@ -24448,7 +25900,7 @@ function CollectionSkuCell({
   const trimmed = draft.trim();
   const blank = !trimmed;
   const typedBase = (!blank && !trimmed.includes("\n")) ? deriveCollectionSkuBase(trimmed) : "";
-  const btnStyle: React.CSSProperties = { background: "#eef2ff", border: "1px solid #c7d2fe", color: "#3730a3", borderRadius: 5, padding: "2px 6px", fontSize: 10, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
+  const btnStyle: React.CSSProperties = { background: "#eef2ff", border: "1px solid #c7d2fe", color: "#3730a3", borderRadius: 5, padding: "2px 6px", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
   return (
     <div style={{ display: "flex", flexDirection: "column", width: "100%", gap: 3 }}>
       <CollectionTextCell value={value} draft={draft} setDraft={setDraft} onCommit={onCommit} />
@@ -24484,7 +25936,7 @@ function CollectionPriceAudCell({ rupees, inrPerAud, currency = "INR", thbPerAud
         A${aud.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
       </span>
       {effectiveRate != null && effectiveRate > 0 && (
-        <span style={{ fontSize: 10, color: "#9ca3af" }}>
+        <span style={{ fontSize: 12, color: "#9ca3af" }}>
           {symbol}{effectiveRate.toFixed(2)}/A$
         </span>
       )}
@@ -24629,7 +26081,7 @@ function CollectionPriceRupeesCell({
           <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3, width: "100%" }}>
             <CollectionStylePicker productInfo={productInfo} currentName={rowName} onPick={(styleId) => { onPickStyleOverride(styleId); setReselect(false); }} pickedStyleName={overrideStyleName || (costBreakdown?.styleName ?? null)} />
             <TitleFabricPicker fabrics={allFabrics} currentTitle={rowName} onPick={(fabricKey) => { onPickFabric(fabricKey); onClearPrice(); setReselect(false); }} />
-            <button type="button" onClick={() => setReselect(false)} style={{ background: "transparent", border: "none", color: "#9ca3af", fontSize: 10, cursor: "pointer", padding: 0, lineHeight: 1.4 }}>cancel</button>
+            <button type="button" onClick={() => setReselect(false)} style={{ background: "transparent", border: "none", color: "#9ca3af", fontSize: 12, cursor: "pointer", padding: 0, lineHeight: 1.4 }}>cancel</button>
           </div>
         ) : (
           <CostFallbacks
@@ -24658,7 +26110,7 @@ function CollectionPriceRupeesCell({
           fabric"). The pick style/fabric/price buttons only show when there's
           no cost yet. */}
       {overrideStyleName && (
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, fontSize: 10, color: "#6b7280", paddingBottom: 2 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 4, fontSize: 12, color: "#6b7280", paddingBottom: 2 }}>
           <span title="This row uses an explicit style override">Style: {overrideStyleName}</span>
           <button
             type="button"
@@ -24711,7 +26163,7 @@ function CollectionStylePicker({
         style={{
           width: "100%", textAlign: "center",
           background: "transparent", border: "1px dashed #d1d5db",
-          borderRadius: 5, padding: "3px 6px", fontSize: 10,
+          borderRadius: 5, padding: "3px 6px", fontSize: 12,
           color: "#6b7280", cursor: "pointer", whiteSpace: "nowrap",
         }}
         title={pickedStyleName
@@ -24855,11 +26307,11 @@ function CollectionEtaCell({ value, shipmentEta, shipment, onCommit }: { value: 
         {shipmentEta && <span style={{ fontSize: 14, fontWeight: 600, color: "#0e7490" }}>{formatPortalDate(shipmentEta)}</span>}
         {shipment ? (
           <>
-            <span style={{ fontSize: 10, fontWeight: 700, color: "#0369a1", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={shipment.label}>{shipment.label}</span>
-            <span style={{ fontSize: 9, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.3, borderRadius: 4, padding: "1px 6px", background: shipment.partial ? "#fef3c7" : "#dcfce7", color: shipment.partial ? "#92400e" : "#166534" }}>{shipment.partial ? "Partial" : "Whole"}</span>
+            <span style={{ fontSize: 12, fontWeight: 700, color: "#0369a1", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={shipment.label}>{shipment.label}</span>
+            <span style={{ fontSize: 11, fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.3, borderRadius: 4, padding: "1px 6px", background: shipment.partial ? "#fef3c7" : "#dcfce7", color: shipment.partial ? "#92400e" : "#166534" }}>{shipment.partial ? "Partial" : "Whole"}</span>
           </>
         ) : (
-          <span style={{ fontSize: 9, color: "#0891b2", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.3 }}>shipment</span>
+          <span style={{ fontSize: 11, color: "#0891b2", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.3 }}>shipment</span>
         )}
       </div>
     );
@@ -25104,9 +26556,9 @@ function DropboxPickerTile({ r, added, selected, onToggle }: {
             style={{ position: "absolute", bottom: 6, left: 6, width: 32, height: 32, borderRadius: "50%", background: "rgba(0,0,0,0.65)", color: "#fff", border: "2px solid rgba(255,255,255,0.85)", cursor: "pointer", fontSize: 13, display: "flex", alignItems: "center", justifyContent: "center", paddingLeft: 3, boxShadow: "0 1px 4px rgba(0,0,0,0.4)" }}
           >▶</button>
         )}
-        {isVideo && <span style={{ position: "absolute", bottom: 6, right: 6, background: "rgba(0,0,0,0.6)", color: "#fff", borderRadius: 4, padding: "1px 6px", fontSize: 10, fontWeight: 800, pointerEvents: "none" }}>video</span>}
+        {isVideo && <span style={{ position: "absolute", bottom: 6, right: 6, background: "rgba(0,0,0,0.6)", color: "#fff", borderRadius: 4, padding: "1px 6px", fontSize: 12, fontWeight: 800, pointerEvents: "none" }}>video</span>}
         {added ? (
-          <span style={{ position: "absolute", top: 4, left: 4, background: "#0d9488", color: "#fff", borderRadius: 4, padding: "2px 6px", fontSize: 10, fontWeight: 800 }}>✓ Added</span>
+          <span style={{ position: "absolute", top: 4, left: 4, background: "#0d9488", color: "#fff", borderRadius: 4, padding: "2px 6px", fontSize: 12, fontWeight: 800 }}>✓ Added</span>
         ) : selected ? (
           <span style={{ position: "absolute", top: 4, left: 4, background: "#0061FF", color: "#fff", borderRadius: "50%", width: 22, height: 22, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 800 }}>✓</span>
         ) : null}
@@ -25115,7 +26567,7 @@ function DropboxPickerTile({ r, added, selected, onToggle }: {
       <div
         onClick={() => { if (!added) onToggle(); }}
         title={r.name}
-        style={{ fontSize: 10.5, lineHeight: 1.25, color: "#374151", fontWeight: 600, padding: "5px 6px", borderTop: "1px solid #eef2f7", cursor: added ? "default" : "pointer", wordBreak: "break-word", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}
+        style={{ fontSize: 12.5, lineHeight: 1.25, color: "#374151", fontWeight: 600, padding: "5px 6px", borderTop: "1px solid #eef2f7", cursor: added ? "default" : "pointer", wordBreak: "break-word", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}
       >{r.name}</div>
       {playing && videoUrl && typeof document !== "undefined" && createPortal(
         <div onClick={() => setPlaying(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.82)", zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", padding: 24 }}>
@@ -25252,7 +26704,7 @@ function RowImagePreview({ images }: { images: CollectionImageEntry[] }) {
     return (
       <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 5, color: "#9ca3af", background: "#f3f4f6" }}>
         <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="M21 15l-5-5L5 21" /></svg>
-        <span style={{ fontSize: 10.5, fontWeight: 600 }}>No preview</span>
+        <span style={{ fontSize: 12.5, fontWeight: 600 }}>No preview</span>
       </div>
     );
   }
@@ -25519,6 +26971,7 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
       const fd = new FormData();
       fd.set("image", dataUrl);
       fd.set("productName", productName ?? "");
+      fd.set("fileName", entry.filename || (/^https?:/.test(entry.thumb) ? entry.thumb : ""));
       const res = await fetch("/api/ai-alt-text", { method: "post", body: fd });
       const json = await res.json() as { ok?: boolean; text?: string; error?: string };
       if (json.ok && json.text) { setAlt(json.text); onChange(json.text); }
@@ -25529,14 +26982,14 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <span style={{ fontSize: 10, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", letterSpacing: 0.3 }}>Alt text</span>
+        <span style={{ fontSize: 12, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", letterSpacing: 0.3 }}>Alt text</span>
         {!readOnly && (
           <button
             type="button"
             onClick={generate}
             disabled={busy}
             title="Generate alt text from this image with AI"
-            style={{ border: "none", borderRadius: 5, cursor: busy ? "wait" : "pointer", fontSize: 10, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "2px 7px" }}
+            style={{ border: "none", borderRadius: 5, cursor: busy ? "wait" : "pointer", fontSize: 12, fontWeight: 700, color: "#fff", background: busy ? "#9ca3af" : "#111827", padding: "2px 7px" }}
           >{busy ? "…" : (alt ? "✨ Redo" : "✨ AI")}</button>
         )}
       </div>
@@ -25549,7 +27002,7 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
         rows={5}
         style={{ width: "100%", boxSizing: "border-box", border: "1px solid #e5e7eb", borderRadius: 6, padding: "8px 10px", fontSize: 13, minHeight: 92, resize: "vertical", fontFamily: "inherit", color: "#374151", lineHeight: 1.4, background: readOnly ? "#f9fafb" : "#fff", cursor: readOnly ? "default" : "text" }}
       />
-      {err && <span style={{ fontSize: 10, color: "#b45309" }}>{err}</span>}
+      {err && <span style={{ fontSize: 12, color: "#b45309" }}>{err}</span>}
     </div>
   );
 }
@@ -25558,7 +27011,7 @@ function CollectionImageAltEditor({ entry, productName, onChange, readOnly = fal
 // add more. Saves immediately via onCommit on every change so the user
 // can close at any time without losing edits.
 function CollectionImageManagerModal({
-  images, busy, locked = false, unlocking = false, onUnlock, productInfo, collectionId, rowName, onClose, onAddFiles, onCommit, onAddEntries, dupNotice, onPickFile, onPickStyleName, fileRef,
+  images, busy, locked = false, unlocking = false, onUnlock, productInfo, collectionId, rowName, onClose, onAddFiles, onCommit, onAddEntries, dupNotice, onPickFile, onPickStyleName, fileRef, startWithDropbox = false,
 }: {
   images: CollectionImageEntry[];
   busy: boolean;
@@ -25576,8 +27029,9 @@ function CollectionImageManagerModal({
   onPickFile: () => void;
   onPickStyleName?: (styleName: string) => void;
   fileRef: React.RefObject<HTMLInputElement | null>;
+  startWithDropbox?: boolean;
 }) {
-  const [dropboxOpen, setDropboxOpen] = useState(false);
+  const [dropboxOpen, setDropboxOpen] = useState(startWithDropbox);
   const [piSearch, setPiSearch] = useState("");
   // Product-info style images are fetched on demand (the Collections page ships
   // an image-stripped product-info for speed). Search runs server-side, and the
@@ -25880,7 +27334,7 @@ function CollectionImageManagerModal({
                           <img src={s.imageUrl} alt={s.name} loading="lazy" style={{ width: "100%", height: "100%", objectFit: "contain" }} />
                         </div>
                         <div style={{ fontSize: 11, fontWeight: 600, color: "#111827", textAlign: "center", lineHeight: 1.2 }}>{s.name}</div>
-                        {alreadyAdded && <div style={{ fontSize: 10, color: "#0d9488", fontWeight: 700 }}>✓ Added</div>}
+                        {alreadyAdded && <div style={{ fontSize: 12, color: "#0d9488", fontWeight: 700 }}>✓ Added</div>}
                       </button>
                     );
                   })}
@@ -26047,7 +27501,7 @@ function CollectionDuplicateFromCell({
         </button>
         {(value || suggestion) && (
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <span style={{ fontSize: 10, color: isSuggested ? "#059669" : "#9ca3af", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            <span style={{ fontSize: 12, color: isSuggested ? "#059669" : "#9ca3af", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
               {value ? "duplicated" : "suggested — click to apply"}
             </span>
             <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
@@ -28940,7 +30394,9 @@ async function reconcileProductionCutRecord(orderId: number, actorName: string |
       } else if (opts.allowCreate) {
         // First-time cut (On Order → On Production). Stamp the cut date + log it.
         const productionDate = order.productionDate ?? new Date();
-        if (!order.productionDate) await prisma.supplierOrder.update({ where: { id: orderId }, data: { productionDate } });
+        // Auto ETA: 30 days after the cut date (staff can still edit it afterwards).
+        const eta = new Date(productionDate.getTime() + 30 * 24 * 60 * 60 * 1000);
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: order.productionDate ? { eta } : { productionDate, eta } });
         await prisma.productionCutRecord.create({
           data: {
             shop: order.shop, supplierOrderId: orderId, productId: order.productId ?? null,
@@ -34283,9 +35739,14 @@ function MentionableTextarea({
         flexDirection: "column",
         width: "100%",
         height: "100%",
-        minHeight: 100,
+        minHeight: 110,
       }
     : s.noteTagWrap;
+  // The textarea sits ABSOLUTELY inside the cell, so its text never adds to the
+  // row height (a %-height textarea in a table cell grows the row as you type).
+  // The row's height comes from the other cells; the note scrolls inside. The
+  // full note is always in the 💬 drawer.
+  const fillLayerStyle: React.CSSProperties = { position: "absolute", inset: 0, display: "flex", flexDirection: "column" };
   const textareaBase: React.CSSProperties = fillCell
     ? {
         ...s.restockNoteTextarea,
@@ -34300,8 +35761,7 @@ function MentionableTextarea({
       }
     : s.restockNoteTextarea;
 
-  return (
-    <div style={cellWrapStyle}>
+  const textareaEl = (
       <textarea
         ref={textareaRef}
         value={text}
@@ -34315,6 +35775,10 @@ function MentionableTextarea({
         style={{ ...textareaBase, ...(textareaStyle ?? {}) }}
         placeholder={placeholder}
       />
+  );
+  return (
+    <div style={cellWrapStyle}>
+      {fillCell ? <div style={fillLayerStyle}>{textareaEl}</div> : textareaEl}
       {focused && suggestions.length > 0 && suggestionsRect && typeof document !== "undefined" && createPortal(
         <div
           style={{

@@ -1,6 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
+import { PORTAL_USERS_KEY, normalizePortalMessageUsers, NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server";
 
 // Threads a user has marked "handled". Single settings row: { [threadKey]: {by, at} }.
 export const THREADS_RESOLVED_KEY = "portal-threads-resolved-v1";
@@ -54,6 +54,25 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     field,
   };
   const currentUserId = await currentUserIdFor(request).catch(() => null);
+  // Older collection notes that were never synced (e.g. no @-tag) have no
+  // message yet — create the note record from the cell text so the drawer
+  // always shows the note.
+  if (entityType === "collection_row" && entityKey) {
+    const hasTop = await prisma.portalMessage.count({ where: { ...where, parentMessageId: null } }).catch(() => 1);
+    if (!hasTop) {
+      const coll = await prisma.collection.findUnique({ where: { id: entityId }, select: { rows: true } }).catch(() => null);
+      const rows = Array.isArray(coll?.rows) ? (coll!.rows as Array<Record<string, unknown>>) : [];
+      const row = rows.find((r) => String(r?.__rowKey ?? "") === entityKey);
+      const text = String(row?.[field] ?? "").trim();
+      if (text) {
+        await upsertNoteRecord({
+          entityType, orderId: entityId, entityKey, field, text,
+          fromName: null,
+          productTitle: String(row?.name ?? row?.title ?? "") || null,
+        }).catch(() => {});
+      }
+    }
+  }
   const rawMessages = await prisma.portalMessage.findMany({
     where,
     orderBy: { createdAt: "asc" },
@@ -73,6 +92,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     if (!groups.has(key)) { groups.set(key, []); order.push(key); }
     groups.get(key)!.push(m);
   }
+  // Show the note record (the cell's CURRENT text) as the original note.
+  const noteIdx = order.findIndex((k) => groups.get(k)!.some((m: { userId: string; parentMessageId: number | null }) => m.userId === NOTE_RECORD_USER_ID && m.parentMessageId === null));
+  if (noteIdx > 0) order.unshift(...order.splice(noteIdx, 1));
   const messages = order.map((key) => {
     const copies = groups.get(key)!;
     const rep = copies[0];

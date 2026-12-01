@@ -5,11 +5,11 @@ import prisma from "./db.server";
 // Shopify:
 //  • LOCKED rows ("Shopify is the source of truth") get the FULL pull (incl.
 //    price + images), as before.
-//  • UNLOCKED rows now also mirror Shopify's DESCRIPTIVE fields (description,
-//    SEO, category, tags, type, vendor, status, HS/country) so a Shopify edit
-//    shows up in the portal without re-locking — but NEVER price, images, name,
-//    quantities or SKU/barcode (portal-managed), and never a field the user has
-//    edited in the portal but not yet pushed (tracked in __shopifyEditedFields).
+//  • UNLOCKED rows mirror the same fields too (name, price, SKU/barcode,
+//    description, SEO, tags, colour, category, images, status…) so a save in
+//    Shopify always shows up in the portal — except a field the user has edited
+//    in the portal but not yet pushed (tracked in __shopifyEditedFields).
+//    Size quantities are never touched (portal-only).
 
 const API_VERSION = "2025-10";
 const numeric = (s: unknown) => String(s ?? "").replace(/\D/g, "");
@@ -20,14 +20,10 @@ const K_LOCKED = "__shopifyLocked";
 const K_CATEGORY = "__categoryMetafields";
 const K_EDITED = "__shopifyEditedFields";
 const K_STATUS = "__shopifyStatus";
+// Shopify Search & Discovery "complementary products" metafield.
+const COMPL_NS = "shopify--discovery--product_recommendation";
+const COMPL_KEY = "complementary_products";
 
-// Descriptive fields safe to mirror into an UNLOCKED row (Shopify → portal).
-// Excludes price (compareAtPrice) and images (modelPicture) — those stay
-// portal-managed; name / quantities / SKU aren't in the pulled set at all.
-const UNLOCKED_SYNC_KEYS = new Set<string>([
-  "description", "productType", "vendor", "seoTitle", "seoDescription",
-  "hsCode", "countryOfOrigin", "tags", K_STATUS, K_CATEGORY,
-]);
 
 async function gql(shop: string, token: string, query: string, variables: Record<string, unknown>) {
   const res = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
@@ -75,19 +71,19 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   const json = await gql(shop, accessToken, `
     query CollectionsSyncPull($id: ID!) {
       product(id: $id) {
-        id status descriptionHtml productType vendor tags
+        id status title descriptionHtml productType vendor tags templateSuffix
         seo { title description }
         category { id fullName }
-        media(first: 25) { nodes { ... on MediaImage { image { url } } } }
+        media(first: 25) { nodes { ... on MediaImage { id alt image { url } } } }
         metafields(first: 250) {
           nodes {
             namespace key type value
             definition { name }
-            references(first: 40) { nodes { __typename ... on Metaobject { id displayName type } } }
+            references(first: 40) { nodes { __typename ... on Metaobject { id displayName type } ... on Product { id title } } }
             reference { __typename ... on Metaobject { id displayName type } }
           }
         }
-        variants(first: 1) { nodes { compareAtPrice inventoryItem { harmonizedSystemCode countryCodeOfOrigin } } }
+        variants(first: 100) { nodes { price compareAtPrice sku barcode inventoryItem { harmonizedSystemCode countryCodeOfOrigin } } }
       }
     }
   `, { id: `gid://shopify/Product/${num}` }).catch(() => null);
@@ -110,19 +106,75 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   // product activated in Shopify shows as linked+active here and a later push
   // never reverts it. Reserved row key, not a user field.
   if (product.status) pulled[K_STATUS] = String(product.status);
+  // Name / price / SKU / barcode — so an UNLOCK (and a locked row's webhook sync)
+  // brings the portal fully up to date with Shopify before any portal push.
+  // Only set when Shopify actually has a value, so an odd/partial read never
+  // blanks a portal cell. SKU + barcode are one line per variant, in Shopify's
+  // variant order (same multi-line format the portal's SKU/Barcode cells use).
+  const vNodes: Array<{ price?: string; sku?: string | null; barcode?: string | null }> = product.variants?.nodes ?? [];
+  const title = String(product.title ?? "").trim();
+  if (title) pulled.name = title;
+  // Theme template ("" = Default product).
+  if (product.templateSuffix !== undefined) pulled.templateSuffix = String(product.templateSuffix ?? "");
+  if (v0.price != null && String(v0.price).trim() !== "") pulled.price = String(Number(v0.price));
+  const skuLines = vNodes.map((v) => String(v?.sku ?? "").trim()).filter(Boolean);
+  if (skuLines.length) pulled.sku = skuLines.join("\n");
+  const barcodeLines = vNodes.map((v) => String(v?.barcode ?? "").trim()).filter(Boolean);
+  if (barcodeLines.length) pulled.barcode = barcodeLines.join("\n");
+  // Complementary products (Search & Discovery metafield) → [{id,title}] JSON.
+  {
+    const mf = (product.metafields?.nodes ?? []).find((m: any) => String(m?.namespace ?? "") === COMPL_NS && String(m?.key ?? "") === COMPL_KEY);
+    const refs: Array<{ id: string; title: string }> = (mf?.references?.nodes ?? [])
+      .filter((r: any) => r?.__typename === "Product" && r?.id)
+      .map((r: any) => ({ id: String(r.id), title: String(r.title ?? "") }));
+    pulled.complementaryProducts = refs.length ? JSON.stringify(refs) : "";
+    // 2+ complementary products in Shopify = the checklist item is done.
+    if (refs.length >= 2) pulled.complProducts = "1";
+  }
+  // colour / categories custom metafields (list types come back as JSON arrays).
+  for (const key of ["colour", "categories"]) {
+    const mf = (product.metafields?.nodes ?? []).find((m: any) => String(m?.namespace ?? "") === "custom" && String(m?.key ?? "") === key);
+    const raw = String(mf?.value ?? "").trim();
+    if (!raw) continue;
+    let val = raw;
+    if (String(mf?.type ?? "").startsWith("list.")) {
+      try { const arr = JSON.parse(raw); if (Array.isArray(arr)) val = arr.map((x) => String(x).trim()).filter(Boolean).join(", "); } catch { /* keep raw */ }
+    }
+    if (val) pulled[key] = val;
+  }
   // Tags: mirror Shopify's, but never remove the pre-order system tags.
   {
     const kept = shopTags.filter((t: string) => { const s = t.toLowerCase(); return s !== "pre-order" && !s.startsWith("pre-order: ") && !s.startsWith("pre-order ships "); });
     if (product.tags !== undefined) pulled.tags = kept.join(", ");
   }
-  // Images → Model Picture (JSON array of CDN URLs). Only when Shopify has
+  // Images → Model Picture: [{thumb: CDN url, alt, src: "shopify-media:<id>"}]
+  // — the alt text shows in the portal, and `src` lets an alt-only edit update
+  // the existing Shopify media instead of re-uploading. Only when Shopify has
   // images, so an empty/partial fetch never wipes the row.
-  const imageUrls: string[] = (product.media?.nodes ?? [])
-    .map((n: { image?: { url?: string } }) => String(n?.image?.url ?? ""))
-    .filter((u: string) => !!u);
-  if (imageUrls.length) pulled.modelPicture = JSON.stringify(imageUrls);
+  const images = (product.media?.nodes ?? [])
+    .map((n: { id?: string; alt?: string | null; image?: { url?: string } }) => ({ thumb: String(n?.image?.url ?? ""), alt: String(n?.alt ?? "").trim(), id: String(n?.id ?? "") }))
+    .filter((x: { thumb: string }) => !!x.thumb);
+  if (images.length) pulled.modelPicture = JSON.stringify(images.map((x: { thumb: string; alt: string; id: string }) => ({ thumb: x.thumb, ...(x.alt ? { alt: x.alt } : {}), ...(x.id ? { src: `shopify-media:${x.id}` } : {}) })));
   const catBlob = buildCategoryBlob(product);
   if (catBlob) pulled[K_CATEGORY] = JSON.stringify(catBlob);
+  // Publishing (sales channels + scheduled date). Separate query because it
+  // needs the read_publications permission — if that's missing it simply
+  // fails and the rest of the pull still works.
+  try {
+    const pj = await gql(shop, accessToken, `
+      query CollectionsSyncPubs($id: ID!) {
+        product(id: $id) { resourcePublicationsV2(first: 30, onlyPublished: false) { nodes { isPublished publishDate publication { id } } } }
+      }
+    `, { id: `gid://shopify/Product/${num}` });
+    const nodes: Array<{ isPublished?: boolean; publishDate?: string | null; publication?: { id?: string } }> | undefined = pj?.data?.product?.resourcePublicationsV2?.nodes;
+    if (Array.isArray(nodes)) {
+      const now = Date.now();
+      const on = nodes.filter((n) => n?.publication?.id && (n.isPublished || (n.publishDate && Date.parse(n.publishDate) > now)));
+      pulled.publishChannels = JSON.stringify(on.map((n) => String(n.publication!.id)));
+      const future = on.map((n) => n.publishDate ? Date.parse(n.publishDate) : 0).filter((t) => t > now).sort((a, b) => a - b)[0];
+      pulled.publishAt = future ? new Date(future).toISOString() : "";
+    }
+  } catch { /* no permission yet — leave publishing untouched */ }
   return pulled;
 }
 
@@ -172,12 +224,13 @@ export async function syncCollectionRowsForProduct(shop: string, productId: unkn
         return { ...row, ...pulled };
       }
 
-      // Unlocked: mirror only descriptive fields, skip anything the user is
-      // mid-editing, and only when the value actually differs (so a Shopify save
-      // doesn't needlessly bump every linked collection's updatedAt).
+      // Unlocked: mirror EVERYTHING from Shopify (so the portal is always up to
+      // date after a save in Shopify), except fields the user has edited in the
+      // portal and not yet pushed. Only apply values that actually differ (so a
+      // Shopify save doesn't needlessly bump every linked collection's updatedAt).
       const apply: Record<string, string> = {};
       for (const [k, v] of Object.entries(pulled)) {
-        if (!UNLOCKED_SYNC_KEYS.has(k) || edited.has(k)) continue;
+        if (edited.has(k)) continue;
         if (String(row?.[k] ?? "") !== v) apply[k] = v;
       }
       if (!Object.keys(apply).length) return row;

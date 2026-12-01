@@ -11,6 +11,7 @@ import { startMissedPreorderCaptureScheduler } from "./preorder/preorder-missed-
 import { startPreorderReconcileSweepScheduler } from "./preorder/preorder-reconcile.server";
 import { startPreorderReholdScheduler } from "./preorder/preorder-fulfillment.server";
 import { backgroundJobsEnabled } from "./background-jobs.server";
+import { startBackInStockSweepScheduler } from "./preorder/backinstock-maintenance.server";
 
 // Background jobs act on the LIVE Shopify store, so they only run in the real
 // production environment. Isolated test copies (e.g. a Railway fork, whose
@@ -35,6 +36,9 @@ if (backgroundJobsEnabled()) {
   // reserved but somehow not held (so a hold that hiccupped never leaves a
   // pre-order sitting as a normal unfulfilled order in the picking app).
   startPreorderReholdScheduler();
+  // Every 30 min: re-check products with waiting Back in Stock signups so a
+  // missed/failed webhook never leaves a customer un-notified.
+  startBackInStockSweepScheduler();
 } else {
   console.warn(`[portal] background jobs NOT started (environment: ${process.env.RAILWAY_ENVIRONMENT_NAME ?? "unknown"}, PORTAL_BACKGROUND_JOBS=${process.env.PORTAL_BACKGROUND_JOBS ?? "unset"})`);
 }
