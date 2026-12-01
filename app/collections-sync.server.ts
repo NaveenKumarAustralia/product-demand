@@ -5,11 +5,11 @@ import prisma from "./db.server";
 // Shopify:
 //  • LOCKED rows ("Shopify is the source of truth") get the FULL pull (incl.
 //    price + images), as before.
-//  • UNLOCKED rows now also mirror Shopify's DESCRIPTIVE fields (description,
-//    SEO, category, tags, type, vendor, status, HS/country) so a Shopify edit
-//    shows up in the portal without re-locking — but NEVER price, images, name,
-//    quantities or SKU/barcode (portal-managed), and never a field the user has
-//    edited in the portal but not yet pushed (tracked in __shopifyEditedFields).
+//  • UNLOCKED rows mirror the same fields too (name, price, SKU/barcode,
+//    description, SEO, tags, colour, category, images, status…) so a save in
+//    Shopify always shows up in the portal — except a field the user has edited
+//    in the portal but not yet pushed (tracked in __shopifyEditedFields).
+//    Size quantities are never touched (portal-only).
 
 const API_VERSION = "2025-10";
 const numeric = (s: unknown) => String(s ?? "").replace(/\D/g, "");
@@ -21,13 +21,6 @@ const K_CATEGORY = "__categoryMetafields";
 const K_EDITED = "__shopifyEditedFields";
 const K_STATUS = "__shopifyStatus";
 
-// Descriptive fields safe to mirror into an UNLOCKED row (Shopify → portal).
-// Excludes price (compareAtPrice) and images (modelPicture) — those stay
-// portal-managed; name / quantities / SKU aren't in the pulled set at all.
-const UNLOCKED_SYNC_KEYS = new Set<string>([
-  "description", "productType", "vendor", "seoTitle", "seoDescription",
-  "hsCode", "countryOfOrigin", "tags", K_STATUS, K_CATEGORY,
-]);
 
 async function gql(shop: string, token: string, query: string, variables: Record<string, unknown>) {
   const res = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
@@ -196,12 +189,13 @@ export async function syncCollectionRowsForProduct(shop: string, productId: unkn
         return { ...row, ...pulled };
       }
 
-      // Unlocked: mirror only descriptive fields, skip anything the user is
-      // mid-editing, and only when the value actually differs (so a Shopify save
-      // doesn't needlessly bump every linked collection's updatedAt).
+      // Unlocked: mirror EVERYTHING from Shopify (so the portal is always up to
+      // date after a save in Shopify), except fields the user has edited in the
+      // portal and not yet pushed. Only apply values that actually differ (so a
+      // Shopify save doesn't needlessly bump every linked collection's updatedAt).
       const apply: Record<string, string> = {};
       for (const [k, v] of Object.entries(pulled)) {
-        if (!UNLOCKED_SYNC_KEYS.has(k) || edited.has(k)) continue;
+        if (edited.has(k)) continue;
         if (String(row?.[k] ?? "") !== v) apply[k] = v;
       }
       if (!Object.keys(apply).length) return row;
