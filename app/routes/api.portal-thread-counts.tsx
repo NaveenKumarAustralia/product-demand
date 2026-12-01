@@ -1,6 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { readPortalRequestIdentity, canReadPortalThreadPage } from "../mcp/portal-session.server.mjs";
+import { readPortalRequestIdentity, canReadPortalCollectionParent, canReadPortalThreadPage, portalSupplierThreadCountFilter } from "../mcp/portal-session.server.mjs";
 
 // Returns total + per-user-unread message counts grouped by thread
 // key for a given entityType (and optionally entityId). Used by the
@@ -18,13 +18,18 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
   const entityType = url.searchParams.get("entityType")?.trim();
   if (!entityType) return Response.json({ counts: [] }, { headers: { "Cache-Control": "no-store" } });
-  if (!canReadPortalThreadPage(identity, entityType)) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+  if (entityType !== "supplier_order" && !canReadPortalThreadPage(identity, entityType)) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
   const entityIdRaw = url.searchParams.get("entityId");
   const entityId = entityIdRaw ? Number(entityIdRaw) : null;
 
   const where: Record<string, unknown> = { entityType };
-  if (entityType === "supplier_order" && !canReadPortalThreadPage(identity, entityType, "sample_notes")) where.field = { not: "sample_notes" };
+  if (entityType === "supplier_order") {
+    const filter = portalSupplierThreadCountFilter(identity);
+    if (!filter) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+    Object.assign(where, filter);
+  }
   if (entityIdRaw !== null && (!Number.isSafeInteger(entityId) || Number(entityId) < 0 || !entityIdRaw.trim())) return new Response("Invalid entity", { status: 400, headers: { "Cache-Control": "no-store" } });
+  if (entityType === "collection_row" && (entityId === null || !(await canReadPortalCollectionParent(prisma, identity, entityId)))) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
   if (entityId !== null) where.orderId = entityId;
 
   const totals = await prisma.portalMessage.groupBy({

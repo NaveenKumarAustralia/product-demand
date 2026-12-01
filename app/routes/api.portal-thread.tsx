@@ -1,6 +1,6 @@
 import type { LoaderFunctionArgs, ActionFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { readPortalRequestIdentity, canReadPortalThreadPage, isSameOriginPortalMutation } from "../mcp/portal-session.server.mjs";
+import { readPortalRequestIdentity, canReadPortalThreadPage, canReadPortalCollectionParent, isSameOriginPortalMutation } from "../mcp/portal-session.server.mjs";
 
 // Threads a user has marked "handled". Single settings row: { [threadKey]: {by, at} }.
 export const THREADS_RESOLVED_KEY = "portal-threads-resolved-v1";
@@ -30,6 +30,8 @@ async function readThread(request: Request, markRead: boolean) {
   const entityId = Number(entityIdRaw);
   if (!entityType || !field || !Number.isSafeInteger(entityId) || entityId < 0) return new Response("Invalid thread", { status: 400, headers: { "Cache-Control": "no-store" } });
   if (!canReadPortalThreadPage(identity, entityType, field)) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+
+  if (entityType === "collection_row" && !(await canReadPortalCollectionParent(prisma, identity, entityId))) return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
 
   const where = {
     entityType,

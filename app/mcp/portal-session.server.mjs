@@ -238,7 +238,7 @@ export function canReadPortalThreadPage(identity, entityType, field) {
     if (field === 'sample_notes') return canReadPortalPage(identity, 'samples');
     return canReadPortalPage(identity, 'restock');
   }
-  if (entityType === 'collection_row') return canReadPortalPage(identity, 'collections');
+  if (entityType === 'collection_row') return canReadPortalCollectionKind(identity, 'collection') || canReadPortalCollectionKind(identity, 'jj-new');
   if (entityType === 'fabric_row') return canReadPortalPage(identity, 'fabric');
   return false;
 }
@@ -262,4 +262,26 @@ export async function requirePortalDesignImageAccess(db, request, key, entity, n
   if (!identity) throw new Response('Unauthorized', { status: 401, headers: { 'Cache-Control': 'no-store' } });
   if (!canReadPortalDesignImage(identity, entity)) throw new Response('Forbidden', { status: 403, headers: { 'Cache-Control': 'no-store' } });
   return identity;
+}
+
+// Scope collection threads to the actual parent kind, not the selected page.
+export function canReadPortalCollectionKind(identity, kind) {
+  if (kind === 'collection') return canReadPortalPage(identity, 'collections');
+  if (kind === 'jj-new') return canReadPortalPage(identity, 'jj-new-products');
+  return false;
+}
+export async function canReadPortalCollectionParent(db, identity, id) {
+  if (!Number.isSafeInteger(id) || id <= 0 ||
+      (!canReadPortalCollectionKind(identity, 'collection') && !canReadPortalCollectionKind(identity, 'jj-new'))) return false;
+  const parent = await db.collection.findUnique({ where: { id }, select: { kind: true } });
+  return !!parent && canReadPortalCollectionKind(identity, parent.kind);
+}
+// Null means no permitted supplier-order threads. Empty object means both classes.
+export function portalSupplierThreadCountFilter(identity) {
+  const restock = canReadPortalPage(identity, 'restock');
+  const samples = canReadPortalPage(identity, 'samples');
+  if (restock && samples) return {};
+  if (restock) return { field: { not: 'sample_notes' } };
+  if (samples) return { field: 'sample_notes' };
+  return null;
 }

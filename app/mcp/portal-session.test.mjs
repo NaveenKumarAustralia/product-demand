@@ -254,3 +254,35 @@ test('design image policy follows Samples grant and Super Admin-only Vision Boar
   await revokeRegisteredPortalSession(f.store, registered);
   await denied(requirePortalDesignImageAccess(f.db, req, key, 'sample', now), 401);
 });
+
+import { canReadPortalCollectionKind, canReadPortalCollectionParent, portalSupplierThreadCountFilter } from './portal-session.server.mjs';
+test('collection threads and badges follow the actual collection kind', async () => {
+  const normal = { active: true, role: 'user', pageAccess: { collections: true } };
+  const jj = { active: true, role: 'user', pageAccess: { 'jj-new-products': true } };
+  let calls = 0;
+  const db = { collection: { findUnique: async (query) => {
+    calls++;
+    assert.deepEqual(query.select, { kind: true });
+    return ({ 1: { kind: 'collection' }, 2: { kind: 'jj-new' }, 3: { kind: 'unknown' } })[query.where.id] ?? null;
+  } } };
+  assert.equal(canReadPortalThreadPage(jj, 'collection_row', 'notes'), true);
+  assert.equal(await canReadPortalCollectionParent(db, normal, 1), true);
+  assert.equal(await canReadPortalCollectionParent(db, normal, 2), false);
+  assert.equal(await canReadPortalCollectionParent(db, jj, 1), false);
+  assert.equal(await canReadPortalCollectionParent(db, jj, 2), true);
+  assert.equal(await canReadPortalCollectionParent(db, jj, 99), false);
+  assert.equal(await canReadPortalCollectionParent(db, { ...jj, role: 'superadmin' }, 3), false);
+  assert.equal(canReadPortalCollectionKind({ ...jj, active: false }, 'jj-new'), false);
+  const before = calls;
+  assert.equal(await canReadPortalCollectionParent(db, jj, 0), false);
+  assert.equal(await canReadPortalCollectionParent(db, { ...jj, pageAccess: {} }, 2), false);
+  assert.equal(calls, before);
+});
+test('supplier badge counts permit samples-only without leaking restock notes', () => {
+  const staff = (pageAccess) => ({ active: true, role: 'user', pageAccess });
+  assert.deepEqual(portalSupplierThreadCountFilter(staff({ samples: true })), { field: 'sample_notes' });
+  assert.deepEqual(portalSupplierThreadCountFilter(staff({ restock: true })), { field: { not: 'sample_notes' } });
+  assert.deepEqual(portalSupplierThreadCountFilter(staff({ restock: true, samples: true })), {});
+  assert.equal(portalSupplierThreadCountFilter(staff({})), null);
+  assert.equal(portalSupplierThreadCountFilter({ ...staff({ samples: true }), active: false }), null);
+});
