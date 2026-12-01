@@ -24392,6 +24392,20 @@ function ProductEditorModal({
   };
 
   const [pubs, setPubs] = useState<null | { ok: boolean; list: Array<{ id: string; name: string }> }>(null);
+  // Judge.me stats + the style tag Judge.me groups on (e.g. "Frankie Dress" for
+  // "Frankie Dress Nila") — the tag-based product group shares reviews per style.
+  const [jm, setJm] = useState<null | { ok: boolean; error?: string; reviews?: number; rating?: number | null }>(null);
+  const handle = row[COL_ROW_SHOPIFY_HANDLE] ?? "";
+  useEffect(() => {
+    if (!linked || !handle) { setJm({ ok: false, error: "no_handle" }); return; }
+    let alive = true;
+    fetch(`/api/judgeme-product?handle=${encodeURIComponent(handle)}`).then((r) => r.json()).then((j) => { if (alive) setJm(j); }).catch(() => { if (alive) setJm({ ok: false, error: "failed" }); });
+    return () => { alive = false; };
+  }, [linked, handle]);
+  const nameWords = (draft.name ?? "").trim().split(/\s+/);
+  const styleGuess = nameWords.length > 2 ? nameWords.slice(0, -1).join(" ") : nameWords.join(" ");
+  const styleTag = (draft.tags ?? "").split(",").map((t) => t.trim()).filter((t) => t.split(/\s+/).length >= 2 && (draft.name ?? "").toLowerCase().startsWith(t.toLowerCase()) && t.toLowerCase() !== (draft.name ?? "").toLowerCase())
+    .sort((a, b) => b.length - a.length)[0] ?? "";
   useEffect(() => {
     if (!linked) return;
     let alive = true;
@@ -24661,6 +24675,23 @@ function ProductEditorModal({
                 {templateOptions.filter(Boolean).map((t) => <option key={t} value={t}>{t === "jj" ? "jj (product.jj)" : `product.${t}`}</option>)}
               </select>
             </div>
+
+            {linked && (
+              <div style={card}>
+                <h3 style={h}>Reviews (Judge.me)</h3>
+                {jm === null ? <span style={hint}>Loading…</span>
+                  : !jm.ok ? <span style={{ ...hint, color: "#8a4b00" }}>{jm.error === "no_token" ? "Add JUDGEME_PRIVATE_API_TOKEN in Railway to show reviews here." : jm.error === "bad_token" ? "Judge.me token was refused — check it in Railway." : "Couldn't load reviews."}</span>
+                  : (
+                    <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                      <span style={{ fontSize: 20, fontWeight: 700, color: "#303030" }}>{jm.rating != null ? `★ ${jm.rating.toFixed(1)}` : "★ —"}</span>
+                      <span style={{ fontSize: 15, color: "#616161" }}>{jm.reviews} review{jm.reviews === 1 ? "" : "s"}</span>
+                    </div>
+                  )}
+                {styleTag
+                  ? <span style={hint}>Shares reviews with its style via the tag <b>{styleTag}</b> (Judge.me tag-based product group).</span>
+                  : <span style={{ ...hint, color: "#8a4b00" }}>No style tag found (e.g. “{styleGuess}”). Add it under Tags so Judge.me can share this style's reviews.</span>}
+              </div>
+            )}
 
             <div style={card}>
               <h3 style={h}>Checklist</h3>
