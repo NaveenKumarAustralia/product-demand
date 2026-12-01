@@ -27,6 +27,7 @@ import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
 import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
+import { portalUserDirectory } from "./oauth-store.server";
 import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
 import {
   appendNote,
@@ -400,7 +401,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_vision_boards",
     title: "List vision boards",
-    description: "Read the names and item counts of saved vision boards. Choose the original or version 2 view.",
+    description: "Super Admin only. Read the names and item counts of saved vision boards. Choose the original or version 2 view.",
     inputSchema: { type: "object", properties: { version: { type: "integer", enum: [1, 2] }, limit: { type: "integer", minimum: 1, maximum: 50 } }, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -437,7 +438,7 @@ const readTools: ToolDef[] = [
   {
     name: "get_vision_board_detail",
     title: "Read vision board items",
-    description: "Read a specific vision board by ID and explicit version from list_vision_boards. Returns paginated item names, notes and v2 status; excludes images and raw custom JSON fields. Offset pages reflect current records, not a frozen snapshot.",
+    description: "Super Admin only. Read a specific vision board by ID and explicit version from list_vision_boards. Returns paginated item names, notes and v2 status; excludes images and raw custom JSON fields. Offset pages reflect current records, not a frozen snapshot.",
     inputSchema: { type: "object", properties: { board_id: { type: "integer", minimum: 1, maximum: 2147483647 }, version: { type: "integer", enum: [1, 2] }, offset: { type: "integer", minimum: 0, maximum: 10000 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["board_id", "version"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -1369,6 +1370,14 @@ export async function runTool(name: string, args: Record<string, unknown>, ctx: 
   if (!tool) return { isError: true, structured: { error: `Unknown tool ${name}` } };
   if (!ctx.principal.scopes.includes(tool.scope)) return { isError: true, structured: { error: `This connection lacks the ${tool.scope} permission` } };
   try {
+    // Match the portal UI: Vision Board is Super Admin only, even for an admin OAuth grant.
+    // Resolve the current role from the authenticated account, never from tool arguments.
+    if (name === "list_vision_boards" || name === "get_vision_board_detail") {
+      const user = await portalUserDirectory.getUser(ctx.principal.portalUserId);
+      if (!user?.active || user.isSuperAdmin !== true) {
+        return { isError: true, structured: { error: "Vision Board access requires an active Super Admin" } };
+      }
+    }
     return await tool.handler(args ?? {}, ctx);
   } catch (err) {
     if (err instanceof ToolInputError) return { isError: true, structured: { error: err.message }, text: err.message };

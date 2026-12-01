@@ -65,7 +65,7 @@ export interface OAuthStore {
 }
 
 /** Who may approve a connection, and who a token still acts for. */
-export type PortalApprover = { id: string; name: string; isAdmin: boolean; active: boolean };
+export type PortalApprover = { id: string; name: string; isAdmin: boolean; active: boolean; isSuperAdmin?: boolean };
 export interface PortalUserDirectory {
   verifyLogin(username: string, password: string): Promise<PortalApprover | null>;
   getUser(id: string): Promise<PortalApprover | null>;

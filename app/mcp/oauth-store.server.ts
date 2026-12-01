@@ -66,6 +66,7 @@ function toApprover(u: RawPortalUser): PortalApprover {
     id: String(u.id ?? ""),
     name: String(u.name ?? "").trim(),
     isAdmin: role === "superadmin" || role === "admin",
+    isSuperAdmin: role === "superadmin",
     active: u.active !== false,
   };
 }

@@ -204,7 +204,22 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const secondSample=await checkRead("get_sample_detail",{sample_id:fixtureSample.id,offset:1,limit:1});
     assert.equal(secondSample.iterations[0].version,1);
     assert.equal(secondSample.next_offset,null);
+    // Ordinary admins must not access the Super Admin-only Vision Board, even with a read grant.
+    const checkVisionDenied = async () => {
+      for (const [version,board] of [[1,boardV1],[2,boardV2]]) {
+        for (const [name,args] of [["list_vision_boards",{version,limit:1}],["get_vision_board_detail",{board_id:board.id,version,limit:1}]]) {
+          const denied = await call(name,args,designBearer);
+          assert.equal(denied.isError,true,name);
+          assert.deepEqual(denied.structuredContent,{error:"Vision Board access requires an active Super Admin"});
+        }
+      }
+    };
+    await checkVisionDenied();
+    // Synthetic fixture only. Same bearer must follow current role, not cached grant-time role.
+    await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
     for(const [version,board,expected] of [[1,boardV1,"First"],[2,boardV2,"First v2"]]){
+      const listedBoards=await checkRead("list_vision_boards",{version,limit:1});
+      assert.equal(listedBoards.boards[0].id,board.id);
       const first=await checkRead("get_vision_board_detail",{board_id:board.id,version,limit:1});
       assert.equal(first.version,version);
       assert.equal(first.board.id,board.id);
@@ -218,6 +233,9 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     }
     assert.equal((await call("get_sample_detail",{sample_id:2147483647},designBearer)).isError,true);
     assert.equal((await call("get_vision_board_detail",{board_id:2147483647,version:2},designBearer)).isError,true);
+    await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+    await checkVisionDenied();
+    assert.equal((await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1})).sample.id,fixtureSample.id);
     assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
     for (const name of ["preview_send_staff_message", "preview_send_fabric_staff_message", "preview_staff_thread_reply",
       "preview_create_production_order", "confirm_change", "cancel_change"]) {
