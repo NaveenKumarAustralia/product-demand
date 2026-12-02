@@ -286,3 +286,21 @@ test('supplier badge counts permit samples-only without leaking restock notes', 
   assert.equal(portalSupplierThreadCountFilter(staff({})), null);
   assert.equal(portalSupplierThreadCountFilter({ ...staff({ samples: true }), active: false }), null);
 });
+
+test('configured public HTTPS origin handles TLS termination without trusting forwarded headers', () => {
+  const request = (origin, headers = {}) => new Request('http://internal.example.test:8080/portal', {
+    method: 'POST', headers: { ...headers, origin },
+  });
+  const publicOrigin = 'https://portal.example.test';
+  assert.equal(isSameOriginPortalMutation(request(publicOrigin), publicOrigin), true);
+  assert.equal(isSameOriginPortalMutation(request(publicOrigin), publicOrigin + '/'), true);
+  for (const origin of ['http://portal.example.test', 'http://internal.example.test:8080', 'https://evil.example.test', 'null']) {
+    assert.equal(isSameOriginPortalMutation(request(origin, {
+      host: 'evil.example.test', 'x-forwarded-host': 'evil.example.test', 'x-forwarded-proto': 'https',
+    }), publicOrigin), false);
+  }
+  for (const invalid of ['', 'http://portal.example.test', 'https://portal.example.test/path', 'https://portal.example.test?x=1', 'https://user@portal.example.test', 'https://portal.example.test#x', 'https://portal.example.test,https://evil.example.test']) {
+    assert.equal(isSameOriginPortalMutation(request(publicOrigin), invalid), false);
+  }
+  assert.equal(isSameOriginPortalMutation(new Request('http://internal.example.test:8080/portal', { method: 'POST' }), publicOrigin), false);
+});

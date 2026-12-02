@@ -220,10 +220,22 @@ export async function removeLockedPortalStaffAccount(db, request, key, expected)
 // Browser mutations must originate from the same origin as the actual portal request.
 // Internal MCP dispatch has its separate in-process authentication boundary.
 export const isPortalSessionKeyConfigured = validKey;
-export function isSameOriginPortalMutation(request) {
+export function isSameOriginPortalMutation(request, configuredOrigin = process.env.PORTAL_PUBLIC_ORIGIN) {
   try {
     const origin = request.headers.get('origin');
-    return typeof origin === 'string' && origin !== 'null' && origin === new URL(request.url).origin;
+    if (typeof origin !== 'string' || origin === 'null') return false;
+    // Railway may terminate TLS before the app receives the request. Use a
+    // server-configured canonical HTTPS origin when supplied, never a
+    // client-controlled Host / X-Forwarded-* header to expand allowed origins.
+    let expected = new URL(request.url).origin;
+    if (configuredOrigin !== undefined) {
+      const canonical = new URL(configuredOrigin);
+      if (canonical.protocol !== 'https:' || canonical.username || canonical.password ||
+          canonical.pathname !== '/' || canonical.search || canonical.hash ||
+          (configuredOrigin !== canonical.origin && configuredOrigin !== canonical.origin + '/')) return false;
+      expected = canonical.origin;
+    }
+    return origin === expected;
   } catch { return false; }
 }
 
