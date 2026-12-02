@@ -13462,14 +13462,11 @@ async function seedRestockOrderFromCollectionRow(shop: string, accessToken: stri
     },
     select: { id: true },
   });
-  // If the collection row was already in a production stage, this brand-new order
-  // ENTERS production at creation time — no "On Order → On Production" status
-  // change will ever fire for it, so record the cut here. Keeps Production Cuts in
-  // parity with the restock page (which logs the cut on that transition).
-  const seededStatus = (row.status ?? "").trim() || "on_order";
-  if (FABRIC_CONSUMED_STATUSES.has(seededStatus)) {
-    await reconcileProductionCutRecord(created.id, actorName, { allowCreate: true });
-  }
+  // Creating the product in Shopify is NOT a cut. A production cut is logged only
+  // when a status genuinely moves On Order → a production stage (collection page
+  // or restock page). Seeding the order here — even if the row was already On
+  // Production — must never add a Production Cuts entry dated today.
+  void actorName;
   return created.id;
 }
 

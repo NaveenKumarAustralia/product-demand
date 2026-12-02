@@ -27,6 +27,22 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const apply = url.searchParams.get("apply") === "1";
   const all = url.searchParams.get("all") === "1";
 
+  // GET /api/production-cut-cleanup?orderId=2185          → show that order's cut record
+  // GET /api/production-cut-cleanup?orderId=2185&apply=1  → delete ONLY that order's cut record
+  // (for a wrongly-logged single entry, e.g. one created when a product was pushed to Shopify).
+  const orderIdParam = Number(url.searchParams.get("orderId") ?? "");
+  if (Number.isInteger(orderIdParam) && orderIdParam > 0) {
+    const recs = await prisma.productionCutRecord.findMany({
+      where: { supplierOrderId: orderIdParam },
+      select: { id: true, supplierOrderId: true, productTitle: true, qty: true, productionDate: true },
+    });
+    if (!apply) {
+      return Response.json({ ok: true, applied: false, orderId: orderIdParam, records: recs, hint: "Add &apply=1 to delete these." }, { headers: { "Cache-Control": "no-store" } });
+    }
+    const res = await prisma.productionCutRecord.deleteMany({ where: { supplierOrderId: orderIdParam } });
+    return Response.json({ ok: true, applied: true, orderId: orderIdParam, deleted: res.count, removed: recs }, { headers: { "Cache-Control": "no-store" } });
+  }
+
   const records = await prisma.productionCutRecord.findMany({
     select: { id: true, supplierOrderId: true, productTitle: true, qty: true, productionDate: true },
     orderBy: { productionDate: "desc" },
