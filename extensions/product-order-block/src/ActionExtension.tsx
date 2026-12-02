@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import {
   reactExtension,
   useApi,
@@ -41,6 +41,7 @@ function ProductOrderAction() {
   const [product, setProduct] = useState<ShopProduct | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const submitInFlight = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -112,6 +113,7 @@ function ProductOrderAction() {
   );
 
   async function handleSubmit() {
+    if (submitInFlight.current) return;
     if (!supplier.trim()) {
       setErrorMsg("Supplier name is required");
       return;
@@ -123,6 +125,7 @@ function ProductOrderAction() {
       return;
     }
 
+    submitInFlight.current = true;
     setErrorMsg(null);
     setSubmitting(true);
 
@@ -168,6 +171,7 @@ function ProductOrderAction() {
     } catch (e: any) {
       setErrorMsg(`Submit error: ${e?.message ?? String(e)}`);
     } finally {
+      submitInFlight.current = false;
       setSubmitting(false);
     }
   }
@@ -185,7 +189,7 @@ function ProductOrderAction() {
   if (successMsg) {
     return (
       <BlockStack gap="base">
-        <Banner status="success">{successMsg}</Banner>
+        <Banner tone="success">{successMsg}</Banner>
       </BlockStack>
     );
   }
@@ -197,7 +201,7 @@ function ProductOrderAction() {
       )}
       <Divider />
 
-      {errorMsg && <Banner status="critical">{errorMsg}</Banner>}
+      {errorMsg && <Banner tone="critical">{errorMsg}</Banner>}
 
       <TextField
         label="Supplier"
@@ -226,7 +230,7 @@ function ProductOrderAction() {
       <Text fontWeight="bold">Variants</Text>
 
       {variants.map((v, idx) => (
-        <BlockStack key={v.id} gap="extraSmall">
+        <BlockStack key={v.id} gap={true}>
           <Text>
             {v.title}{v.sku ? ` · ${v.sku}` : ""}
           </Text>
@@ -249,11 +253,11 @@ function ProductOrderAction() {
       <Divider />
 
       <InlineStack inlineAlignment="end" gap="base">
-        <Button onPress={() => close()} variant="plain">
+        <Button onPress={() => close()} variant="secondary" disabled={submitting}>
           Cancel
         </Button>
-        <Button onPress={handleSubmit} variant="primary" loading={submitting}>
-          Place Order
+        <Button onPress={handleSubmit} variant="primary" disabled={submitting}>
+          {submitting ? "Placing Order…" : "Place Order"}
         </Button>
       </InlineStack>
     </BlockStack>
