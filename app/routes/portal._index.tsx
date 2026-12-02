@@ -443,9 +443,18 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   })();
   const usersSetting = wrap(PORTAL_USERS_KEY);
+  // Resolve the same portal identity before loading restricted design records.
+  const users = normalizePortalUsers(usersSetting?.value);
+  const usersWithSeed = await ensureSuperAdmin(users);
+  const currentUser = getCurrentPortalUser(request, usersWithSeed);
+  const canViewSamples = canAccessDesignAction("get_sample_full", currentUser);
+  const canViewVisionBoard = canAccessDesignAction("vb_get_item", currentUser);
+  if (currentUser && ((page === "samples" && !canViewSamples) || (page === "visionboard" && !canViewVisionBoard))) {
+    return new Response(null, { status: 403 });
+  }
   const activeUsersSetting = wrap(PORTAL_ACTIVE_USERS_KEY);
   const navOrderSetting = wrap(PORTAL_NAV_ORDER_KEY);
-  const samples = page === "samples"
+  const samples = page === "samples" && canViewSamples
     ? await (async () => {
         try {
           // Raw SQL: ship NO image bytes in the loader — only metadata + image
@@ -539,7 +548,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // (id/name/sortOrder/imageCount/hasThumbnail/updatedAt). Drawer fetches the
   // full item on open. One-time copy from the original VisionBoard tables
   // happens automatically on first visit; idempotent thereafter.
-  const visionBoardData = page === "visionboard"
+  const visionBoardData = page === "visionboard" && canViewVisionBoard
     ? await (async () => {
         const v2Count = await prisma.visionBoardV2.count();
         if (v2Count === 0) {
@@ -702,7 +711,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const collectionShipmentDetailByProductId = shipmentData.shipDetail;
   const collectionRestockStatusByProductId = shipmentData.restockStatus;
   // activityLogs is fetched in the initial Promise.all above (parallel).
-  const users = normalizePortalUsers(usersSetting?.value);
   const customColumns = normalizeTableCustomColumns(customColumnsSetting?.value);
   const customCells = normalizeTableCustomCells(customCellsSetting?.value);
   const rowHeights = normalizeTableRowHeights(rowHeightsSetting?.value);
@@ -710,8 +718,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
   const productInfo = normalizeProductInfo(await productInfoValuePromise);
-  const usersWithSeed = await ensureSuperAdmin(users);
-  const currentUser = getCurrentPortalUser(request, usersWithSeed);
   // Pre-orders uses the portal's existing per-page permission model. The menu
   // is hidden client-side for users without pageAccess.preorders, and this
   // server-side redirect also blocks direct URL access. Only the superadmin

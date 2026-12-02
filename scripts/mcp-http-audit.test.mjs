@@ -554,6 +554,16 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie },
       body
     }));
+    // Exercise the actual loader via the built React Router data endpoint.
+    const designPage = (page, cookie) => handle(new Request(origin + "/portal.data?page=" + page, { headers: cookie ? { cookie } : {} }));
+    for (const [page, marker] of [["samples", "Synthetic sample"], ["visionboard", "CI board v2"]]) {
+      const anonymous = await designPage(page);
+      assert.ok(anonymous.status < 500, "anonymous design URL must not crash");
+      assert.ok(!(await anonymous.text()).includes(marker), "anonymous design payload must not disclose records");
+      const denied = await designPage(page, portalCookie);
+      assert.equal(denied.status, 403, "direct design page requires matching grant");
+      assert.ok(!(await denied.text()).includes(marker));
+    }
     // Being signed in as an admin is not the same as having the Samples page grant.
     // First prove denial on the existing ungranted synthetic account.
     assert.equal((await portalAction(new URLSearchParams({ intent: "get_sample_full", sampleId: String(sample.id) }))).status, 403);
@@ -564,6 +574,9 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     // Grant only the Samples permission to the disposable user; no production permission changes.
     await db.portalSetting.update({ where: { key: userKey }, data: { value: users.map(u => u.id === "ci-admin" ? { ...u, pageAccess: { samples: true } } : u) } });
     try {
+      const samplePage = await designPage("samples", portalCookie);
+      assert.equal(samplePage.status, 200);
+      assert.match(await samplePage.text(), /Synthetic sample/, "granted loader still returns records");
       const allowed = await portalAction(sampleForm());
       assert.ok(allowed.status >= 200 && allowed.status < 400, "granted deletion must succeed");
       assert.equal(await db.sample.count({ where: { id: sample.id } }), 0, "explicitly granted signed-in workflow preserved");
