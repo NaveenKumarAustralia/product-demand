@@ -202,6 +202,8 @@ model PortalMessage {
   // Reply chain. Top-level message has parentMessageId = null.
   // Replies set parentMessageId to the message they're replying to.
   parentMessageId Int?
+  // Shared by the recipient copies of a newly sent reply. Legacy rows stay null.
+  logicalMessageId String?
   editedAt        DateTime?
   fromName        String?
   productTitle    String?

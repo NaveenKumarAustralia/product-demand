@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { logicalCopyIdentity } from "./mcp/logical-message-identity.js";
 import { sampleUnreadMentionFilter } from "./mcp/sample-note-notification-filter.js";
 import prisma from "./db.server";
 import { resolveReplyRecipientsOn } from "./mcp/staff-reply-store.js";
@@ -280,6 +282,8 @@ export async function createReplyMessage({
     throw new Error("Thread recipients changed since the preview. Preview the reply again.");
   }
 
+  const logicalMessageId = randomUUID();
+
   // No one else to notify? Still record the reply for thread history —
   // create a single row addressed to the sender with readAt = now so
   // it doesn't show in their own bell. This is what makes
@@ -294,6 +298,7 @@ export async function createReplyMessage({
         entityType: parent.entityType,
         entityKey: parent.entityKey,
         parentMessageId,
+        logicalMessageId,
         fromName,
         productTitle: parent.productTitle,
         body: body.trim(),
@@ -316,6 +321,7 @@ export async function createReplyMessage({
     entityType: parent.entityType,
     entityKey: parent.entityKey,
     parentMessageId,
+    logicalMessageId,
     fromName,
     productTitle: parent.productTitle,
     body: body.trim(),
@@ -336,7 +342,7 @@ async function logicalCopyIds(messageId: number): Promise<number[]> {
   const copies = await prisma.portalMessage.findMany({
     where: {
       entityType: target.entityType, orderId: target.orderId, entityKey: target.entityKey,
-      field: target.field, parentMessageId: target.parentMessageId, fromName: target.fromName, body: target.body,
+      field: target.field, parentMessageId: target.parentMessageId, ...logicalCopyIdentity(target),
     },
     select: { id: true },
   });

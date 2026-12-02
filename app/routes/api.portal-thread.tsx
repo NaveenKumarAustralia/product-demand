@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { logicalThreadGroupKey } from "../mcp/logical-message-identity.js";
 import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers, NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server";
 
@@ -89,7 +90,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const groups = new Map<string, typeof rawMessages>();
   const order: string[] = [];
   for (const m of rawMessages) {
-    const key = `${m.parentMessageId ?? "T"}|${(m.fromName ?? "").toLowerCase()}|${m.body}`;
+    const key = logicalThreadGroupKey(m);
     if (!groups.has(key)) { groups.set(key, []); order.push(key); }
     groups.get(key)!.push(m);
   }

@@ -533,6 +533,9 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(replied.after.reply_ids.length,2);
     const copies=await db.portalMessage.findMany({where:{parentMessageId:parent.id}});
     assert.deepEqual(copies.map(r=>r.userId).sort(),plan.recipients.map(r=>r.id).sort());
+    assert.ok(copies[0].logicalMessageId);
+    assert.ok(copies.every(r=>r.logicalMessageId===copies[0].logicalMessageId));
+    assert.equal((await db.portalMessage.findUniqueOrThrow({where:{id:parent.id}})).logicalMessageId,null);
     assert.ok(copies.every(r=>r.body===body && r.fromName==="ChatGPT" && r.readAt===null && r.entityKey===parent.entityKey));
     assert.deepEqual(await db.portalMessage.findUniqueOrThrow({where:{id:parent.id}}),parent);
     assert.equal(await runReply(),null);

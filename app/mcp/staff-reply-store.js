@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { resolveHistoricalReplyAuthor, isActiveReplyRecipient } from "./reply-recipient-safety.js";
 import { claimStoredApprovalInTransaction } from "./human-approval-claim.js";
@@ -69,12 +70,13 @@ export async function executeApprovedReply(db,id,principal,normalizeUsers,tagged
     if(!isDeepStrictEqual(plan.parent,change.before) || !isDeepStrictEqual(plan.recipients,p.recipients)) throw new Error("Reply context or recipients changed since preview");
     const parent=plan.parent;
     const createdAt=new Date();
+    const logicalMessageId=randomUUID();
     const replyIds=[];
     for(const r of plan.recipients){
       const row=await tx.portalMessage.create({data:{
         userId:r.id,userName:r.name,orderId:parent.orderId,field:parent.field,
         entityType:parent.entityType,entityKey:parent.entityKey,parentMessageId:parent.id,
-        fromName:"ChatGPT",productTitle:parent.productTitle,body:plan.body,createdAt
+        fromName:"ChatGPT",productTitle:parent.productTitle,body:plan.body,createdAt,logicalMessageId
       },select:{id:true}});
       replyIds.push(row.id);
     }
