@@ -11314,7 +11314,7 @@ function extractShopifySizeLabel(
   return null;
 }
 
-function matchingVariantForSize(variants: ShopifyVariantInfo[], size: string) {
+function matchingVariantForSize<T extends ShopifyVariantInfo>(variants: T[], size: string): T | null {
   const normalizedSize = normalizeVariantSizeLabel(size);
   return variants.find((variant) => normalizeVariantSizeLabel(variant.title) === normalizedSize) ?? null;
 }
