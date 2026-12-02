@@ -188,6 +188,30 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const noFabric = await call("get_product_prices", {titles:["CI Dress Amber"]},read.access_token);
     assert.equal(noFabric.isError,true,"read must not initialize missing fabric snapshot");
     assert.deepEqual(await pricingSnapshot(),beforeMissingPrice);
+    // Aisling's costing GET and MCP share the same report calculation.
+    // With no saved fabric snapshot, neither may initialize legacy storage.
+    const reportRange = {from:"2026-01-15",to:"2026-01-15"};
+    const aislingReport = async () => {
+      const oldKey = process.env.AISLING_API_KEY;
+      try {
+        process.env.AISLING_API_KEY = "synthetic-report-ci-key";
+        const response = await handle(new Request(origin + "/api/aisling/costing?" + new URLSearchParams(reportRange), {
+          headers: {"x-api-key":"synthetic-report-ci-key"}
+        }));
+        assert.equal(response.status,200);
+        assert.equal(response.headers.get("cache-control"),"no-store");
+        return await response.json();
+      } finally {
+        if (oldKey === undefined) delete process.env.AISLING_API_KEY;
+        else process.env.AISLING_API_KEY = oldKey;
+      }
+    };
+    const missingSnapshotReport = await call("costing_report",reportRange,read.access_token);
+    assert.equal(missingSnapshotReport.isError,false);
+    assert.equal(missingSnapshotReport.structuredContent.ok,true);
+    assert.equal(missingSnapshotReport.structuredContent.pieces,0);
+    assert.deepEqual(await aislingReport(),missingSnapshotReport.structuredContent);
+    assert.deepEqual(await pricingSnapshot(),beforeMissingPrice,"costing reads must not initialize fabric storage");
     await db.portalSetting.create({data:{key:pricingInfoKey,value:{
       categories:[{id:"ci-category",name:"CI category",styles:[
         {id:"ci-dress",name:"CI Dress",averageMeters:1,stitchingCost:50},
@@ -217,6 +241,36 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.match(results[6].missing,/stitching cost or average meters/i);
       assert.match(results[7].missing,/No style matched/i);
       assert.deepEqual(await pricingSnapshot(),beforePricing,"read-only pricing must preserve settings and queues");
+      const shipment = await db.packingList.create({data:{
+        title:"CI costing shipment",shipmentDate:new Date("2026-01-15T12:00:00Z"),
+        lines:{create:[
+          {productTitle:"CI Dress Amber",qtys:{S:2}},
+          {productTitle:"CI Dress Amber",qtys:{M:3},priceRupees:250},
+          {productTitle:"CI Bag",qtys:{S:2},priceRupees:10},
+          {productTitle:"CI unknown",qtys:{S:1}}
+        ]}
+      }});
+      try {
+        const beforeReport = { ...await pricingSnapshot(), shipment: await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}}) };
+        const report = await call("costing_report",reportRange,read.access_token);
+        assert.equal(report.isError,false);
+        const result = report.structuredContent;
+        assert.equal(result.ok,true);
+        assert.equal(result.pieces,8);
+        assert.equal(result.garment_pieces,6);
+        assert.equal(result.non_garment_pieces,2);
+        assert.equal(result.priced_pieces,7);
+        assert.equal(result.costed_pieces,5);
+        assert.equal(result.sales_rupees,1210);
+        assert.equal(result.sales_rupees_on_costed,1190);
+        assert.equal(result.variable_rupees_on_costed,775);
+        assert.equal(result.non_garment_sales_rupees,20);
+        assert.deepEqual(result.missing.map(row=>[row.title,row.pieces]),[["CI unknown",1]]);
+        assert.deepEqual(await aislingReport(),result,"Aisling GET and MCP must agree");
+        assert.deepEqual({ ...await pricingSnapshot(), shipment: await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}}) },beforeReport);
+      } finally {
+        await db.packingList.delete({where:{id:shipment.id}});
+      }
     } finally {
       // Only disposable CI fixture records created above, before subsequent fabric tests.
       await db.portalSetting.delete({where:{key:pricingFabricKey}});

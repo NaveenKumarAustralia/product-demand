@@ -9235,7 +9235,9 @@ async function buildCostingReport(from: string, to: string) {
   const start = new Date(`${from}T00:00:00Z`);
   const end = new Date(`${to}T23:59:59Z`);
   const productInfo = await loadProductInfoForAction();
-  const manualFabricSheets = await loadManualFabricSheetsForAction();
+  // Both Aisling GET and read-scoped MCP must calculate without initializing storage.
+  // Reconstruct legacy sheets in memory if the saved snapshot is absent.
+  const manualFabricSheets = await loadManualFabricSheetsForAction({ persistLegacySnapshot: false });
   const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(manualFabricSheets)));
   const lists = await prisma.packingList.findMany({
     where: { OR: [
@@ -10178,7 +10180,9 @@ async function getManualFabricSheets({
   deletedRowsValue,
   overridesValue,
   deletedSheetsValue,
+  persistLegacySnapshot = true,
 }: {
+  persistLegacySnapshot?: boolean;
   savedValue?: unknown;
   customSheetsValue?: unknown;
   customRowsValue?: unknown;
@@ -10206,6 +10210,7 @@ async function getManualFabricSheets({
     initialFabricStockSheets,
     { includeHidden: true },
   ).map(toManualFabricSheet);
+  if (!persistLegacySnapshot) return normalizeManualFabricSheets(legacySheets);
   const snapshot = await createFabricSnapshotIfAbsent(prisma.portalSetting, FABRIC_MANUAL_SHEETS_KEY, legacySheets);
   return editableFabricSnapshot(snapshot);
 }
@@ -10265,7 +10270,7 @@ async function appendFabricOrderFromMcp(gid: string, name: string, meters: numbe
   });
 }
 
-async function loadManualFabricSheetsForAction() {
+async function loadManualFabricSheetsForAction({ persistLegacySnapshot = true }: { persistLegacySnapshot?: boolean } = {}) {
   const [
     manualSheetsSetting,
     customSheetsSetting,
@@ -10289,6 +10294,7 @@ async function loadManualFabricSheetsForAction() {
     deletedRowsValue: deletedRowsSetting?.value,
     overridesValue: overridesSetting?.value,
     deletedSheetsValue: deletedSheetsSetting?.value,
+    persistLegacySnapshot,
   });
 }
 
