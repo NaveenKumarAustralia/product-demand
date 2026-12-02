@@ -35299,7 +35299,7 @@ function StatusCell({
   preorderShipDate?: string | null;
   onPreorderEnabledChange?: (enabled: boolean) => void;
   productTitle?: string;
-  orderEta?: string | null;
+  orderEta?: string | Date | null;
   onStatusCommit?: (newStatus: string) => void;
 }) {
   const linkFetcher = useFetcher();
@@ -35474,13 +35474,13 @@ function PreorderRowControl({
   enabled: boolean;
   activated: boolean;
   shipDate: string | null;
-  etaFallback: string | null;
+  etaFallback: string | Date | null;
   onEnabledChange: (enabled: boolean) => void;
   // Compact = inline chip sized to content (for the Reorder Planner on-order rows)
   // instead of the full-width button used in the restock Status cell.
   compact?: boolean;
 }) {
-  const isoToInputDate = (value: string | null) => {
+  const isoToInputDate = (value: string | Date | null) => {
     if (!value) return "";
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return "";
