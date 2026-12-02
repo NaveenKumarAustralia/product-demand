@@ -1,4 +1,5 @@
 import prisma from "./db.server";
+import { readCollectionTaskSnapshot } from "./mcp/collection-task-mutation-guard.js";
 
 // Tasks + hub notes that hang off a WHOLE collection group or a single sheet
 // (collection) — not a cell/row. Tasks are a simple checklist: text, an
@@ -67,9 +68,11 @@ export function normalizeCollectionTasks(value: unknown): CollectionTask[] {
   return out;
 }
 
-export async function readAllCollectionTasks(): Promise<CollectionTask[]> {
-  const row = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_TASKS_KEY }, select: { value: true } }).catch(() => null);
-  return normalizeCollectionTasks(row?.value);
+export async function readAllCollectionTasks(strict = false): Promise<CollectionTask[]> {
+  return readCollectionTaskSnapshot(
+    () => prisma.portalSetting.findUnique({ where: { key: COLLECTION_TASKS_KEY }, select: { value: true } }),
+    normalizeCollectionTasks, strict,
+  );
 }
 
 export async function writeAllCollectionTasks(tasks: CollectionTask[]): Promise<void> {

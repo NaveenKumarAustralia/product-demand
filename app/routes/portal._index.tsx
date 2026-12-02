@@ -8,6 +8,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction }
 import { isRouteErrorResponse, useActionData, useFetcher, useLoaderData, useRouteError, useSearchParams, useSubmit } from "react-router";
 import prisma from "../db.server";
 import { updateManualRestockQuantity } from "../mcp/manual-restock-quantity.js";
+import { scopedCollectionTaskIndex } from "../mcp/collection-task-mutation-guard.js";
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
 import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessage, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
 import {
@@ -3551,10 +3552,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // ─── Collection TASKS (checklist on a whole group or sheet) ─────────────────
   if (intent === "collection_task_add" || intent === "collection_task_update" || intent === "collection_task_toggle" || intent === "collection_task_delete") {
     if (!currentUser) return null;
-    const scopeType: CollectionScopeType = String(form.get("scopeType") ?? "") === "group" ? "group" : "collection";
+    const scopeType = String(form.get("scopeType") ?? "");
     const scopeId = String(form.get("scopeId") ?? "").trim();
+    if ((scopeType !== "group" && scopeType !== "collection") || !scopeId) return jsonResponse({ ok: false });
     const scopeName = String(form.get("scopeName") ?? "").trim() || null;
-    const tasks = await readAllCollectionTasks();
+    const tasks = await readAllCollectionTasks(true);
 
     // Assigning a task pings the assignee via the same unread bell as notes.
     const bellForAssignee = async (assigneeId: string, assigneeName: string, text: string) => {
@@ -3587,7 +3589,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
 
     const taskId = String(form.get("taskId") ?? "").trim();
-    const idx = tasks.findIndex((t) => t.id === taskId);
+    const idx = scopedCollectionTaskIndex(tasks, scopeType, scopeId, taskId);
     if (idx < 0) return jsonResponse({ ok: false });
 
     if (intent === "collection_task_delete") {
