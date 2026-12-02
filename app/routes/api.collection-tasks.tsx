@@ -1,5 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { collapseCollectionMessages } from "../mcp/collection-message-identity.js";
+import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 import {
   readAllCollectionTasks, tasksForScope,
@@ -49,23 +51,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const scopeOrderId = scopeType === "collection" ? Number(scopeId) || 0 : 0;
   const scopeEntityKey = scopeType === "group" ? scopeId : null;
 
-  // One logical message per (parent, author, body, createdAt) — collapse the
-  // per-recipient fan-out copies, keep the earliest.
-  const collapse = (rows: Array<{ id: number; body: string; fromName: string | null; createdAt: Date; editedAt: Date | null; parentMessageId: number | null; field: string }>) => {
-    const seen = new Set<string>();
-    return rows.filter((m) => {
-      const k = `${m.parentMessageId ?? "T"}|${(m.fromName ?? "").toLowerCase()}|${m.body}|${new Date(m.createdAt).getTime()}`;
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
-  };
-
+  // Collapse recipient copies within each task, honoring durable reply IDs.
   const rawNotes = await prisma.portalMessage.findMany({
     where: { entityType: scopeEntity, orderId: scopeOrderId, entityKey: scopeEntityKey, field: COLLECTION_HUB_NOTE_FIELD },
     orderBy: { createdAt: "asc" },
   });
-  const comments = collapse(rawNotes).map((m) => ({ id: m.id, body: m.body, fromName: m.fromName, createdAt: m.createdAt, editedAt: m.editedAt, parentMessageId: m.parentMessageId }));
+  const comments = collapseCollectionMessages(rawNotes).map((m) => ({ id: m.id, body: m.body, fromName: m.fromName, createdAt: m.createdAt, editedAt: m.editedAt, parentMessageId: m.parentMessageId }));
 
   // Task comments: field "task:<taskId>" under the collection_task entity.
   const rawTaskComments = await prisma.portalMessage.findMany({
@@ -73,7 +64,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     orderBy: { createdAt: "asc" },
   });
   const taskComments: Record<string, Array<{ id: number; body: string; fromName: string | null; createdAt: Date; editedAt: Date | null }>> = {};
-  for (const m of collapse(rawTaskComments)) {
+  for (const m of collapseCollectionMessages(rawTaskComments)) {
     const taskId = m.field.slice("task:".length);
     (taskComments[taskId] ??= []).push({ id: m.id, body: m.body, fromName: m.fromName, createdAt: m.createdAt, editedAt: m.editedAt });
   }
@@ -81,9 +72,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   if (url.searchParams.get("markNotesRead") === "1") {
     const currentUserId = await currentUserIdFor(request).catch(() => null);
     if (currentUserId) {
-      // Clear this user's unread for the whole hub (notes thread + task comments).
+      // Clear only this user's unread copies in the retrieved hub snapshot.
       await prisma.portalMessage.updateMany({
-        where: { userId: currentUserId, readAt: null, OR: [
+        where: { ...threadReadSnapshotFilter([...rawNotes, ...rawTaskComments], currentUserId), OR: [
           { entityType: scopeEntity, orderId: scopeOrderId, entityKey: scopeEntityKey, field: COLLECTION_HUB_NOTE_FIELD },
           { entityType: "collection_task", entityKey: `${scopeType}:${scopeId}`, field: { startsWith: "task:" } },
         ] },
