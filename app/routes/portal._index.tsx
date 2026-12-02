@@ -1,4 +1,5 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
+import { canAccessDesignAction } from "../mcp/design-action-access.js";
 import bcrypt from "bcryptjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1746,6 +1747,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (!currentUser) return null;
+  if (!canAccessDesignAction(intent, currentUser)) {
+    return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
 
   // Preserve the existing raw SQL compatibility path, but require the portal
   // user guard and make both deletions atomic. Session integrity is a separate audit item.
