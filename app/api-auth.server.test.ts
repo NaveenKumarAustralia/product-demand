@@ -155,3 +155,21 @@ test("Aisling keys are isolated and padded configuration is supported", async ()
     if (old === undefined) delete process.env.AISLING_API_KEY; else process.env.AISLING_API_KEY = old;
   }
 });
+
+
+test("missing Shopify client ID fails closed, even for a signed token without an audience", async () => {
+  const header = part({ alg: "HS256", typ: "JWT" });
+  const payload = part({ exp: now() + 60, nbf: now() - 5 });
+  const sig = createHmac("sha256", APP_SECRET).update(`${header}.${payload}`).digest("base64url");
+  const token = `${header}.${payload}.${sig}`;
+  for (const configured of [undefined, "", "   "]) {
+    if (configured === undefined) delete process.env.SHOPIFY_API_KEY;
+    else process.env.SHOPIFY_API_KEY = configured;
+    for (const signed of [token, sessionToken("shopify-client-id")]) {
+      const res = authorizeApiRequest(request({ Authorization: `Bearer ${signed}` }), CORS);
+      assert.equal(res?.status, 401);
+      assert.equal((await res!.json()).error, "Session token auth not configured");
+    }
+    assert.equal(authorizeApiRequest(request({ "x-api-key": SECRET }), CORS), null);
+  }
+});

@@ -175,7 +175,10 @@ export function authorizeApiRequest(request: Request, cors: Record<string, strin
   }
   const payload = verified.payload;
 
-  const clientId = process.env.SHOPIFY_API_KEY;
+  const clientId = process.env.SHOPIFY_API_KEY?.trim();
+  if (!clientId) {
+    return Response.json({ error: "Session token auth not configured" }, { status: 401, headers: cors });
+  }
   const aud = payload.aud;
   const audValid = aud === clientId || (Array.isArray(aud) && aud.includes(clientId));
 
