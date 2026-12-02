@@ -28,7 +28,7 @@ import prisma from "../db.server";
 import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
 import { portalUserDirectory } from "./oauth-store.server";
-import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
+import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
 import {
   appendNote,
   compactForModel,
@@ -729,6 +729,19 @@ const readTools: ToolDef[] = [
       if (error) throw new ToolInputError(error);
       const from = String(args.from), to = String(args.to);
       return { structured: await readCostingReport(from, to) as Record<string, unknown> };
+    },
+  },
+  {
+    name: "get_product_prices",
+    title: "Product prices to Karma East",
+    description: "Price to Karma East in rupees per piece for up to 200 product titles — the same value as the packing list's Price ₹ cell (manual override, else fabric + wastage + stitching + factory cost + profit). Products whose price can't be worked out come back with price_rupees null and the reason.",
+    inputSchema: { type: "object", properties: { titles: { type: "array", items: { type: "string" }, maxItems: 200 } }, required: ["titles"], additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const titles = Array.isArray(args.titles) ? args.titles.map((t) => String(t).slice(0, 200)).filter(Boolean) : [];
+      if (!titles.length) throw new ToolInputError("titles must list at least one product title");
+      return { structured: await readProductPrices(titles) as Record<string, unknown> };
     },
   },
   {

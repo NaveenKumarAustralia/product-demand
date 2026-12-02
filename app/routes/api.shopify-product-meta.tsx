@@ -27,26 +27,33 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   }
 
   const field = kind === "tags" ? "productTags" : "productTypes";
+  // Page through ALL values (250 per page) — a single page cut tags off
+  // alphabetically (e.g. nothing after "Blythe Dress").
   const gql = `#graphql
-    query ProductMeta {
-      ${field}(first: 250) { nodes }
+    query ProductMeta($after: String) {
+      ${field}(first: 250, after: $after) { nodes pageInfo { hasNextPage endCursor } }
     }
   `;
 
   let values: string[] = [];
   try {
-    const res = await fetch(`https://${session.shop}/admin/api/2025-10/graphql.json`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": session.accessToken },
-      body: JSON.stringify({ query: gql }),
-    });
-    if (res.ok) {
-      const json = await res.json() as { data?: Record<string, { nodes?: unknown[] }> };
-      const nodes = json?.data?.[field]?.nodes ?? [];
-      values = (nodes as unknown[]).map((n) => String(n)).filter((s) => s.trim().length > 0);
-      values.sort((a, b) => a.localeCompare(b));
-      cache = { ...cache, [kind]: { at: Date.now(), values } };
+    let after: string | null = null;
+    for (let page = 0; page < 40; page++) {
+      const res = await fetch(`https://${session.shop}/admin/api/2025-10/graphql.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": session.accessToken },
+        body: JSON.stringify({ query: gql, variables: { after } }),
+      });
+      if (!res.ok) break;
+      const json = await res.json() as { data?: Record<string, { nodes?: unknown[]; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } }> };
+      const conn = json?.data?.[field];
+      values.push(...((conn?.nodes ?? []) as unknown[]).map((n) => String(n)).filter((s) => s.trim().length > 0));
+      if (!conn?.pageInfo?.hasNextPage || !conn.pageInfo.endCursor) break;
+      after = conn.pageInfo.endCursor;
     }
+    values = Array.from(new Set(values));
+    values.sort((a, b) => a.localeCompare(b));
+    if (values.length) cache = { ...cache, [kind]: { at: Date.now(), values } };
   } catch (e) {
     console.warn("[api.shopify-product-meta] graphql failed:", e);
   }

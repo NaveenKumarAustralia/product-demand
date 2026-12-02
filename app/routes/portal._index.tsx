@@ -1636,6 +1636,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const intent = String(form.get("intent"));
   if (internalMcpRequests.has(request)) {
     if (intent === "mcp_costing_report") return Response.json(await buildCostingReport(String(form.get("from") ?? ""), String(form.get("to") ?? "")));
+    if (intent === "mcp_product_prices") {
+      let titles: unknown = [];
+      try { titles = JSON.parse(String(form.get("titles") ?? "[]")); } catch { titles = []; }
+      return Response.json(await buildProductPrices(Array.isArray(titles) ? titles.map(String) : []));
+    }
     if (intent === "mcp_list_fabric_order_sheets") return Response.json(await readFabricOrderSheets());
     const gid = String(form.get("gid") ?? "");
     const name = String(form.get("name") ?? "");
@@ -7888,17 +7893,17 @@ const FABRIC_WASTAGE_PCT = 0.05;
 const FACTORY_COST_FIXED = 100;
 // Factory cost is tier-based on the fabric cost, and is added AFTER the factory
 // profit (so profit is not earned on the factory cost):
-//   fabric cost ≤ ₹200 → ₹50 · ≤ ₹400 → ₹100 · above → ₹125.
+//   fabric cost ≤ ₹200 → ₹30 · ≤ ₹400 → ₹80 · above → ₹100.
 function factoryCostForFabric(fabricCost: number): number {
-  if (fabricCost <= 200) return 50;
-  if (fabricCost <= 400) return 100;
-  return 125;
+  if (fabricCost <= 200) return 30;
+  if (fabricCost <= 400) return 80;
+  return 100;
 }
 function factoryProfitPct(subtotal: number): number {
-  if (subtotal <= 250) return 0.225;
-  if (subtotal <= 500) return 0.20;
-  if (subtotal <= 750) return 0.175;
-  return 0.15;
+  if (subtotal <= 250) return 0.20;
+  if (subtotal <= 500) return 0.175;
+  if (subtotal <= 750) return 0.15;
+  return 0.125;
 }
 // How long the cached live rate is reused before re-fetching from the
 // free FX API. 12 hours is plenty for restock-page display where the
@@ -9206,6 +9211,23 @@ function normalizeProductInfo(value: unknown): ProductInfo {
 // Bags, pouches, scarves and jewellery are not garments: Aisling doesn't count
 // them in its piece quantity, so the report keeps them apart.
 const NON_GARMENT_RE = /\b(bags?|pouch(es)?|pauch(es)?|scarf|scarfs|scarves|earrings?|jewell?e?ry|necklaces?|bracelets?|scrunchies?|hair ?clips?)\b/i;
+// Price to Karma East (₹ per piece) for product titles — the same number the
+// packing list's Price ₹ cell shows: a manual override if one is set,
+// otherwise the automatic fabric + stitching + factory cost + profit total.
+async function buildProductPrices(titles: string[]) {
+  const productInfo = await loadProductInfoForAction();
+  const manualFabricSheets = await loadManualFabricSheetsForAction();
+  const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(manualFabricSheets)));
+  return {
+    ok: true,
+    prices: titles.slice(0, 200).map((title) => {
+      const price = lookup.costForTitle(title);
+      const blocker = price > 0 ? null : lookup.blockerForTitle(title);
+      return { title, price_rupees: price > 0 ? price : null, missing: blocker ? (blocker.detail ?? blocker.missing ?? "price could not be worked out") : null };
+    }),
+  };
+}
+
 async function buildCostingReport(from: string, to: string) {
   const isDate = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
   if (!isDate(from) || !isDate(to)) return { ok: false, error: "from and to must be YYYY-MM-DD" };
@@ -13436,14 +13458,11 @@ async function seedRestockOrderFromCollectionRow(shop: string, accessToken: stri
     },
     select: { id: true },
   });
-  // If the collection row was already in a production stage, this brand-new order
-  // ENTERS production at creation time — no "On Order → On Production" status
-  // change will ever fire for it, so record the cut here. Keeps Production Cuts in
-  // parity with the restock page (which logs the cut on that transition).
-  const seededStatus = (row.status ?? "").trim() || "on_order";
-  if (FABRIC_CONSUMED_STATUSES.has(seededStatus)) {
-    await reconcileProductionCutRecord(created.id, actorName, { allowCreate: true });
-  }
+  // Creating the product in Shopify is NOT a cut. A production cut is logged only
+  // when a status genuinely moves On Order → a production stage (collection page
+  // or restock page). Seeding the order here — even if the row was already On
+  // Production — must never add a Production Cuts entry dated today.
+  void actorName;
   return created.id;
 }
 
@@ -24606,7 +24625,8 @@ function ProductEditorModal({
   const setTick = (k: string, on: boolean) => setDraft((d) => ({ ...d, [k]: on ? "1" : "" }));
   const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
   const dirty = changed.length > 0;
-  const close = () => { if (dirty && !window.confirm("Discard your unsaved changes?")) return; onClose(); };
+  // Close straight away — no "discard unsaved changes?" prompt (Koku's request).
+  const close = () => { onClose(); };
   const save = () => {
     const fields: Record<string, string> = {};
     for (const k of changed) fields[k] = draft[k];
@@ -25294,7 +25314,7 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
   const all = fetcher.data?.tags ?? [];
   const has = (t: string) => tags.some((x) => x.toLowerCase() === t.toLowerCase());
   const q = input.trim().toLowerCase();
-  const matches = (q ? all.filter((t) => t.toLowerCase().includes(q)) : all).filter((t) => !has(t)).slice(0, 60);
+  const matches = (q ? all.filter((t) => t.toLowerCase().includes(q)) : all).filter((t) => !has(t));
   const exactExists = q.length > 0 && (all.some((t) => t.toLowerCase() === q) || has(q));
   const commit = (next: string[]) => onCommit(next.join(", "));
   const add = (tag: string) => { const t = tag.trim(); if (!t || has(t)) { setInput(""); return; } commit([...tags, t]); setInput(""); };
@@ -28310,9 +28330,9 @@ function ProductInformationPanel({
                 Factory cost (₹/piece, auto)
                 <input
                   type="text"
-                  value="₹50 / ₹100 / ₹125"
+                  value="₹30 / ₹80 / ₹100"
                   readOnly
-                  title="By fabric cost: ≤₹200 → ₹50, ≤₹400 → ₹100, above → ₹125. Added after the factory profit."
+                  title="By fabric cost: ≤₹200 → ₹30, ≤₹400 → ₹80, above → ₹100. Added after the factory profit."
                   style={{ ...s.productInfoDetailsInput, background: "#f3f4f6", color: "#6b7280", cursor: "not-allowed" }}
                 />
               </label>
@@ -28320,9 +28340,9 @@ function ProductInformationPanel({
                 Factory profit (auto)
                 <input
                   type="text"
-                  value="22.5% / 20% / 17.5% / 15%"
+                  value="20% / 17.5% / 15% / 12.5%"
                   readOnly
-                  title="Auto-calculated from the pre-profit subtotal: 0–250 → 22.5%, 251–500 → 20%, 501–750 → 17.5%, 750+ → 15%."
+                  title="Auto-calculated from the pre-profit subtotal: 0–250 → 20%, 251–500 → 17.5%, 501–750 → 15%, 750+ → 12.5%."
                   style={{ ...s.productInfoDetailsInput, background: "#f3f4f6", color: "#6b7280", cursor: "not-allowed" }}
                 />
               </label>

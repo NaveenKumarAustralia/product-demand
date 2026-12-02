@@ -103,6 +103,18 @@ export async function readCostingReport(from: string, to: string): Promise<unkno
   return response.json();
 }
 
+/** Price to Karma East (₹/piece) for product titles, same as the packing list's Price ₹. */
+export async function readProductPrices(titles: string[]): Promise<unknown> {
+  const request = new Request("http://portal.internal/portal", {
+    method: "POST",
+    body: new URLSearchParams({ intent: "mcp_product_prices", titles: JSON.stringify(titles) }),
+  });
+  internalMcpRequests.add(request);
+  const response = await portalAction({ request, params: {}, context: {} } as Parameters<typeof portalAction>[0]);
+  if (!(response instanceof Response) || !response.ok) throw new Error("The product price lookup failed");
+  return response.json();
+}
+
 async function callFabricOrderAction(intent: string, fields: Record<string, string> = {}) {
   const request = new Request("http://portal.internal/portal", {
     method: "POST",
