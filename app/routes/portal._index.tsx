@@ -7896,10 +7896,10 @@ function factoryCostForFabric(fabricCost: number): number {
   return 125;
 }
 function factoryProfitPct(subtotal: number): number {
-  if (subtotal <= 250) return 0.225;
-  if (subtotal <= 500) return 0.20;
-  if (subtotal <= 750) return 0.175;
-  return 0.15;
+  if (subtotal <= 250) return 0.20;
+  if (subtotal <= 500) return 0.175;
+  if (subtotal <= 750) return 0.15;
+  return 0.125;
 }
 // How long the cached live rate is reused before re-fetching from the
 // free FX API. 12 hours is plenty for restock-page display where the
@@ -28341,9 +28341,9 @@ function ProductInformationPanel({
                 Factory profit (auto)
                 <input
                   type="text"
-                  value="22.5% / 20% / 17.5% / 15%"
+                  value="20% / 17.5% / 15% / 12.5%"
                   readOnly
-                  title="Auto-calculated from the pre-profit subtotal: 0–250 → 22.5%, 251–500 → 20%, 501–750 → 17.5%, 750+ → 15%."
+                  title="Auto-calculated from the pre-profit subtotal: 0–250 → 20%, 251–500 → 17.5%, 501–750 → 15%, 750+ → 12.5%."
                   style={{ ...s.productInfoDetailsInput, background: "#f3f4f6", color: "#6b7280", cursor: "not-allowed" }}
                 />
               </label>
