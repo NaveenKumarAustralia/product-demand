@@ -7889,11 +7889,11 @@ const FABRIC_WASTAGE_PCT = 0.05;
 const FACTORY_COST_FIXED = 100;
 // Factory cost is tier-based on the fabric cost, and is added AFTER the factory
 // profit (so profit is not earned on the factory cost):
-//   fabric cost ≤ ₹200 → ₹30 · ≤ ₹400 → ₹60 · above → ₹90.
+//   fabric cost ≤ ₹200 → ₹30 · ≤ ₹400 → ₹80 · above → ₹100.
 function factoryCostForFabric(fabricCost: number): number {
   if (fabricCost <= 200) return 30;
-  if (fabricCost <= 400) return 60;
-  return 90;
+  if (fabricCost <= 400) return 80;
+  return 100;
 }
 function factoryProfitPct(subtotal: number): number {
   if (subtotal <= 250) return 0.20;
@@ -28331,9 +28331,9 @@ function ProductInformationPanel({
                 Factory cost (₹/piece, auto)
                 <input
                   type="text"
-                  value="₹30 / ₹60 / ₹90"
+                  value="₹30 / ₹80 / ₹100"
                   readOnly
-                  title="By fabric cost: ≤₹200 → ₹30, ≤₹400 → ₹60, above → ₹90. Added after the factory profit."
+                  title="By fabric cost: ≤₹200 → ₹30, ≤₹400 → ₹80, above → ₹100. Added after the factory profit."
                   style={{ ...s.productInfoDetailsInput, background: "#f3f4f6", color: "#6b7280", cursor: "not-allowed" }}
                 />
               </label>
