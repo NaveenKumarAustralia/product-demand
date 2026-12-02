@@ -23374,7 +23374,7 @@ function CollectionSpreadsheetPage({
                                       if ((r.price ?? "").trim() && applied.price !== undefined) delete applied.price;
                                       return { ...r, duplicateFrom: label, ...applied };
                                     });
-                                    persistRows(next);
+                                    persistRows(next, prev, `Apply duplicate source on row ${rIdx + 1}`);
                                     return next;
                                   });
                                 }}
@@ -29486,7 +29486,7 @@ function FabricCell({
     );
   }
 
-  if (chipOptions) {
+  if (chipKind && chipOptions) {
     const options = chipOptions.some((option) => option.label === draft || option.value === slugForOption(draft))
       ? chipOptions
       : draft
@@ -33022,7 +33022,7 @@ function PackingCombinedRow({
         ) : null}
       </PackingTd>
       {customColumns.map((column, customIndex) => (
-        <PackingTd key={column.id} rowIndex={rowIndex} colIndex={12 + sizes.length + customIndex} />
+        <PackingTd key={column.id} rowIndex={rowIndex} colIndex={12 + sizes.length + customIndex}>{null}</PackingTd>
       ))}
     </tr>
   );

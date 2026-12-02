@@ -86,7 +86,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       id: o.id,
       supplier: o.supplier,
       totalQty: o.totalQty,
-      eta: o.eta ? o.eta.toISOString() : null,
+      eta: o.eta?.toISOString() ?? null,
       status: o.status,
     };
   }
