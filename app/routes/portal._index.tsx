@@ -24626,7 +24626,8 @@ function ProductEditorModal({
   const setTick = (k: string, on: boolean) => setDraft((d) => ({ ...d, [k]: on ? "1" : "" }));
   const changed = PRODUCT_EDITOR_FIELDS.filter((k) => (draft[k] ?? "") !== String(row[k] ?? ""));
   const dirty = changed.length > 0;
-  const close = () => { if (dirty && !window.confirm("Discard your unsaved changes?")) return; onClose(); };
+  // Close straight away — no "discard unsaved changes?" prompt (Koku's request).
+  const close = () => { onClose(); };
   const save = () => {
     const fields: Record<string, string> = {};
     for (const k of changed) fields[k] = draft[k];
