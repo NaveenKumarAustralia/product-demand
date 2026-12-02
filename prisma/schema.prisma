@@ -496,3 +496,16 @@ model McpAuditLog {
   @@index([createdAt])
   @@index([entityType, entityId])
 }
+
+// Server-only supplier portal session registry. Staff accounts currently live
+// in PortalSetting JSON, so account revocation must be coordinated by the
+// application; no relation to Shopify's separate Session model.
+model PortalLoginSession {
+  tokenDigest String   @id
+  userId      String
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
