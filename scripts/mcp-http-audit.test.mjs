@@ -174,6 +174,54 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal((await call("list_staff_users", {}, read.access_token)).isError, false);
     // Read-only sample / design details, using actual disposable Prisma records.
     const designBearer = read.access_token;
+    // Product prices: exercise the actual read-only MCP route with synthetic costing data.
+    // Before a saved fabric snapshot exists, the read must fail rather than initialize storage.
+    const pricingFabricKey = "production-portal-fabric-manual-sheets-v1";
+    const pricingInfoKey = "production-portal-product-info-v2";
+    const pricingSnapshot = async () => ({
+      settings: await db.portalSetting.findMany({ orderBy: { key: "asc" } }),
+      pending: await db.mcpPendingChange.count(),
+      messages: await db.portalMessage.count(),
+    });
+    const beforeMissingPrice = await pricingSnapshot();
+    assert.equal((await rpc("tools/call", {name:"get_product_prices",arguments:{titles:["CI Dress Amber"]}},null)).status,401);
+    const noFabric = await call("get_product_prices", {titles:["CI Dress Amber"]},read.access_token);
+    assert.equal(noFabric.isError,true,"read must not initialize missing fabric snapshot");
+    assert.deepEqual(await pricingSnapshot(),beforeMissingPrice);
+    await db.portalSetting.create({data:{key:pricingInfoKey,value:{
+      categories:[{id:"ci-category",name:"CI category",styles:[
+        {id:"ci-dress",name:"CI Dress",averageMeters:1,stitchingCost:50},
+        {id:"ci-unpriced",name:"CI Unpriced",averageMeters:1}
+      ]}],
+      titlePriceOverrides:{"ci dress manual":137.5}
+    }}});
+    await db.portalSetting.create({data:{key:pricingFabricKey,value:[
+      {gid:"ci-price-stock",kind:"stock",name:"CI prices",headers:["Name","Cost per Meter","Meters in Stock"],rows:[
+        ["Amber","100","20"],["Birch","200","20"],["Cedar","400","20"],["Dahlia","700","20"],
+        ["Duplicate","100","20"],["Duplicate","200","20"]
+      ]}
+    ]}});
+    try {
+      const titles=["CI Dress Amber","CI Dress Birch","CI Dress Cedar","CI Dress Dahlia",
+        "CI Dress Manual","CI Dress Duplicate","CI Unpriced Amber","CI unknown"];
+      const beforePricing = await pricingSnapshot();
+      const prices = await call("get_product_prices",{titles},read.access_token);
+      assert.equal(prices.isError,false);
+      assert.equal(prices.structuredContent.ok,true);
+      const results = prices.structuredContent.prices;
+      assert.deepEqual(results.map(row=>row.title),titles);
+      // 5% fabric wastage; current factory cost 30/80/100, profit 20/17.5/15/12.5%.
+      assert.deepEqual(results.map(row=>row.price_rupees),[220,390,640,980,137.5,null,null,null]);
+      assert.ok(results.slice(0,5).every(row=>row.missing===null));
+      assert.match(results[5].missing,/2 fabrics/i);
+      assert.match(results[6].missing,/stitching cost or average meters/i);
+      assert.match(results[7].missing,/No style matched/i);
+      assert.deepEqual(await pricingSnapshot(),beforePricing,"read-only pricing must preserve settings and queues");
+    } finally {
+      // Only disposable CI fixture records created above, before subsequent fabric tests.
+      await db.portalSetting.delete({where:{key:pricingFabricKey}});
+      await db.portalSetting.delete({where:{key:pricingInfoKey}});
+    }
     const fixtureSample = await db.sample.create({data:{name:"CI detail sample",iterations:{create:[
       {version:1,name:"Earlier",notes:"earlier note",images:["CI-PRIVATE-IMAGE"],taggedUsers:["CI-PRIVATE-TAG"]},
       {version:2,name:"Latest",notes:"x".repeat(2100),factoryCost:"12.50",images:["CI-PRIVATE-IMAGE"],thumbnail:"CI-PRIVATE-THUMB"}

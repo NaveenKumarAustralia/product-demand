@@ -9216,7 +9216,8 @@ const NON_GARMENT_RE = /\b(bags?|pouch(es)?|pauch(es)?|scarf|scarfs|scarves|earr
 // otherwise the automatic fabric + stitching + factory cost + profit total.
 async function buildProductPrices(titles: string[]) {
   const productInfo = await loadProductInfoForAction();
-  const manualFabricSheets = await loadManualFabricSheetsForAction();
+  // Read-scoped MCP calls must never initialize legacy fabric storage.
+  const manualFabricSheets = await loadPersistedFabricSheetsForMcp();
   const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(manualFabricSheets)));
   return {
     ok: true,
