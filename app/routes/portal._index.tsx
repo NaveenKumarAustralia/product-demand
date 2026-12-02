@@ -1,5 +1,6 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
 import { canAccessDesignAction } from "../mcp/design-action-access.js";
+import { loadCollectionWorkbook, getCollectionWorkbookImage } from "../mcp/collection-xlsx-media.js";
 import bcrypt from "bcryptjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -5843,8 +5844,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!currentUser?.admin) return jsonResponse({ ok: false, error: "forbidden" });
     const uploaded = form.get("xlsx");
     if (!uploaded || typeof uploaded === "string") return jsonResponse({ ok: false, error: "no_file" });
-    const xlsxBuf = Buffer.from(await (uploaded as File).arrayBuffer());
-    if (xlsxBuf.length < 200) return jsonResponse({ ok: false, error: "empty_file" });
+    const xlsxBuf = await (uploaded as File).arrayBuffer();
+    if (xlsxBuf.byteLength < 200) return jsonResponse({ ok: false, error: "empty_file" });
 
     const session = await prisma.session.findFirst({
       where: { accessToken: { not: "" } },
@@ -5856,7 +5857,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const ExcelJS = (await import("exceljs")).default;
     const workbook = new ExcelJS.Workbook();
     try {
-      await workbook.xlsx.load(xlsxBuf);
+      await loadCollectionWorkbook(workbook, xlsxBuf);
     } catch (e) {
       return jsonResponse({ ok: false, error: `xlsx parse: ${(e as Error).message}` });
     }
@@ -5902,7 +5903,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           const col0 = Number((tl.nativeCol ?? tl.col) ?? -1);
           const row0 = Number((tl.nativeRow ?? tl.row) ?? -1);
           if (!Number.isFinite(col0) || col0 < 0 || !Number.isFinite(row0) || row0 < 0) continue;
-          const media = workbook.model.media.find((m) => m.index === imgRef.imageId);
+          const media = getCollectionWorkbookImage(workbook, imgRef.imageId);
           if (!media?.buffer) continue;
           const ext = (media.extension ?? "png").toString().toLowerCase();
           const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg"
