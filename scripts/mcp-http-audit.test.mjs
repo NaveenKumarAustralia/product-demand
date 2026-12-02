@@ -550,11 +550,26 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(signedIn.status, 303);
     const portalCookie = signedIn.headers.get("set-cookie")?.split(";")[0];
     assert.ok(portalCookie);
-    await handle(new Request(origin + "/portal", { method: "POST",
+    const portalAction = (body) => handle(new Request(origin + "/portal", { method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie },
-      body: sampleForm()
+      body
     }));
-    assert.equal(await db.sample.count({ where: { id: sample.id } }), 0, "existing signed-in workflow preserved");
+    // Being signed in as an admin is not the same as having the Samples page grant.
+    // First prove denial on the existing ungranted synthetic account.
+    assert.equal((await portalAction(new URLSearchParams({ intent: "get_sample_full", sampleId: String(sample.id) }))).status, 403);
+    assert.equal((await portalAction(sampleForm())).status, 403);
+    assert.equal(await db.sample.count({ where: { id: sample.id } }), 1, "ungranted admin cannot delete sample");
+    assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 1);
+    assert.equal((await portalAction(new URLSearchParams({ intent: "vb_get_item", itemId: "2147483647" }))).status, 403, "admin cannot access superadmin-only board");
+    // Grant only the Samples permission to the disposable user; no production permission changes.
+    await db.portalSetting.update({ where: { key: userKey }, data: { value: users.map(u => u.id === "ci-admin" ? { ...u, pageAccess: { samples: true } } : u) } });
+    try {
+      const allowed = await portalAction(sampleForm());
+      assert.ok(allowed.status >= 200 && allowed.status < 400, "granted deletion must succeed");
+      assert.equal(await db.sample.count({ where: { id: sample.id } }), 0, "explicitly granted signed-in workflow preserved");
+    } finally {
+      await db.portalSetting.update({ where: { key: userKey }, data: { value: users } });
+    }
     assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 0);
 
     const third = await connect("Synthetic Admin", password);
