@@ -1588,6 +1588,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const intent = String(form.get("intent"));
   if (internalMcpRequests.has(request)) {
     if (intent === "mcp_costing_report") return Response.json(await buildCostingReport(String(form.get("from") ?? ""), String(form.get("to") ?? "")));
+    if (intent === "mcp_product_prices") {
+      let titles: unknown = [];
+      try { titles = JSON.parse(String(form.get("titles") ?? "[]")); } catch { titles = []; }
+      return Response.json(await buildProductPrices(Array.isArray(titles) ? titles.map(String) : []));
+    }
     if (intent === "mcp_list_fabric_order_sheets") return Response.json(await readFabricOrderSheets());
     const gid = String(form.get("gid") ?? "");
     const name = String(form.get("name") ?? "");
@@ -9207,6 +9212,23 @@ function normalizeProductInfo(value: unknown): ProductInfo {
 // Bags, pouches, scarves and jewellery are not garments: Aisling doesn't count
 // them in its piece quantity, so the report keeps them apart.
 const NON_GARMENT_RE = /\b(bags?|pouch(es)?|pauch(es)?|scarf|scarfs|scarves|earrings?|jewell?e?ry|necklaces?|bracelets?|scrunchies?|hair ?clips?)\b/i;
+// Price to Karma East (₹ per piece) for product titles — the same number the
+// packing list's Price ₹ cell shows: a manual override if one is set,
+// otherwise the automatic fabric + stitching + factory cost + profit total.
+async function buildProductPrices(titles: string[]) {
+  const productInfo = await loadProductInfoForAction();
+  const manualFabricSheets = await loadManualFabricSheetsForAction();
+  const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(manualFabricSheets)));
+  return {
+    ok: true,
+    prices: titles.slice(0, 200).map((title) => {
+      const price = lookup.costForTitle(title);
+      const blocker = price > 0 ? null : lookup.blockerForTitle(title);
+      return { title, price_rupees: price > 0 ? price : null, missing: blocker ? (blocker.detail ?? blocker.missing ?? "price could not be worked out") : null };
+    }),
+  };
+}
+
 async function buildCostingReport(from: string, to: string) {
   const isDate = (v: string) => /^\d{4}-\d{2}-\d{2}$/.test(v);
   if (!isDate(from) || !isDate(to)) return { ok: false, error: "from and to must be YYYY-MM-DD" };
