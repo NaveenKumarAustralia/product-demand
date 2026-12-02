@@ -25315,7 +25315,7 @@ function CollectionTagsCell({ value, onCommit, rowName }: { value: string; onCom
   const all = fetcher.data?.tags ?? [];
   const has = (t: string) => tags.some((x) => x.toLowerCase() === t.toLowerCase());
   const q = input.trim().toLowerCase();
-  const matches = (q ? all.filter((t) => t.toLowerCase().includes(q)) : all).filter((t) => !has(t)).slice(0, 60);
+  const matches = (q ? all.filter((t) => t.toLowerCase().includes(q)) : all).filter((t) => !has(t));
   const exactExists = q.length > 0 && (all.some((t) => t.toLowerCase() === q) || has(q));
   const commit = (next: string[]) => onCommit(next.join(", "));
   const add = (tag: string) => { const t = tag.trim(); if (!t || has(t)) { setInput(""); return; } commit([...tags, t]); setInput(""); };
