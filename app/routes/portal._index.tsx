@@ -217,6 +217,24 @@ const FACTORY_COLLECTION_SIZE_COLS: Array<[string, string]> = [
   ["xxl", "2XL"], ["xxxl", "3XL"], ["sm", "S/M"], ["ml", "M/L"], ["lxl", "L/XL"],
 ];
 
+// "S-M", "s / m", "Small/Medium" and "S/M" are the same size: fold them into
+// one label so each size gets one column.
+function factoryNormalizeSize(raw: string): string {
+  let v = String(raw ?? "").trim();
+  if (!v) return "";
+  if (/^free\s*size$/i.test(v)) return "Free Size";
+  v = v.toUpperCase()
+    .replace(/\bEXTRA\s*LARGE\b/g, "XL")
+    .replace(/\bSMALL\b/g, "S")
+    .replace(/\bMEDIUM\b/g, "M")
+    .replace(/\bLARGE\b/g, "L")
+    .replace(/\s*[-–—/\\]\s*|\s+TO\s+/g, "/")
+    .replace(/\s+/g, " ")
+    .replace(/\bXXXL\b/g, "3XL")
+    .replace(/\bXXL\b/g, "2XL");
+  return v;
+}
+
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const rows = await prisma.supplierOrder.findMany({
     where: { status: "open" },
@@ -238,7 +256,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const orders: FactoryOpsOrder[] = factoryRows.map((o) => {
     const bySize: Record<string, number> = {};
     for (const l of o.lines ?? []) {
-      const size = (l.variantTitle ?? "").trim();
+      const size = factoryNormalizeSize(l.variantTitle ?? "");
       const qty = Number(l.qtyOrdered) || 0;
       if (!size || qty <= 0) continue;
       bySize[size] = (bySize[size] ?? 0) + qty;
@@ -293,7 +311,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       const bySize: Record<string, number> = {};
       for (const [col, label] of FACTORY_COLLECTION_SIZE_COLS) {
         const qty = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
-        if (Number.isFinite(qty) && qty > 0) bySize[label] = qty;
+        if (Number.isFinite(qty) && qty > 0) bySize[factoryNormalizeSize(label)] = (bySize[factoryNormalizeSize(label)] ?? 0) + qty;
       }
       const total = Object.values(bySize).reduce((sum, n) => sum + n, 0);
       if (!(row.name ?? "").trim() && total === 0) return; // empty spare row
