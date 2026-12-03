@@ -1,3 +1,4 @@
+import { buildCollectionTaskMutationValue, commitCollectionTaskSnapshot } from "../app/mcp/collection-task-mutation-guard.js";
 import { threadReadSnapshotFilter } from "../app/mcp/thread-read-snapshot.js";
 import { sampleUnreadMentionFilter } from "../app/mcp/sample-note-notification-filter.js";
 // Real PostgreSQL integration check. Deliberately excluded from test:mcp.
@@ -848,6 +849,55 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     for (const untouched of [otherOwner,later]) {
       assert.deepEqual(await db.portalMessage.findUnique({where:{id:untouched.id}}),untouched);
     }
+    // Exercise the same collection-task commit helper the portal calls.
+    // No live database or existing collection data is used.
+    const collectionKey = "ci-collection-task-cas";
+    const taskA = {id:"a",scopeType:"group",scopeId:"ci",text:"A",future:{keep:1}};
+    const taskB = {id:"b",scopeType:"group",scopeId:"ci",text:"B",future:true};
+    const rawCollection = {tasks:[taskA,taskB],futureWrapper:{keep:true}};
+    const otherCollection = {tasks:[{...taskA,text:"competing initial create"}]};
+    assert.equal(await db.portalSetting.findUnique({where:{key:collectionKey}}),null);
+    const initialRace = await Promise.allSettled([
+      commitCollectionTaskSnapshot(db,collectionKey,null,rawCollection),
+      commitCollectionTaskSnapshot(db,collectionKey,null,otherCollection)
+    ]);
+    assert.equal(initialRace.filter(r=>r.status==="fulfilled").length,1);
+    const initialFailure = initialRace.find(r=>r.status==="rejected");
+    assert.equal(initialFailure.reason.code,"P2002");
+    assert.deepEqual((await read(collectionKey)).value,initialRace[0].status==="fulfilled"?rawCollection:otherCollection);
+    // Initialize a known synthetic value using the same guarded update.
+    await commitCollectionTaskSnapshot(db,collectionKey,await read(collectionKey),rawCollection);
+    const shared = await read(collectionKey);
+    const proposals = [
+      buildCollectionTaskMutationValue(shared.value,{kind:"update",index:0,patch:{done:true}}),
+      buildCollectionTaskMutationValue(shared.value,{kind:"update",index:1,patch:{text:"B changed"}})
+    ];
+    const collectionRace = await Promise.allSettled(proposals.map(value=>commitCollectionTaskSnapshot(db,collectionKey,shared,value)));
+    assert.equal(collectionRace.filter(r=>r.status==="fulfilled").length,1);
+    assert.match(collectionRace.find(r=>r.status==="rejected").reason.message,/refresh and try again/);
+    const won = await read(collectionKey);
+    assert.deepEqual(won.value,proposals[collectionRace.findIndex(r=>r.status==="fulfilled")]);
+    // The raw value guard must also reject a mismatched JSON snapshot even
+    // when the timestamp is still identical.
+    await assert.rejects(commitCollectionTaskSnapshot(db,collectionKey,{...won,value:otherCollection},rawCollection),/refresh and try again/);
+    assert.deepEqual(await read(collectionKey),won);
+    const notificationData = {orderId:0,field:"task",entityType:"collection_task",entityKey:"group:ci-cas",userId:"ci-task-assignee",userName:"Synthetic",body:"Synthetic collection assignment"};
+    const notifyWhere = {entityType:notificationData.entityType,entityKey:notificationData.entityKey};
+    assert.equal(await db.portalMessage.count({where:notifyWhere}),0);
+    const afterAssignment = buildCollectionTaskMutationValue(won.value,{kind:"update",index:0,patch:{assigneeId:"ci-task-assignee"}});
+    await assert.rejects(commitCollectionTaskSnapshot(db,collectionKey,won,afterAssignment,async tx=>{
+      await tx.portalMessage.create({data:notificationData});
+      throw new Error("injected collection notification failure");
+    }),/injected collection notification failure/);
+    assert.deepEqual(await read(collectionKey),won);
+    assert.equal(await db.portalMessage.count({where:notifyWhere}),0);
+    await commitCollectionTaskSnapshot(db,collectionKey,won,afterAssignment,async tx=>{await tx.portalMessage.create({data:notificationData});});
+    assert.deepEqual((await read(collectionKey)).value,afterAssignment);
+    assert.equal(await db.portalMessage.count({where:notifyWhere}),1);
+    await assert.rejects(commitCollectionTaskSnapshot(db,collectionKey,won,rawCollection,async tx=>{await tx.portalMessage.create({data:notificationData});}),/refresh and try again/);
+    assert.equal(await db.portalMessage.count({where:notifyWhere}),1);
+    assert.deepEqual((await read(collectionKey)).value,afterAssignment);
+    console.log("Collection task CAS: initial insert race, stale edits, JSON guard, metadata, and notification rollback verified");
     const replay = await root("ci-lifecycle-replay");
     const race = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       rotateGrantToken(db, replay.grantId, replay.id, replacement("replay-new-" + i))));

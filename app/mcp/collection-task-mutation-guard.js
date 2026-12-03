@@ -63,3 +63,28 @@ export function buildCollectionTaskMutationValue(value, operation) {
   }
   return Array.isArray(value) ? tasks : { ...(wrapped ? value : {}), tasks };
 }
+
+
+// Shared by the application and the real disposable-Postgres regression test.
+// Keep notification writes in this same transaction; no upsert on a missing row.
+/**
+ * @param {import('@prisma/client').PrismaClient} db
+ * @param {string} key
+ * @param {{value: import('@prisma/client').Prisma.JsonValue, updatedAt: Date}|null} row
+ * @param {import('@prisma/client').Prisma.InputJsonValue} value
+ * @param {(tx: import('@prisma/client').Prisma.TransactionClient) => Promise<void>} [notify]
+ */
+export async function commitCollectionTaskSnapshot(db, key, row, value, notify) {
+  await db.$transaction(async tx => {
+    if (row) {
+      const changed = await tx.portalSetting.updateMany({
+        where: { key, updatedAt: row.updatedAt, value: { equals: /** @type {import('@prisma/client').Prisma.InputJsonValue} */ (row.value) } },
+        data: { value },
+      });
+      if (changed.count !== 1) throw new Error("Collection tasks changed; refresh and try again");
+    } else {
+      await tx.portalSetting.create({ data: { key, value } });
+    }
+    if (notify) await notify(tx);
+  });
+}

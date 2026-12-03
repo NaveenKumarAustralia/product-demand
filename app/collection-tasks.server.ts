@@ -1,6 +1,6 @@
 import prisma from "./db.server";
 import type { Prisma } from "@prisma/client";
-import { readCollectionTaskSnapshot, buildCollectionTaskMutationValue } from "./mcp/collection-task-mutation-guard.js";
+import { readCollectionTaskSnapshot, buildCollectionTaskMutationValue, commitCollectionTaskSnapshot } from "./mcp/collection-task-mutation-guard.js";
 
 // Tasks + hub notes that hang off a WHOLE collection group or a single sheet
 // (collection) — not a cell/row. Tasks are a simple checklist: text, an
@@ -91,19 +91,7 @@ export async function writeCollectionTaskMutation(
   notify?: (tx: Prisma.TransactionClient) => Promise<void>,
 ): Promise<void> {
   const value = buildCollectionTaskMutationValue(snapshot.row ? snapshot.row.value : undefined, mutation) as Prisma.InputJsonValue;
-  await prisma.$transaction(async tx => {
-    if (snapshot.row) {
-      const changed = await tx.portalSetting.updateMany({
-        where: { key: COLLECTION_TASKS_KEY, updatedAt: snapshot.row.updatedAt, value: { equals: snapshot.row.value as Prisma.InputJsonValue } },
-        data: { value },
-      });
-      if (changed.count !== 1) throw new Error("Collection tasks changed; refresh and try again");
-    } else {
-      // Unique key rejects a competing first write; never upsert over it.
-      await tx.portalSetting.create({ data: { key: COLLECTION_TASKS_KEY, value } });
-    }
-    if (notify) await notify(tx);
-  });
+  await commitCollectionTaskSnapshot(prisma, COLLECTION_TASKS_KEY, snapshot.row, value, notify);
 }
 
 export function tasksForScope(tasks: CollectionTask[], scopeType: CollectionScopeType, scopeId: string): CollectionTask[] {
