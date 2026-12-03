@@ -287,6 +287,13 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   // Collection products whose STATUS is On Order (or further along). Rows
   // already linked to an open restock order show once, through that order.
   const linkedProductIds = new Set<string>();
+  const openOrderIds = new Set<string>();
+  const openOrderTitles = new Set<string>();
+  for (const o of factoryRows) {
+    openOrderIds.add(String(o.id));
+    const t = String(o.productTitle ?? "").trim().toLowerCase();
+    if (t) openOrderTitles.add(t);
+  }
   for (const o of rows) {
     const pid = String(o.productId ?? "").trim();
     if (!pid) continue;
@@ -308,6 +315,13 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
       const pidNumeric = pid.replace(/[^0-9]/g, "");
       if (pid && (linkedProductIds.has(pid) || (pidNumeric && linkedProductIds.has(pidNumeric)))) return;
+      // Also linked when the row points at an open restock order, or when an
+      // open restock order has the exact same product name (e.g. the Shopify
+      // product was re-created, so the ids no longer match).
+      const linkedOrderId = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
+      if (linkedOrderId && openOrderIds.has(linkedOrderId)) return;
+      const rowTitle = (row.name ?? "").trim().toLowerCase();
+      if (rowTitle && openOrderTitles.has(rowTitle)) return;
       const bySize: Record<string, number> = {};
       for (const [col, label] of FACTORY_COLLECTION_SIZE_COLS) {
         const qty = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
