@@ -35,3 +35,31 @@ export function scopedCollectionTaskIndex(tasks, scopeType, scopeId, taskId) {
   }
   return found;
 }
+
+// Retain the raw JSON shape, unknown metadata and untouched rows. The caller must
+// use a strict snapshot and a scoped index, then compare-and-swap the raw value.
+/**
+ * @param {any} value
+ * @param {{kind:'add',task:object}|{kind:'update',index:number,patch:object}|{kind:'delete',index:number}} operation
+ * @returns {any}
+ */
+export function buildCollectionTaskMutationValue(value, operation) {
+  const wrapped = value !== undefined && value !== null && typeof value === "object" && !Array.isArray(value) && "tasks" in value && Array.isArray(value.tasks);
+  const raw = value === undefined ? [] : Array.isArray(value) ? value : wrapped ? value.tasks : null;
+  if (!raw || raw.some(t => !t || typeof t !== "object" || Array.isArray(t))) throw new Error("Collection task snapshot is malformed; mutation refused");
+  const tasks = [...raw];
+  if (operation.kind === "add") {
+    if (!operation.task || typeof operation.task !== "object" || Array.isArray(operation.task)) throw new Error("Invalid task");
+    tasks.push(operation.task);
+  } else {
+    const index = operation.index;
+    if (!Number.isInteger(index) || index < 0 || index >= tasks.length) throw new Error("Invalid task index");
+    if (operation.kind === "delete") tasks.splice(index, 1);
+    else if (operation.kind === "update") {
+      const allowed = new Set(["text", "due", "imageKey", "assigneeId", "assigneeName", "done", "doneAt"]);
+      if (!operation.patch || Object.keys(operation.patch).some(k => !allowed.has(k))) throw new Error("Invalid task patch");
+      tasks[index] = { ...tasks[index], ...operation.patch };
+    } else throw new Error("Invalid task operation");
+  }
+  return Array.isArray(value) ? tasks : { ...(wrapped ? value : {}), tasks };
+}

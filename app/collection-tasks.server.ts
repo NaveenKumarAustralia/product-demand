@@ -1,5 +1,6 @@
 import prisma from "./db.server";
-import { readCollectionTaskSnapshot } from "./mcp/collection-task-mutation-guard.js";
+import type { Prisma } from "@prisma/client";
+import { readCollectionTaskSnapshot, buildCollectionTaskMutationValue } from "./mcp/collection-task-mutation-guard.js";
 
 // Tasks + hub notes that hang off a WHOLE collection group or a single sheet
 // (collection) — not a cell/row. Tasks are a simple checklist: text, an
@@ -75,11 +76,33 @@ export async function readAllCollectionTasks(strict = false): Promise<Collection
   );
 }
 
-export async function writeAllCollectionTasks(tasks: CollectionTask[]): Promise<void> {
-  await prisma.portalSetting.upsert({
-    where: { key: COLLECTION_TASKS_KEY },
-    create: { key: COLLECTION_TASKS_KEY, value: { tasks } },
-    update: { value: { tasks } },
+export async function readCollectionTasksForMutation() {
+  const row = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_TASKS_KEY }, select: { value: true, updatedAt: true } });
+  const tasks = await readCollectionTaskSnapshot(async () => row, normalizeCollectionTasks, true);
+  return { row, tasks };
+}
+type CollectionTaskMutation =
+  | { kind: "add"; task: CollectionTask }
+  | { kind: "update"; index: number; patch: Partial<Pick<CollectionTask, "text" | "due" | "imageKey" | "assigneeId" | "assigneeName" | "done" | "doneAt">> }
+  | { kind: "delete"; index: number };
+export async function writeCollectionTaskMutation(
+  snapshot: Awaited<ReturnType<typeof readCollectionTasksForMutation>>,
+  mutation: CollectionTaskMutation,
+  notify?: (tx: Prisma.TransactionClient) => Promise<void>,
+): Promise<void> {
+  const value = buildCollectionTaskMutationValue(snapshot.row ? snapshot.row.value : undefined, mutation) as Prisma.InputJsonValue;
+  await prisma.$transaction(async tx => {
+    if (snapshot.row) {
+      const changed = await tx.portalSetting.updateMany({
+        where: { key: COLLECTION_TASKS_KEY, updatedAt: snapshot.row.updatedAt, value: { equals: snapshot.row.value as Prisma.InputJsonValue } },
+        data: { value },
+      });
+      if (changed.count !== 1) throw new Error("Collection tasks changed; refresh and try again");
+    } else {
+      // Unique key rejects a competing first write; never upsert over it.
+      await tx.portalSetting.create({ data: { key: COLLECTION_TASKS_KEY, value } });
+    }
+    if (notify) await notify(tx);
   });
 }
 

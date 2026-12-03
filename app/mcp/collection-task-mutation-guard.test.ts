@@ -32,3 +32,22 @@ test("task lookup cannot cross collection group or sheet boundaries", () => {
   assert.equal(scopedCollectionTaskIndex(tasks, "group", "", "a"), -1);
   assert.equal(scopedCollectionTaskIndex([task, task], "group", "g", "a"), -1);
 });
+
+import { buildCollectionTaskMutationValue } from "./collection-task-mutation-guard.js";
+test("task patches preserve unknown row and wrapper metadata, and do not mutate the input", () => {
+  const a = { ...task, text: "A", future: { v: 1 } };
+  const b = { ...task, id: "b", text: "B", future: true };
+  const raw = { tasks: [a, b], futureWrapper: { x: 1 } };
+  const original = structuredClone(raw);
+  assert.deepEqual(buildCollectionTaskMutationValue(raw, { kind: "update", index: 0, patch: { done: true } }), { ...raw, tasks: [{ ...a, done: true }, b] });
+  assert.deepEqual(raw, original);
+  assert.deepEqual(buildCollectionTaskMutationValue(raw, { kind: "delete", index: 0 }), { ...raw, tasks: [b] });
+});
+test("task mutations preserve legacy array format and initialize only absent snapshots", () => {
+  assert.deepEqual(buildCollectionTaskMutationValue([task], { kind: "add", task: { ...task, id: "b" } }), [task, { ...task, id: "b" }]);
+  assert.deepEqual(buildCollectionTaskMutationValue(undefined, { kind: "add", task }), { tasks: [task] });
+  assert.throws(() => buildCollectionTaskMutationValue(null, { kind: "add", task }), /malformed/);
+  assert.throws(() => buildCollectionTaskMutationValue({ tasks: [null] }, { kind: "add", task }), /malformed/);
+  assert.throws(() => buildCollectionTaskMutationValue([task], { kind: "update", index: 0, patch: { id: "b" } }), /Invalid task patch/);
+  assert.throws(() => buildCollectionTaskMutationValue([task], { kind: "delete", index: 1 }), /Invalid task index/);
+});

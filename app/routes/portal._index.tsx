@@ -12,7 +12,7 @@ import { scopedCollectionTaskIndex } from "../mcp/collection-task-mutation-guard
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
 import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessage, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
 import {
-  readAllCollectionTasks, writeAllCollectionTasks, openTaskCountsByScope,
+  readAllCollectionTasks, readCollectionTasksForMutation, writeCollectionTaskMutation, openTaskCountsByScope,
   COLLECTION_HUB_NOTE_FIELD, GROUP_NOTE_ENTITY, SHEET_NOTE_ENTITY,
   type CollectionTask, type CollectionScopeType,
 } from "../collection-tasks.server";
@@ -3556,12 +3556,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const scopeId = String(form.get("scopeId") ?? "").trim();
     if ((scopeType !== "group" && scopeType !== "collection") || !scopeId) return jsonResponse({ ok: false });
     const scopeName = String(form.get("scopeName") ?? "").trim() || null;
-    const tasks = await readAllCollectionTasks(true);
+    const snapshot = await readCollectionTasksForMutation();
+    const tasks = snapshot.tasks;
 
     // Assigning a task pings the assignee via the same unread bell as notes.
-    const bellForAssignee = async (assigneeId: string, assigneeName: string, text: string) => {
+    const bellForAssignee = async (tx: import("@prisma/client").Prisma.TransactionClient, assigneeId: string, assigneeName: string, text: string) => {
       if (!assigneeId || assigneeId === currentUser.id) return;
-      await prisma.portalMessage.create({ data: {
+      await tx.portalMessage.create({ data: {
         userId: assigneeId, userName: assigneeName,
         orderId: scopeType === "collection" ? (Number(scopeId) || 0) : 0,
         entityType: "collection_task", entityKey: `${scopeType}:${scopeId}`, field: "task",
@@ -3583,8 +3584,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         assigneeId: assignee?.id ?? null, assigneeName: assignee?.name ?? null,
         due, done: false, doneAt: null, imageKey, createdBy: currentUser.name, createdAt: new Date().toISOString(),
       };
-      await writeAllCollectionTasks([...tasks, task]);
-      if (assignee) await bellForAssignee(assignee.id, assignee.name, text);
+      await writeCollectionTaskMutation(snapshot, { kind: "add", task }, assignee ? tx => bellForAssignee(tx, assignee.id, assignee.name, text) : undefined);
       return jsonResponse({ ok: true, task });
     }
 
@@ -3593,14 +3593,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (idx < 0) return jsonResponse({ ok: false });
 
     if (intent === "collection_task_delete") {
-      tasks.splice(idx, 1);
-      await writeAllCollectionTasks(tasks);
+      await writeCollectionTaskMutation(snapshot, { kind: "delete", index: idx });
       return jsonResponse({ ok: true });
     }
     if (intent === "collection_task_toggle") {
       const done = String(form.get("done") ?? "") === "1";
-      tasks[idx] = { ...tasks[idx], done, doneAt: done ? new Date().toISOString() : null };
-      await writeAllCollectionTasks(tasks);
+      await writeCollectionTaskMutation(snapshot, { kind: "update", index: idx, patch: { done, doneAt: done ? new Date().toISOString() : null } });
       return jsonResponse({ ok: true });
     }
     // update — text / assignee / due (only the fields present in the form)
@@ -3616,9 +3614,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       next.assigneeId = a?.id ?? null; next.assigneeName = a?.name ?? null;
       if (a && a.id !== prev.assigneeId) newlyAssigned = { id: a.id, name: a.name };
     }
-    tasks[idx] = next;
-    await writeAllCollectionTasks(tasks);
-    if (newlyAssigned) await bellForAssignee(newlyAssigned.id, newlyAssigned.name, next.text);
+    const patch: Partial<Pick<CollectionTask, "text" | "due" | "imageKey" | "assigneeId" | "assigneeName">> = {};
+    if (next.text !== prev.text) patch.text = next.text;
+    if (next.due !== prev.due) patch.due = next.due;
+    if (next.imageKey !== prev.imageKey) patch.imageKey = next.imageKey;
+    if (next.assigneeId !== prev.assigneeId) patch.assigneeId = next.assigneeId;
+    if (next.assigneeName !== prev.assigneeName) patch.assigneeName = next.assigneeName;
+    const assigned = newlyAssigned;
+    await writeCollectionTaskMutation(snapshot, { kind: "update", index: idx, patch }, assigned ? tx => bellForAssignee(tx, assigned.id, assigned.name, next.text) : undefined);
     return jsonResponse({ ok: true, task: next });
   }
 
