@@ -37011,7 +37011,7 @@ function factoryFmtDate(iso: string | null): string {
 }
 
 const fo = {
-  wrap: { padding: "4px 16px 48px", background: "#fff", borderRadius: 12, minHeight: "100%" } as React.CSSProperties,
+  wrap: { padding: "4px 16px 12px", background: "#fff", borderRadius: 12 } as React.CSSProperties,
   tabBar: { display: "flex", gap: 2, flexWrap: "wrap", borderBottom: "1px solid #e5e7eb", marginBottom: 18 } as React.CSSProperties,
   tabBtn: { border: "none", background: "transparent", font: "inherit", fontSize: 14, fontWeight: 700, color: "#6b7280", padding: "10px 16px", cursor: "pointer", borderBottom: "2px solid transparent", marginBottom: -1 } as React.CSSProperties,
   tabBtnActive: { color: "#0f766e", borderBottom: "2px solid #0d9488" } as React.CSSProperties,
@@ -37074,7 +37074,9 @@ function FactoryOrderTable({
   };
   return (
     // Scrolls inside its own box so the header row can stay frozen on top.
-    <div className="portal-table-scroll" style={{ overflow: "auto", maxHeight: "calc(100vh - 190px)" }}>
+    // overflowX "scroll" keeps the horizontal scrollbar always visible at the
+    // bottom of the box (same as the restock / fabric tables).
+    <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 260px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
       <table style={fo.gtable}>
         <thead>
           <tr>
