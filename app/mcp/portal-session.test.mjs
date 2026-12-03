@@ -333,3 +333,34 @@ test('supplier thread parent policy separates JJ and ordinary restock, including
   assert.equal(calls, before);
   await assert.rejects(canReadPortalSupplierOrderParent({ supplierOrder: { findUnique: async () => { throw new Error('synthetic database outage'); } } }, restock, 1, 'notes'), /synthetic database outage/);
 });
+
+import { canReadPortalSampleNoteParent, parsePortalCountParent } from './portal-session.server.mjs';
+test('legacy sample notes require current samples permission and an existing iteration', async () => {
+  const staff = { active: true, role: 'user', pageAccess: { samples: true } };
+  let calls = 0;
+  const db = { sampleIteration: { findUnique: async query => {
+    calls++;
+    assert.deepEqual(query.select, { id: true });
+    return query.where.id === 7 ? { id: 7 } : null;
+  } } };
+  const read = (identity, id, type = 'supplier_order', field = 'sample_notes', entityKey = null) =>
+    canReadPortalSampleNoteParent(db, identity, id, type, field, entityKey);
+  assert.equal(await read(staff, 7), true);
+  assert.equal(await read(staff, 8), false);
+  assert.equal(await read({ ...staff, role: 'superadmin', pageAccess: {} }, 7), true);
+  const before = calls;
+  for (const identity of [null, { ...staff, active: false }, { ...staff, pageAccess: { restock: true } }, { ...staff, pageAccess: { 'jj-restock': true } }]) assert.equal(await read(identity, 7), false);
+  for (const id of [0, -1, 1.5, 2147483648, '7']) assert.equal(await read(staff, id), false);
+  assert.equal(await read(staff, 7, 'collection_row'), false);
+  assert.equal(await read(staff, 7, 'supplier_order', 'notes'), false);
+  assert.equal(await read(staff, 7, 'supplier_order', 'sample_notes', 'unexpected-row'), false);
+  assert.equal(calls, before);
+  await assert.rejects(canReadPortalSampleNoteParent({ sampleIteration: { findUnique: async () => { throw Error('synthetic outage'); } } }, staff, 7, 'supplier_order', 'sample_notes', null), /synthetic outage/);
+});
+test('count parent parsing rejects malformed and repeated IDs without widening scope', () => {
+  const parse = query => parsePortalCountParent(new URLSearchParams(query));
+  assert.deepEqual(parse(''), { valid: true, id: null });
+  assert.deepEqual(parse('entityId=7'), { valid: true, id: 7 });
+  assert.deepEqual(parse('entityId=2147483647'), { valid: true, id: 2147483647 });
+  for (const query of ['entityId=', 'entityId=abc', 'entityId=0', 'entityId=-1', 'entityId=1.5', 'entityId=1e2', 'entityId=0x10', 'entityId=+7', 'entityId=2147483648', 'entityId=7&entityId=7', 'entityId=7&entityId=bad']) assert.deepEqual(parse(query), { valid: false, id: null }, query);
+});

@@ -309,3 +309,22 @@ export async function canReadPortalSupplierOrderParent(db, identity, id, field) 
   const page = parent.supplier.trim().toLowerCase() === 'jj' ? 'jj-restock' : 'restock';
   return canReadPortalPage(identity, page);
 }
+
+/** Legacy sample notes use iteration IDs, not supplier order or sample IDs. */
+export async function canReadPortalSampleNoteParent(db, identity, id, entityType, field, entityKey) {
+  if (!canReadPortalPage(identity, 'samples') || entityType !== 'supplier_order' ||
+      field !== 'sample_notes' || entityKey !== null ||
+      !Number.isSafeInteger(id) || id <= 0 || id > 2147483647) return false;
+  const iteration = await db.sampleIteration.findUnique({ where: { id }, select: { id: true } });
+  return iteration?.id === id;
+}
+
+// Missing filter can be intentional; malformed or repeated IDs must never widen scope.
+export function parsePortalCountParent(params) {
+  const values = params.getAll('entityId');
+  if (values.length === 0) return { valid: true, id: null };
+  if (values.length !== 1 || !/^[1-9][0-9]*$/.test(values[0])) return { valid: false, id: null };
+  const id = Number(values[0]);
+  return Number.isSafeInteger(id) && id <= 2147483647
+    ? { valid: true, id } : { valid: false, id: null };
+}

@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { parsePortalCountParent } from "../mcp/portal-session.server.mjs";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 
 const PORTAL_USER_COOKIE = "portal_user_id";
@@ -37,11 +38,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
   const entityType = url.searchParams.get("entityType")?.trim();
   if (!entityType) return Response.json({ counts: [] });
-  const entityIdRaw = url.searchParams.get("entityId");
-  const entityId = entityIdRaw ? Number(entityIdRaw) : null;
+  const parent = parsePortalCountParent(url.searchParams);
+  if (!parent.valid) return Response.json({ error: "Invalid entityId" }, { status: 400, headers: { "Cache-Control": "no-store" } });
 
   const where: Record<string, unknown> = { entityType };
-  if (Number.isFinite(entityId)) where.orderId = entityId;
+  if (parent.id !== null) where.orderId = parent.id;
 
   const totals = await prisma.portalMessage.groupBy({
     by: ["orderId", "entityKey", "field"],
