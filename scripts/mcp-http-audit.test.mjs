@@ -90,6 +90,29 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(await db.mcpOAuthToken.count(), 0);
     assert.equal(await db.mcpPendingChange.count(), 0);
     assert.equal(await db.portalMessage.count(), 0);
+
+    // Shared staff/collection image route: synthetic bytes only. This is a
+    // response-hardening check, NOT proof of attachment authorization.
+    const imageFixtures = [
+      { mimeType: "image/png", bytes: Buffer.from([137,80,78,71,13,10,26,10]) },
+      { mimeType: "image/svg+xml", bytes: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><text>synthetic</text></svg>') },
+    ];
+    for (const fixture of imageFixtures) {
+      const key = randomBytes(16).toString("hex");
+      await db.collectionImage.create({data:{key,collectionId:0,...fixture}});
+      try {
+        const response = await handle(new Request(origin + "/portal/collection-image/" + key));
+        assert.equal(response.status,200);
+        assert.equal(response.headers.get("content-type"),fixture.mimeType);
+        assert.equal(response.headers.get("x-content-type-options"),"nosniff");
+        assert.equal(response.headers.get("content-security-policy"),"sandbox");
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()),fixture.bytes);
+      } finally {
+        await db.collectionImage.delete({where:{key}});
+      }
+    }
+    console.log("Collection and staff attachment HTTP: unchanged bytes, no-sniff and sandbox headers verified");
+
     // Diagnostics must reject unauthenticated callers before stored sessions or remote Shopify.
     for (const authorization of [undefined, "Basic synthetic", "Bearer two tokens"]) {
       const response = await handle(new Request(origin + "/api/debug-shopify?q=synthetic", {
