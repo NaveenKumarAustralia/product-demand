@@ -214,10 +214,6 @@ const FACTORY_COLLECTION_SIZE_COLS: Array<[string, string]> = [
   ["freeSize", "Free Size"], ["xs", "XS"], ["s", "S"], ["m", "M"], ["l", "L"], ["xl", "XL"],
   ["xxl", "2XL"], ["xxxl", "3XL"], ["sm", "S/M"], ["ml", "M/L"], ["lxl", "L/XL"],
 ];
-// A collection product shows in Factory Operations once its STATUS is On
-// Order, and stays while it's being made / shipped. Blank or Arrived = not in
-// the factory.
-const FACTORY_COLLECTION_STATUSES = new Set(["on_order", "on_production", "ready", "in_shipment"]);
 
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const rows = await prisma.supplierOrder.findMany({
@@ -285,8 +281,8 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   for (const c of collections) {
     const crows = normalizeCollectionRows(c.rows);
     crows.forEach((row, index) => {
+      // Every collection product shows, whatever its STATUS (blank included).
       const status = (row.status ?? "").trim();
-      if (!FACTORY_COLLECTION_STATUSES.has(status)) return;
       if ((row[COL_ROW_JJ_ORDER_ID] ?? "").trim()) return;
       const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
       const pidNumeric = pid.replace(/[^0-9]/g, "");
@@ -297,6 +293,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
         if (Number.isFinite(qty) && qty > 0) bySize[label] = qty;
       }
       const total = Object.values(bySize).reduce((sum, n) => sum + n, 0);
+      if (!(row.name ?? "").trim() && total === 0) return; // empty spare row
       const pic = parseMultiImageValue(row.modelPicture ?? "").find((e) => !entryIsVideo(e));
       const image = pic ? (pic.key ? `/portal/collection-image/${pic.key}` : (pic.thumb || null)) : null;
       const eta = (row.eta ?? "").trim();
@@ -37112,7 +37109,7 @@ function FactoryOrderTable({
                   {po ? <span style={{ ...fo.chip, background: po.bg, color: po.color }}>{po.label}</span> : <span style={{ color: "#cbd5e1" }}>—</span>}
                 </td>
                 <td style={fo.td}>
-                  {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span>}
+                  {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
                 </td>
                 <td style={{ ...fo.td, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
                   {factoryFmtDate(o.eta)}{overdue ? " ⚠" : ""}
