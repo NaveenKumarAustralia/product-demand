@@ -189,6 +189,11 @@ function shipmentRowLabel(raw: string): string {
 // supplierStatus stage so the six department tabs have real data to show.
 type FactoryOpsOrder = {
   id: number;
+  // Unique across both sources ("r:<orderId>" / "c:<collectionId>:<rowKey>").
+  key: string;
+  source: "restock" | "collection";
+  collectionId: number | null;
+  collectionName: string | null;
   productId: string;
   productTitle: string;
   productImageUrl: string | null;
@@ -203,6 +208,16 @@ type FactoryOpsOrder = {
   total: number;
 };
 type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string };
+
+// Collection size columns → the size label used on restock orders.
+const FACTORY_COLLECTION_SIZE_COLS: Array<[string, string]> = [
+  ["freeSize", "Free Size"], ["xs", "XS"], ["s", "S"], ["m", "M"], ["l", "L"], ["xl", "XL"],
+  ["xxl", "2XL"], ["xxxl", "3XL"], ["sm", "S/M"], ["ml", "M/L"], ["lxl", "L/XL"],
+];
+// A collection product shows in Factory Operations once its STATUS is On
+// Order, and stays while it's being made / shipped. Blank or Arrived = not in
+// the factory.
+const FACTORY_COLLECTION_STATUSES = new Set(["on_order", "on_production", "ready", "in_shipment"]);
 
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const rows = await prisma.supplierOrder.findMany({
@@ -220,7 +235,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     productionDate: Date | null; eta: Date | null; fabricName: string | null;
     lines: Array<{ variantTitle: string; qtyOrdered: number }>;
   }>);
-  const orders: FactoryOpsOrder[] = rows.map((o) => {
+  // Same split as the restock pages: JJ orders are made by JJ, not our factory.
+  const factoryRows = rows.filter((o: { supplier: string }) => (o.supplier ?? "").trim().toLowerCase() !== "jj");
+  const orders: FactoryOpsOrder[] = factoryRows.map((o) => {
     const bySize: Record<string, number> = {};
     for (const l of o.lines ?? []) {
       const size = (l.variantTitle ?? "").trim();
@@ -231,6 +248,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     const total = Object.values(bySize).reduce((s, n) => s + n, 0);
     return {
       id: o.id,
+      key: `r:${o.id}`,
+      source: "restock" as const,
+      collectionId: null,
+      collectionName: null,
       productId: o.productId ?? "",
       productTitle: o.productTitle ?? "",
       productImageUrl: o.productImageUrl ?? null,
@@ -245,6 +266,62 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       total,
     };
   });
+
+  // Collection products whose STATUS is On Order (or further along). Rows
+  // already linked to an open restock order show once, through that order.
+  const linkedProductIds = new Set<string>();
+  for (const o of rows) {
+    const pid = String(o.productId ?? "").trim();
+    if (!pid) continue;
+    linkedProductIds.add(pid);
+    const numeric = pid.replace(/[^0-9]/g, "");
+    if (numeric) linkedProductIds.add(numeric);
+  }
+  const collections = await prisma.collection.findMany({
+    where: { kind: "collection" },
+    select: { id: true, name: true, rows: true },
+    orderBy: { sortOrder: "asc" },
+  }).catch(() => [] as Array<{ id: number; name: string; rows: unknown }>);
+  for (const c of collections) {
+    const crows = normalizeCollectionRows(c.rows);
+    crows.forEach((row, index) => {
+      const status = (row.status ?? "").trim();
+      if (!FACTORY_COLLECTION_STATUSES.has(status)) return;
+      if ((row[COL_ROW_JJ_ORDER_ID] ?? "").trim()) return;
+      const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
+      const pidNumeric = pid.replace(/[^0-9]/g, "");
+      if (pid && (linkedProductIds.has(pid) || (pidNumeric && linkedProductIds.has(pidNumeric)))) return;
+      const bySize: Record<string, number> = {};
+      for (const [col, label] of FACTORY_COLLECTION_SIZE_COLS) {
+        const qty = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
+        if (Number.isFinite(qty) && qty > 0) bySize[label] = qty;
+      }
+      const total = Object.values(bySize).reduce((sum, n) => sum + n, 0);
+      const pic = parseMultiImageValue(row.modelPicture ?? "").find((e) => !entryIsVideo(e));
+      const image = pic ? (pic.key ? `/portal/collection-image/${pic.key}` : (pic.thumb || null)) : null;
+      const eta = (row.eta ?? "").trim();
+      const etaDate = eta ? new Date(eta) : null;
+      orders.push({
+        id: -(c.id * 100000 + index + 1),
+        key: `c:${c.id}:${(row.__rowKey ?? "").trim() || index}`,
+        source: "collection",
+        collectionId: c.id,
+        collectionName: c.name ?? null,
+        productId: pid,
+        productTitle: (row.name ?? "").trim(),
+        productImageUrl: image,
+        supplier: "",
+        supplierStatus: status,
+        priority: null,
+        destination: null,
+        productionDate: null,
+        eta: etaDate && Number.isFinite(etaDate.getTime()) ? etaDate.toISOString() : null,
+        fabricName: null,
+        bySize,
+        total,
+      });
+    });
+  }
   return { orders, generatedAt: new Date().toISOString() };
 }
 
@@ -37001,7 +37078,7 @@ function FactoryOrderTable({
             const overdue = factoryIsOverdue(o);
             const adminUrl = o.productId ? usaAdminProductUrl(o.productId, shopDomain) : "";
             return (
-              <tr key={o.id}>
+              <tr key={o.key}>
                 <td style={fo.td}>
                   {o.productImageUrl
                     ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={fo.thumb} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
@@ -37011,7 +37088,13 @@ function FactoryOrderTable({
                   <div style={{ fontWeight: 700, color: "#111827" }}>
                     {adminUrl ? <a href={adminUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "none" }} title="Open in Shopify admin">{o.productTitle || "(untitled)"}</a> : (o.productTitle || "(untitled)")}
                   </div>
-                  {o.supplier ? <div style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600 }}>{o.supplier}</div> : null}
+                  {o.source === "collection" ? (
+                    <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
+                      Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
+                    </a>
+                  ) : (
+                    <div style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600 }}>Restock{o.supplier ? ` · ${o.supplier}` : ""}</div>
+                  )}
                 </td>
                 <td style={{ ...fo.td, color: o.fabricName ? "#374151" : "#cbd5e1" }}>{o.fabricName || "—"}</td>
                 <td style={fo.td}>
@@ -37069,10 +37152,10 @@ function FactoryOperationsPanel({
   const overdue = useMemo(() => all.filter(factoryIsOverdue), [all]);
   const urgent = useMemo(() => all.filter((o) => o.priority === "urgent" || o.priority === "high"), [all]);
   const attention = useMemo(() => {
-    const seen = new Set<number>();
+    const seen = new Set<string>();
     const list: FactoryOpsOrder[] = [];
     const rank = (o: FactoryOpsOrder) => (o.priority === "urgent" ? 0 : o.priority === "high" ? 1 : 2);
-    for (const o of [...urgent, ...overdue]) { if (!seen.has(o.id)) { seen.add(o.id); list.push(o); } }
+    for (const o of [...urgent, ...overdue]) { if (!seen.has(o.key)) { seen.add(o.key); list.push(o); } }
     return list.sort((a, b) => rank(a) - rank(b) || b.total - a.total);
   }, [urgent, overdue]);
 
