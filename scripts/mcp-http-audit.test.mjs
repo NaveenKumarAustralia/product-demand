@@ -25,6 +25,7 @@ async function post(path, body, bearer) {
   const headers = new Headers();
   headers.set("content-type", body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json");
   if (bearer) headers.set("authorization", "Bearer " + bearer);
+  if (path === "/portal") headers.set("origin", origin);
   // Call the actual built React Router request handler; no outgoing network or redirects.
   return handle(new Request(origin + path, {
     method: "POST", headers,
@@ -828,8 +829,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       if(oldApprovalSecret===undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET=oldApprovalSecret;
     }
     assert.deepEqual(await allMessages(),finalMessages);
-    // Run the portal action after the messaging fixtures: portal initialization
-    // may seed the manual fabric setting on first request.
+    // Run the portal action after the messaging fixtures. The registered-session
+    // flow requires an explicitly provisioned owner; never auto-seed one.
+    process.env.PORTAL_SESSION_SECRET = randomBytes(32).toString("hex");
+    const loginUsers = [...users, { id: "ci-owner", name: "Synthetic Owner", role: "superadmin", active: true, passwordHash }];
+    await db.portalSetting.update({ where: { key: userKey }, data: { value: loginUsers } });
     // Real built portal action: a signed-out request cannot delete a sample.
     // Only disposable synthetic rows; never call a production URL.
     const sample = await db.sample.create({ data: { name: "Synthetic sample", iterations: { create: { version: 1 } } } });
@@ -837,12 +841,18 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     await post("/portal", sampleForm());
     assert.equal(await db.sample.count({ where: { id: sample.id } }), 1, "signed-out deletion denied");
     assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 1);
+    const crossOrigin = await handle(new Request(origin + "/portal", { method: "POST", headers: { origin: "https://invalid.example", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ intent: "portal_login", username: "Synthetic Admin", password }) }));
+    assert.equal(crossOrigin.status, 403);
+    assert.equal(await db.portalLoginSession.count(), 0);
     const signedIn = await post("/portal", new URLSearchParams({ intent: "portal_login", username: "Synthetic Admin", password }));
     assert.equal(signedIn.status, 303);
     const portalCookie = signedIn.headers.get("set-cookie")?.split(";")[0];
-    assert.ok(portalCookie);
+    assert.match(portalCookie ?? "", /^supplier_portal_session=/);
+    assert.match(signedIn.headers.get("set-cookie") ?? "", /HttpOnly; Secure; SameSite=Lax/);
+    assert.equal(await db.portalLoginSession.count({where:{userId:"ci-admin"}}), 1);
+    assert.deepEqual((await db.portalSetting.findUniqueOrThrow({where:{key:userKey}})).value, loginUsers);
     const portalAction = (body) => handle(new Request(origin + "/portal", { method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie, origin },
       body
     }));
     // Exercise the actual loader via the built React Router data endpoint.
@@ -850,7 +860,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     for (const [page, marker] of [["samples", "Synthetic sample"], ["visionboard", "CI board v2"]]) {
       const anonymous = await designPage(page);
       assert.ok(anonymous.status < 500, "anonymous design URL must not crash");
-      assert.ok(!(await anonymous.text()).includes(marker), "anonymous design payload must not disclose records");
+      const anonymousBody = await anonymous.text();
+      assert.ok(!anonymousBody.includes(marker), "anonymous design payload must not disclose records");
+      assert.ok(!anonymousBody.includes(passwordHash));
+      const forged = await designPage(page, "supplier_portal_user=ci-admin; portal_user_id=ci-admin");
+      assert.ok(!(await forged.text()).includes(marker), "unsigned cookies cannot grant record access");
       const denied = await designPage(page, portalCookie);
       assert.equal(denied.status, 403, "direct design page requires matching grant");
       assert.ok(!(await denied.text()).includes(marker));
@@ -863,16 +877,24 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 1);
     assert.equal((await portalAction(new URLSearchParams({ intent: "vb_get_item", itemId: "2147483647" }))).status, 403, "admin cannot access superadmin-only board");
     // Grant only the Samples permission to the disposable user; no production permission changes.
-    await db.portalSetting.update({ where: { key: userKey }, data: { value: users.map(u => u.id === "ci-admin" ? { ...u, pageAccess: { samples: true } } : u) } });
+    await db.portalSetting.update({ where: { key: userKey }, data: { value: loginUsers.map(u => u.id === "ci-admin" ? { ...u, pageAccess: { samples: true } } : u) } });
     try {
       const samplePage = await designPage("samples", portalCookie);
       assert.equal(samplePage.status, 200);
-      assert.match(await samplePage.text(), /Synthetic sample/, "granted loader still returns records");
+      const sampleBody = await samplePage.text();
+      assert.match(sampleBody, /Synthetic sample/, "granted loader still returns records");
+      assert.ok(!sampleBody.includes(passwordHash), "authenticated response must not expose password hashes");
       const allowed = await portalAction(sampleForm());
       assert.ok(allowed.status >= 200 && allowed.status < 400, "granted deletion must succeed");
       assert.equal(await db.sample.count({ where: { id: sample.id } }), 0, "explicitly granted signed-in workflow preserved");
     } finally {
+      const logout = await portalAction(new URLSearchParams({intent:"portal_logout"}));
+      assert.equal(logout.status,303);
+      assert.equal(await db.portalLoginSession.count({where:{userId:"ci-admin"}}),0,"logout revoked registered session");
+      const stale = await portalAction(new URLSearchParams({intent:"vb_get_item",itemId:"2147483647"}));
+      assert.equal(stale.status,401,"revoked cookie no longer grants access");
       await db.portalSetting.update({ where: { key: userKey }, data: { value: users } });
+      delete process.env.PORTAL_SESSION_SECRET;
     }
     assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 0);
 
