@@ -750,6 +750,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(permitted.isError,false);
       hubChangeId=permitted.structuredContent.change_id;
       assert.equal(permitted.structuredContent.preview.parent.body,"CI-PRIVATE-HUB-PARENT");
+      assert.ok((await call("list_pending_changes",{},bearer)).structuredContent.pending.some(r=>r.change_id===hubChangeId));
       const hubHuman=(form,headers={})=>handle(new Request(humanOrigin+"/mcp-human-approval?change_id="+encodeURIComponent(hubChangeId),{
         method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:humanOrigin,
           "x-forwarded-for":"192.0.2.44",...headers},body:new URLSearchParams(form)
@@ -757,6 +758,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       process.env.MCP_PUBLIC_URL=humanOrigin;
       process.env.MCP_HUMAN_APPROVAL_SECRET=randomBytes(32).toString("base64url");
       await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      assert.ok(!(await call("list_pending_changes",{},bearer)).structuredContent.pending.some(r=>r.change_id===hubChangeId));
       const blockedReview=await hubHuman({decision:"review",...credentials});
       assert.equal(blockedReview.status,403);
       assert.doesNotMatch(await blockedReview.text(),/CI-PRIVATE-HUB-PARENT/);
@@ -776,6 +778,26 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.deepEqual(await allMessages(),hubMessages);
       assert.equal((await call("cancel_change",{change_id:hubChangeId},bearer)).structuredContent.status,"cancelled");
       console.log("Collection Hub reply MCP HTTP: ordinary admin denial, elevated preview, demoted review and approved execution denial verified");
+      // Exercise replay disclosure with a synthetic completed snapshot only.
+      // Do not send a second reply or modify the real approved/cancelled fixture.
+      const stored=await db.mcpPendingChange.findUniqueOrThrow({where:{id:hubChangeId}});
+      const replayId=randomBytes(16).toString("hex");
+      await db.mcpPendingChange.create({data:{id:replayId,grantId:stored.grantId,portalUserId:stored.portalUserId,
+        kind:"staff_reply",payload:stored.payload,before:stored.before,summary:stored.summary,
+        status:"done",expiresAt:stored.expiresAt,executedAt:new Date(),result:{after:{body:"CI-PRIVATE-HUB-REPLAY"}}}});
+      try {
+        const replayDenied=await call("confirm_change",{change_id:replayId},bearer);
+        assert.equal(replayDenied.isError,true);
+        assert.doesNotMatch(JSON.stringify(replayDenied),/CI-PRIVATE-HUB-REPLAY/);
+        await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
+        const replayAllowed=await call("confirm_change",{change_id:replayId},bearer);
+        assert.equal(replayAllowed.structuredContent.status,"already_applied");
+        assert.equal(replayAllowed.structuredContent.result.after.body,"CI-PRIVATE-HUB-REPLAY");
+        assert.deepEqual(await allMessages(),hubMessages);
+      } finally {
+        await db.mcpPendingChange.delete({where:{id:replayId}});
+      }
+      console.log("Collection Hub stored reply MCP HTTP: pending summary filtering and completed replay authorization verified");
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:users}});
       await db.portalMessage.delete({where:{id:hubParent.id}});

@@ -24,6 +24,7 @@ import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
 import { approvalPageConfig } from "./human-approval-page.js";
 import { previewAuthorizedReply, executeApprovedReply } from "./staff-reply-store.js";
+import { staffReplyScopeAllowed } from "./human-approval-record.js";
 import { selectProductForLookup } from "./product-identity.js";
 import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
@@ -61,6 +62,15 @@ export type ToolDef = {
 };
 
 class ToolInputError extends Error {}
+
+// Stored reply snapshots can themselves contain restricted conversation details.
+// Keep their visibility consistent with the current reply authorization policy.
+function storedReplyVisible(users: unknown, portalUserId: string, change: { kind: string; before: unknown }): boolean {
+  if (change.kind !== "staff_reply") return true;
+  const before = change.before;
+  const entityType = before && typeof before === "object" && !Array.isArray(before) && "entityType" in before ? before.entityType : undefined;
+  return staffReplyScopeAllowed(users, portalUserId, entityType);
+}
 
 const STATUS_VALUES = ["on_order", "on_production", "ready", "in_shipment", "cancelled"];
 const PRIORITY_FALLBACK = ["low", "high", "urgent"];
@@ -838,8 +848,12 @@ const readTools: ToolDef[] = [
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
     handler: async (_args, ctx) => {
-      const rows = await prisma.mcpPendingChange.findMany({ where: { grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 50 });
-      return { structured: { pending: rows.map((r) => ({ change_id: r.id, kind: r.kind, summary: r.summary, expires_at: r.expiresAt.toISOString() })) } };
+      const pending = await prisma.$transaction(async (tx) => {
+        const rows = await tx.mcpPendingChange.findMany({ where: { grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 50 });
+        const setting = rows.some(r => r.kind === "staff_reply") ? await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } }) : null;
+        return rows.filter(r => storedReplyVisible(setting?.value, ctx.principal.portalUserId, r)).map(r => ({ change_id: r.id, kind: r.kind, summary: r.summary, expires_at: r.expiresAt.toISOString() }));
+      }, { isolationLevel: "Serializable" });
+      return { structured: { pending } };
     },
   },
 ];
@@ -1312,8 +1326,15 @@ const confirmTools: ToolDef[] = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     handler: async (args, ctx) => {
       const id = str(args.change_id, "change_id", { required: true, max: 100 })!;
-      const change = await prisma.mcpPendingChange.findUnique({ where: { id } });
-      if (!change || change.grantId !== ctx.principal.grantId || change.portalUserId !== ctx.principal.portalUserId) throw new ToolInputError("Unknown change_id");
+      const change = await prisma.$transaction(async (tx) => {
+        const row = await tx.mcpPendingChange.findUnique({ where: { id } });
+        if (!row || row.grantId !== ctx.principal.grantId || row.portalUserId !== ctx.principal.portalUserId) throw new ToolInputError("Unknown change_id");
+        if (row.kind === "staff_reply" && row.status === "done") {
+          const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+          if (!storedReplyVisible(setting?.value, ctx.principal.portalUserId, row)) throw new ToolInputError("Unknown change_id");
+        }
+        return row;
+      }, { isolationLevel: "Serializable" });
       if (change.status === "done") return { structured: { status: "already_applied", change_id: id, result: change.result }, text: "This change was already applied earlier; nothing was done again." };
       if (change.status !== "pending") throw new ToolInputError(`This change is ${change.status} and can't be applied`);
       if (change.expiresAt.getTime() <= Date.now()) {
