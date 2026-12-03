@@ -37036,8 +37036,8 @@ const fo = {
   sizeQty: { fontSize: 13, fontWeight: 700, color: "#111827" } as React.CSSProperties,
   empty: { padding: "48px 0", textAlign: "center", color: "#9ca3af", fontSize: 14 } as React.CSSProperties,
   // Visible grid, same look as the Existing Products Restock table.
-  gtable: { borderCollapse: "collapse", fontSize: 13, minWidth: "100%" } as React.CSSProperties,
-  gth: { padding: "8px 10px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#374151", background: "#eef2f7", border: "1px solid #cbd5e1", whiteSpace: "nowrap", textAlign: "left", position: "sticky", top: 0, zIndex: 2 } as React.CSSProperties,
+  gtable: { borderCollapse: "separate", borderSpacing: 0, fontSize: 13, minWidth: "100%" } as React.CSSProperties,
+  gth: { padding: "8px 10px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#374151", background: "#eef2f7", border: "1px solid #cbd5e1", whiteSpace: "nowrap", textAlign: "left", position: "sticky", top: 0, zIndex: 5, boxShadow: "0 1px 0 #cbd5e1" } as React.CSSProperties,
   gtd: { padding: "8px 10px", border: "1px solid #d1d5db", background: "#fff", verticalAlign: "middle" } as React.CSSProperties,
 };
 
@@ -37073,7 +37073,8 @@ function FactoryOrderTable({
     color: restockSettings.quantityFontColor || "#111827",
   };
   return (
-    <div style={{ overflowX: "auto" }}>
+    // Scrolls inside its own box so the header row can stay frozen on top.
+    <div className="portal-table-scroll" style={{ overflow: "auto", maxHeight: "calc(100vh - 190px)" }}>
       <table style={fo.gtable}>
         <thead>
           <tr>
