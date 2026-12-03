@@ -204,6 +204,8 @@ type FactoryOpsOrder = {
   productionDate: string | null; // the "cut" date, set on On Order → On Production
   eta: string | null;
   fabricName: string | null;
+  // Fabric swatch photo (the FABRIC column on a collection row).
+  fabricImageUrl: string | null;
   bySize: Record<string, number>;
   total: number;
 };
@@ -258,6 +260,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       productionDate: o.productionDate ? o.productionDate.toISOString() : null,
       eta: o.eta ? o.eta.toISOString() : null,
       fabricName: o.fabricName ?? null,
+      fabricImageUrl: null,
       bySize,
       total,
     };
@@ -296,6 +299,8 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       if (!(row.name ?? "").trim() && total === 0) return; // empty spare row
       const pic = parseMultiImageValue(row.modelPicture ?? "").find((e) => !entryIsVideo(e));
       const image = pic ? (pic.key ? `/portal/collection-image/${pic.key}` : (pic.thumb || null)) : null;
+      const fab = parseMultiImageValue(row.fabric ?? "").find((e) => !entryIsVideo(e));
+      const fabricImage = fab ? (fab.key ? `/portal/collection-image/${fab.key}` : (fab.thumb || null)) : null;
       const eta = (row.eta ?? "").trim();
       const etaDate = eta ? new Date(eta) : null;
       orders.push({
@@ -314,6 +319,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
         productionDate: null,
         eta: etaDate && Number.isFinite(etaDate.getTime()) ? etaDate.toISOString() : null,
         fabricName: null,
+        fabricImageUrl: fabricImage,
         bySize,
         total,
       });
@@ -37073,7 +37079,7 @@ function FactoryOrderTable({
           <tr>
             <th style={{ ...fo.gth, width: 104 }}>Picture</th>
             <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
-            <th style={fo.gth}>Fabric</th>
+            <th style={{ ...fo.gth, width: 104 }}>Fabric</th>
             {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 60, fontSize: 14, color: "#111827" }}>{k}</th>)}
             <th style={{ ...fo.gth, textAlign: "center", width: 76, fontSize: 14, color: "#111827" }}>Total</th>
             <th style={fo.gth}>Priority</th>
@@ -37101,7 +37107,12 @@ function FactoryOrderTable({
                     </a>
                   ) : null}
                 </td>
-                <td style={{ ...fo.gtd, color: o.fabricName ? "#374151" : "#cbd5e1" }}>{o.fabricName || "—"}</td>
+                <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1" }}>
+                  {o.fabricImageUrl ? (
+                    <img src={o.fabricImageUrl} alt={o.fabricName || "Fabric"} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.fabricImageUrl, alt: o.fabricName || "Fabric" } }))} />
+                  ) : null}
+                  {o.fabricName ? <div style={{ fontSize: 12, fontWeight: 600, textAlign: "center", marginTop: o.fabricImageUrl ? 4 : 0 }}>{o.fabricName}</div> : (o.fabricImageUrl ? null : <div style={{ textAlign: "center" }}>—</div>)}
+                </td>
                 {sizeCols.map((k) => (
                   <td key={k} style={qtyStyle}>{o.bySize[k] ? o.bySize[k] : ""}</td>
                 ))}
