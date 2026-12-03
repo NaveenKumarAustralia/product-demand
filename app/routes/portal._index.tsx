@@ -328,7 +328,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
         if (Number.isFinite(qty) && qty > 0) bySize[factoryNormalizeSize(label)] = (bySize[factoryNormalizeSize(label)] ?? 0) + qty;
       }
       const total = Object.values(bySize).reduce((sum, n) => sum + n, 0);
-      if (!(row.name ?? "").trim() && total === 0) return; // empty spare row
+      if (total === 0) return; // no quantities = empty row, leave it out
       const pic = parseMultiImageValue(row.modelPicture ?? "").find((e) => !entryIsVideo(e));
       const image = pic ? (pic.key ? `/portal/collection-image/${pic.key}` : (pic.thumb || null)) : null;
       const fab = parseMultiImageValue(row.fabric ?? "").find((e) => !entryIsVideo(e));
@@ -357,7 +357,8 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       });
     });
   }
-  return { orders, generatedAt: new Date().toISOString() };
+  // Orders with no quantities at all are empty rows — leave them out.
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString() };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
