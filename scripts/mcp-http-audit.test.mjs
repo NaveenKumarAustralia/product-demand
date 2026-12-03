@@ -374,8 +374,33 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       const denied = await call("list_collection_tasks",taskArgs,designBearer);
       assert.equal(denied.isError,true);
       assert.match(denied.structuredContent.error,/active Super Admin/);
+      // The generic message reader must not bypass the checklist role boundary,
+      // including recipient, body, field, entity key and order ID searches.
+      const hubSearch = {search:"CI-PRIVATE-COLLECTION-NOTE"};
+      const denyHubMessages = async () => {
+        for (const entity_type of ["collection_group","collection_sheet","collection_task"]) {
+          const result = await call("list_staff_messages",{entity_type},designBearer);
+          assert.equal(result.isError,true);
+          assert.match(result.structuredContent.error,/active Super Admin/);
+        }
+        for (const filters of [hubSearch,{recipient_id:"ci-admin"},{field:"hub_note"},{entity_key:"ci-group"},{order_id:0}]) {
+          const result = await call("list_staff_messages",filters,designBearer);
+          assert.equal(result.isError,false);
+          assert.ok(result.structuredContent.messages.every(m=>!["collection_group","collection_sheet","collection_task"].includes(m.entityType)));
+          assert.doesNotMatch(JSON.stringify(result),/CI-PRIVATE-COLLECTION-NOTE/);
+        }
+      };
+      const beforeDenied = await taskSnapshot();
+      await denyHubMessages();
+      assert.deepEqual(await taskSnapshot(),beforeDenied);
       await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
       const beforeTasks = await taskSnapshot();
+      const allowedNote = await call("list_staff_messages",{entity_type:"collection_group",order_id:0,entity_key:"ci-group",field:"hub_note"},designBearer);
+      assert.equal(allowedNote.isError,false);
+      assert.ok(allowedNote.structuredContent.messages.some(m=>m.id===collectionNote.id && m.body==="CI-PRIVATE-COLLECTION-NOTE" && m.readAt===null));
+      const allowedBroad = await call("list_staff_messages",hubSearch,designBearer);
+      assert.equal(allowedBroad.isError,false);
+      assert.ok(allowedBroad.structuredContent.messages.some(m=>m.id===collectionNote.id));
       const first = await checkRead("list_collection_tasks",{...taskArgs,limit:1});
       assert.equal(first.total,2);
       assert.equal(first.next_offset,1);
@@ -404,6 +429,10 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.deepEqual(await taskSnapshot(),beforeMalformed);
       await db.portalSetting.update({where:{key:userKey},data:{value:users}});
       assert.equal((await call("list_collection_tasks",taskArgs,designBearer)).isError,true,"same bearer follows demoted role");
+      const afterDemotion = await taskSnapshot();
+      await denyHubMessages();
+      assert.deepEqual(await taskSnapshot(),afterDemotion);
+      console.log("Collection Hub message MCP HTTP: explicit and broad role filtering, demotion and read-only preservation verified");
       console.log("Collection checklist MCP HTTP: role, scope, pagination and read-only preservation verified");
     } finally {
       // Only fixtures created above in the guarded disposable schema.

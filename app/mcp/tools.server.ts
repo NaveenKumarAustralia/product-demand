@@ -288,7 +288,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_staff_messages",
     title: "Search portal staff messages and replies",
-    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. One message may have multiple recipient copies. Use next_before_id to continue.",
+    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; broader searches omit them for ordinary Admins. One message may have multiple recipient copies. Use next_before_id to continue.",
     inputSchema: { type: "object", properties: {
       recipient_id: { type: "string", maxLength: 200 },
       title: { type: "string", maxLength: 200 },
@@ -303,7 +303,7 @@ const readTools: ToolDef[] = [
     }, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const recipientId = str(args.recipient_id, "recipient_id", { max: 200 });
       const title = str(args.title, "title", { max: 200 });
       const entityType = str(args.entity_type, "entity_type", { max: 100 });
@@ -317,11 +317,22 @@ const readTools: ToolDef[] = [
       if (!recipientId && !title && !entityType && orderId === undefined && !entityKey && !field && !search) {
         throw new ToolInputError("Specify a recipient, title, entity, field or search to scope the message lookup.");
       }
+      // Collection Hub checklists and their conversations share the same
+      // conservative Super Admin boundary. A broad message search must not
+      // bypass it. Re-read the current account rather than trusting token age.
+      const actor = await portalUserDirectory.getUser(ctx.principal.portalUserId);
+      if (!actor || actor.active !== true || actor.isAdmin !== true) {
+        throw new ToolInputError("Staff message access requires an active Admin");
+      }
+      const hubEntities = ["collection_group", "collection_sheet", "collection_task"];
+      if (!actor.isSuperAdmin && entityType && hubEntities.includes(entityType)) {
+        throw new ToolInputError("Collection Hub messages require an active Super Admin");
+      }
       const rows = await prisma.portalMessage.findMany({
         where: {
           ...(recipientId ? { userId: recipientId } : {}),
           ...(title ? { productTitle: { contains: title, mode: "insensitive" as const } } : {}),
-          ...(entityType ? { entityType } : {}),
+          ...(entityType ? { entityType } : actor.isSuperAdmin ? {} : { entityType: { notIn: hubEntities } }),
           ...(orderId !== undefined ? { orderId } : {}),
           ...(entityKey ? { entityKey } : {}),
           ...(field ? { field } : {}),
