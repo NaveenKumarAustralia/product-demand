@@ -1,10 +1,11 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { collectionTaskViewRevision } from "../mcp/collection-task-mutation-guard.js";
 import { collapseCollectionMessages } from "../mcp/collection-message-identity.js";
 import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 import {
-  readAllCollectionTasks, tasksForScope,
+  readCollectionTasksForMutation, tasksForScope,
   COLLECTION_HUB_NOTE_FIELD, GROUP_NOTE_ENTITY, SHEET_NOTE_ENTITY,
   type CollectionScopeType,
 } from "../collection-tasks.server";
@@ -35,8 +36,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const scopeId = (url.searchParams.get("scopeId") ?? "").trim();
   if (!scopeId) return Response.json({ tasks: [], comments: [] });
 
-  const allTasks = await readAllCollectionTasks();
-  const tasks = tasksForScope(allTasks, scopeType, scopeId)
+  // The revision and displayed tasks must come from the same strict DB read.
+  // On a failed/malformed read, retain access to notes but disable task edits.
+  const snapshot = await readCollectionTasksForMutation().catch(() => null);
+  const revision = snapshot ? collectionTaskViewRevision(snapshot.row) : null;
+  const tasks = tasksForScope(snapshot?.tasks ?? [], scopeType, scopeId)
     // open first (by due), then done (most-recently-done first)
     .sort((a, b) => {
       if (a.done !== b.done) return a.done ? 1 : -1;
@@ -83,5 +87,5 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   }
 
-  return Response.json({ tasks, comments, taskComments });
+  return Response.json({ scopeType, scopeId, revision, tasks, comments, taskComments });
 };

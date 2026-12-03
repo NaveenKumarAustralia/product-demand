@@ -8,7 +8,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction }
 import { isRouteErrorResponse, useActionData, useFetcher, useLoaderData, useRouteError, useSearchParams, useSubmit } from "react-router";
 import prisma from "../db.server";
 import { updateManualRestockQuantity } from "../mcp/manual-restock-quantity.js";
-import { scopedCollectionTaskIndex } from "../mcp/collection-task-mutation-guard.js";
+import { scopedCollectionTaskIndex, matchesCollectionTaskView, CollectionTaskConflictError } from "../mcp/collection-task-mutation-guard.js";
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
 import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessage, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
 import {
@@ -3558,6 +3558,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const scopeName = String(form.get("scopeName") ?? "").trim() || null;
     const snapshot = await readCollectionTasksForMutation();
     const tasks = snapshot.tasks;
+    const conflict = () => jsonResponse({ ok: false, conflict: true, scopeType, scopeId });
+    // A browser must submit the revision it actually displayed, not a new server read.
+    if (intent !== "collection_task_add" && !matchesCollectionTaskView(form.get("expectedRevision"), snapshot.row)) return conflict();
 
     // Assigning a task pings the assignee via the same unread bell as notes.
     const bellForAssignee = async (tx: import("@prisma/client").Prisma.TransactionClient, assigneeId: string, assigneeName: string, text: string) => {
@@ -3592,6 +3595,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const idx = scopedCollectionTaskIndex(tasks, scopeType, scopeId, taskId);
     if (idx < 0) return jsonResponse({ ok: false });
 
+    try {
     if (intent === "collection_task_delete") {
       await writeCollectionTaskMutation(snapshot, { kind: "delete", index: idx });
       return jsonResponse({ ok: true });
@@ -3623,6 +3627,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const assigned = newlyAssigned;
     await writeCollectionTaskMutation(snapshot, { kind: "update", index: idx, patch }, assigned ? tx => bellForAssignee(tx, assigned.id, assigned.name, next.text) : undefined);
     return jsonResponse({ ok: true, task: next });
+    } catch (error) {
+      if (error instanceof CollectionTaskConflictError) return conflict();
+      throw error;
+    }
   }
 
   // ─── Collection HUB NOTES (group/sheet-level comments, flat) ────────────────
@@ -16379,8 +16387,8 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
   const hub = searchParams.get("hub");
   const tab = searchParams.get("hubtab") === "notes" ? "notes" : "tasks";
   const hubName = searchParams.get("hubname") ?? "";
-  const dataFetcher = useFetcher<{ tasks: HubTask[]; comments: HubComment[]; taskComments: Record<string, HubTaskComment[]> }>();
-  const taskFetcher = useFetcher();
+  const dataFetcher = useFetcher<{ scopeType: string; scopeId: string; revision: string | null; tasks: HubTask[]; comments: HubComment[]; taskComments: Record<string, HubTaskComment[]> }>();
+  const taskFetcher = useFetcher<{ ok?: boolean; conflict?: boolean; scopeType?: string; scopeId?: string }>();
   const postFetcher = useFetcher(); // notes / replies / task comments
 
   const parts = hub ? hub.split(":") : [];
@@ -16423,9 +16431,13 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
   };
 
   if (!hub || typeof document === "undefined") return null;
-  const tasks = dataFetcher.data?.tasks ?? [];
-  const comments = dataFetcher.data?.comments ?? [];
-  const taskCommentsMap = dataFetcher.data?.taskComments ?? {};
+  const scopedData = dataFetcher.data?.scopeType === scopeType && dataFetcher.data?.scopeId === scopeId ? dataFetcher.data : undefined;
+  const tasks = scopedData?.tasks ?? [];
+  const comments = scopedData?.comments ?? [];
+  const taskCommentsMap = scopedData?.taskComments ?? {};
+  const revision = scopedData?.revision;
+  const tasksReady = !!revision && taskFetcher.state === "idle" && dataFetcher.state === "idle";
+  const taskConflict = taskFetcher.data?.conflict === true && taskFetcher.data.scopeType === scopeType && taskFetcher.data.scopeId === scopeId;
   const topNotes = comments.filter((c) => c.parentMessageId == null);
   const repliesByParent = (pid: number) => comments.filter((c) => c.parentMessageId === pid);
   const activeUsers = users.filter((u) => u.active !== false);
@@ -16436,13 +16448,17 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
   const close = () => { const n = new URLSearchParams(searchParams); n.delete("hub"); n.delete("hubtab"); n.delete("hubname"); setSearchParams(n, { replace: true }); };
   const setTab = (t: "notes" | "tasks") => { const n = new URLSearchParams(searchParams); n.set("hubtab", t); setSearchParams(n, { replace: true }); };
   const scopeFields = { scopeType, scopeId, scopeName: hubName };
-  const submitTask = (fields: Record<string, string>) => taskFetcher.submit({ ...scopeFields, ...fields }, { method: "post", action: "/portal" });
+  const submitTask = (fields: Record<string, string>) => {
+    if (!tasksReady || !revision) return false;
+    taskFetcher.submit({ ...scopeFields, ...fields, expectedRevision: revision }, { method: "post", action: "/portal" });
+    return true;
+  };
   const withImg = (body: string, imageKey: string | null) => body + (imageKey ? `${body ? "\n" : ""}[img:${imageKey}]` : "");
 
   const addTask = () => {
     const text = newText.trim();
     if (!text && !newImg) return;
-    submitTask({ intent: "collection_task_add", text: text || "(image)", assigneeId: newAssignee, due: newDue, imageKey: newImg ?? "" });
+    if (!submitTask({ intent: "collection_task_add", text: text || "(image)", assigneeId: newAssignee, due: newDue, imageKey: newImg ?? "" })) return;
     setNewText(""); setNewAssignee(""); setNewDue(""); setNewImg(null);
   };
   const postNote = (body: string, imageKey: string | null) => {
@@ -16489,6 +16505,8 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
         {tab === "tasks" ? (
           <>
             <div style={{ flex: 1, overflowY: "auto", padding: "12px 16px" }}>
+              {taskConflict && <div role="status" style={{ color: C.red, fontSize: 12, padding: 8 }}>Another task changed. Your edit was not saved. Review the refreshed tasks before trying again.</div>}
+              {scopedData && !revision && <div role="alert" style={{ color: C.red, fontSize: 12, padding: 8 }}>Tasks could not be loaded safely. <button type="button" onClick={() => reload()}>Retry</button></div>}
               {dataFetcher.state !== "idle" && tasks.length === 0 && <div style={{ color: C.faint, fontSize: 13, textAlign: "center", padding: 20 }}>Loading…</div>}
               {tasks.length > 0 && (
                 <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
@@ -16503,7 +16521,7 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
                 return (
                   <div key={t.id} style={{ borderTop: `1px solid ${C.lineSoft}`, padding: "10px 2px" }}>
                     <div style={{ display: "flex", gap: 11, alignItems: "flex-start" }}>
-                      <button type="button" onClick={() => submitTask({ intent: "collection_task_toggle", taskId: t.id, done: t.done ? "0" : "1" })}
+                      <button type="button" disabled={!tasksReady} onClick={() => submitTask({ intent: "collection_task_toggle", taskId: t.id, done: t.done ? "0" : "1" })}
                         title={t.done ? "Mark not done" : "Mark done"}
                         style={{ marginTop: 1, width: 20, height: 20, borderRadius: 6, border: `2px solid ${t.done ? C.teal : C.faint}`, background: t.done ? C.teal : "transparent", cursor: "pointer", flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "center", padding: 0 }}>
                         {t.done && <svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M5 12.5l4 4 10-10" stroke="#fff" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" /></svg>}
@@ -16514,21 +16532,21 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
                         <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                             {t.assigneeName ? <ThreadAvatar name={t.assigneeName} size={18} /> : null}
-                            <select value={t.assigneeId ?? ""} onChange={(e) => submitTask({ intent: "collection_task_update", taskId: t.id, assigneeId: e.target.value })} style={selStyle} title="Assign to">
+                            <select disabled={!tasksReady} value={t.assigneeId ?? ""} onChange={(e) => submitTask({ intent: "collection_task_update", taskId: t.id, assigneeId: e.target.value })} style={selStyle} title="Assign to">
                               <option value="">Unassigned</option>
                               {activeUsers.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
                             </select>
                           </span>
                           <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11, fontWeight: 700, color: di.color, background: di.bg, borderRadius: 999, padding: "2px 4px 2px 8px", border: t.due ? "none" : `1px dashed ${C.line}` }} title="Due date">
                             {di.label}
-                            <input type="date" value={t.due ?? ""} onChange={(e) => submitTask({ intent: "collection_task_update", taskId: t.id, due: e.target.value })}
+                            <input type="date" disabled={!tasksReady} value={t.due ?? ""} onChange={(e) => submitTask({ intent: "collection_task_update", taskId: t.id, due: e.target.value })}
                               style={{ width: 16, border: "none", background: "transparent", color: "transparent", cursor: "pointer", padding: 0 }} />
                           </label>
                           <button type="button" onClick={() => setExpandedTaskId(expanded ? null : t.id)} title="Comments on this task"
                             style={{ border: "none", background: "transparent", color: tc.length ? C.tealDk : C.faint, cursor: "pointer", fontSize: 11, fontWeight: 600, padding: 0, display: "inline-flex", alignItems: "center", gap: 3 }}>
                             💬 {tc.length || "Reply"}
                           </button>
-                          <button type="button" onClick={() => { if (window.confirm("Delete this task?")) submitTask({ intent: "collection_task_delete", taskId: t.id }); }}
+                          <button type="button" disabled={!tasksReady} onClick={() => { if (window.confirm("Delete this task?")) submitTask({ intent: "collection_task_delete", taskId: t.id }); }}
                             style={{ marginLeft: "auto", border: "none", background: "transparent", color: C.faint, cursor: "pointer", fontSize: 11, padding: 0 }} title="Delete task">✕</button>
                         </div>
                       </div>
@@ -16557,7 +16575,7 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
                   </div>
                 );
               })}
-              {tasks.length === 0 && dataFetcher.state === "idle" && <div style={{ color: C.faint, fontSize: 13, textAlign: "center", padding: "10px 0 2px" }}>No tasks yet. Add the first below.</div>}
+              {tasks.length === 0 && tasksReady && <div style={{ color: C.faint, fontSize: 13, textAlign: "center", padding: "10px 0 2px" }}>No tasks yet. Add the first below.</div>}
             </div>
             {/* Add task */}
             <div style={{ borderTop: `1px solid ${C.line}`, padding: "10px 14px 12px", background: "#fff" }}>
@@ -16578,7 +16596,7 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
                   {activeUsers.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
                 </select>
                 <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} title="Due date" style={{ ...selStyle, fontSize: 12.5, padding: "6px 8px" }} />
-                <button type="button" onClick={addTask} disabled={!newText.trim() && !newImg} style={{ marginLeft: "auto", border: "none", background: (newText.trim() || newImg) ? C.teal : C.faint, color: "#fff", borderRadius: 9, padding: "8px 16px", fontSize: 13, fontWeight: 700, cursor: (newText.trim() || newImg) ? "pointer" : "default" }}>Add</button>
+                <button type="button" onClick={addTask} disabled={!tasksReady || (!newText.trim() && !newImg)} style={{ marginLeft: "auto", border: "none", background: (newText.trim() || newImg) ? C.teal : C.faint, color: "#fff", borderRadius: 9, padding: "8px 16px", fontSize: 13, fontWeight: 700, cursor: (newText.trim() || newImg) ? "pointer" : "default" }}>Add</button>
               </div>
             </div>
           </>

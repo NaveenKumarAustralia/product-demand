@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 // A failed or malformed read must never become an empty writable task list.
 /** @template T,V
  * @param {() => Promise<{value:V}|null>} load
@@ -81,10 +83,32 @@ export async function commitCollectionTaskSnapshot(db, key, row, value, notify) 
         where: { key, updatedAt: row.updatedAt, value: { equals: /** @type {import('@prisma/client').Prisma.InputJsonValue} */ (row.value) } },
         data: { value },
       });
-      if (changed.count !== 1) throw new Error("Collection tasks changed; refresh and try again");
+      if (changed.count !== 1) throw new CollectionTaskConflictError();
     } else {
       await tx.portalSetting.create({ data: { key, value } });
     }
     if (notify) await notify(tx);
   });
+}
+
+// Opaque revision of the exact server snapshot displayed to the browser.
+// Include both timestamp and JSON so a same-millisecond change is not missed.
+// This is a concurrency precondition, NOT an authorization credential.
+export class CollectionTaskConflictError extends Error {
+  constructor() {
+    super("Collection tasks changed; refresh and try again");
+    this.name = "CollectionTaskConflictError";
+  }
+}
+
+/** @param {{value: unknown, updatedAt: Date}|null} row */
+export function collectionTaskViewRevision(row) {
+  const input = row ? ["present", row.updatedAt.toISOString(), row.value] : ["absent"];
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+/** @param {unknown} expected
+ * @param {{value: unknown, updatedAt: Date}|null} row */
+export function matchesCollectionTaskView(expected, row) {
+  return typeof expected === "string" && expected === collectionTaskViewRevision(row);
 }
