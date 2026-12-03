@@ -2,6 +2,9 @@ import { internalMcpRequests } from "../mcp/internal-request.server";
 import { canAccessDesignAction } from "../mcp/design-action-access.js";
 import { loadCollectionWorkbook, getCollectionWorkbookImage } from "../mcp/collection-xlsx-media.js";
 import bcrypt from "bcryptjs";
+import { publicPortalUser } from "../mcp/portal-user-public";
+import { loadPortalForCurrentUser } from "../mcp/portal-loader-gate";
+import { hasProvisionedPortalStaff, normalizePortalAuthUsers, readPortalRequestIdentity, issueLockedPortalLogin, readPortalSessionToken, revokeRegisteredPortalSession, portalSessionCookie, addLockedPortalStaffAccount, replaceLockedPortalStaffAccount, removeLockedPortalStaffAccount, isSameOriginPortalMutation, isPortalSessionKeyConfigured } from "../mcp/portal-session.server.mjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -372,6 +375,22 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  return loadPortalForCurrentUser(async () => {
+    // Check the existing portal identity before loading any business data.
+    // Missing or corrupt staff settings require approved offline recovery.
+    const setting = await prisma.portalSetting.findUnique({
+      where: { key: PORTAL_USERS_KEY },
+      select: { value: true },
+    });
+    if (!hasProvisionedPortalStaff(setting?.value)) return null;
+    const users = normalizePortalUsers(setting?.value);
+    const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
+    const currentUser = identity ? { ...identity, passwordHash: "" } as PortalUser : null;
+    return currentUser ? { users, currentUser } : null;
+  }, ({ users, currentUser }) => loadAuthenticatedPortal(request, users, currentUser));
+};
+
+async function loadAuthenticatedPortal(request: Request, usersWithSeed: PortalUser[], currentUser: PortalUser) {
   const url = new URL(request.url);
   // TEMP diagnostic: add ?perf=1 to the URL to get a timing/size breakdown of
   // the loader (shown in a small on-page box). Remove once the slow page is fixed.
@@ -449,7 +468,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // PRODUCT_INFO_KEY is fetched separately (image-stripped in Postgres) — it
     // can be tens of MB of embedded style images that the cost lookup never
     // needs. See productInfoValuePromise below.
-    PORTAL_USERS_KEY,
     PORTAL_ACTIVE_USERS_KEY,
     PORTAL_NAV_ORDER_KEY,
     COLLECTION_HIDDEN_KEY,
@@ -557,11 +575,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       return row?.value ?? null;
     }
   })();
-  const usersSetting = wrap(PORTAL_USERS_KEY);
-  // Resolve the same portal identity before loading restricted design records.
-  const users = normalizePortalUsers(usersSetting?.value);
-  const usersWithSeed = await ensureSuperAdmin(users);
-  const currentUser = getCurrentPortalUser(request, usersWithSeed);
   const canViewSamples = canAccessDesignAction("get_sample_full", currentUser);
   const canViewVisionBoard = canAccessDesignAction("vb_get_item", currentUser);
   if (currentUser && ((page === "samples" && !canViewSamples) || (page === "visionboard" && !canViewVisionBoard))) {
@@ -1656,13 +1669,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     packingSearchLineId,
     productResults,
     restockProductResults,
-    users: usersWithSeed,
-    currentUser,
-    activeUsers,
+    users: usersWithSeed.map(publicPortalUser),
+    currentUser: publicPortalUser(currentUser),
+    activeUsers: activeUsers.map(publicPortalUser),
     messages,
     allNotes,
     messageOrderId,
-    loginBlocked: !currentUser,
+    loginBlocked: false as const,
     activityLogs,
     navOrder,
     preorderDashboard,
@@ -1746,9 +1759,13 @@ async function notifyPreorderChange(params: {
 
 export const action = async ({ request }: ActionFunctionArgs) => {
   try {
+  const isInternal = internalMcpRequests.has(request);
+  if (!isInternal && !isSameOriginPortalMutation(request)) {
+    return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
+  }
   const form = await request.formData();
   const intent = String(form.get("intent"));
-  if (internalMcpRequests.has(request)) {
+  if (isInternal) {
     if (intent === "mcp_costing_report") return Response.json(await buildCostingReport(String(form.get("from") ?? ""), String(form.get("to") ?? "")));
     if (intent === "mcp_product_prices") {
       let titles: unknown = [];
@@ -1768,9 +1785,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     where: { key: PORTAL_USERS_KEY },
     select: { value: true },
   });
-  const rawUsers = normalizePortalUsers(usersSetting?.value);
-  const users = await ensureSuperAdmin(rawUsers);
-  const currentUser = getCurrentPortalUser(request, users);
+  if (!hasProvisionedPortalStaff(usersSetting?.value)) {
+    return new Response("Portal staff configuration unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const sessionKey = process.env.PORTAL_SESSION_SECRET;
+  if (!isPortalSessionKeyConfigured(sessionKey)) {
+    return new Response("Portal authentication unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
+  }
+  const users = normalizePortalUsers(usersSetting?.value);
+  const rawUsers = usersSetting!.value as unknown as Record<string, unknown>[];
+  const identity = await readPortalRequestIdentity(prisma, request, sessionKey);
+  const currentUser = identity ? { ...identity, passwordHash: "" } as PortalUser : null;
   const canManageUsers = currentUser?.role === "superadmin" || currentUser?.role === "admin";
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
 
@@ -1779,28 +1804,34 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (intent === "portal_login") {
     const username = String(form.get("username") ?? "").trim().toLowerCase();
     const password = String(form.get("password") ?? "");
-    const user = users.find((u) => u.name.toLowerCase() === username && u.active);
-    if (!user || !user.passwordHash) return { loginError: "Invalid username or password" };
-    const valid = await bcrypt.compare(password, user.passwordHash);
-    if (!valid) return { loginError: "Invalid username or password" };
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: "/portal",
-        "Set-Cookie": `${PORTAL_USER_COOKIE}=${encodeURIComponent(user.id)}; Path=/; SameSite=Lax; Max-Age=2592000`,
-      },
-    });
+    let token: string | null;
+    try {
+      token = await issueLockedPortalLogin(prisma, username, password, (plain: string, hash: string) => bcrypt.compare(plain, hash), sessionKey);
+    } catch {
+      return new Response("Portal authentication unavailable. Contact an administrator.", { status: 503, headers: { "Cache-Control": "no-store" } });
+    }
+    if (!token) return { loginError: "Invalid username or password" };
+    const headers = new Headers({ Location: "/portal", "Cache-Control": "no-store" });
+    headers.append("Set-Cookie", portalSessionCookie(token));
+    headers.append("Set-Cookie", LEGACY_PORTAL_COOKIE_CLEAR);
+    return new Response(null, { status: 303, headers });
   }
 
   if (intent === "portal_logout") {
-    return new Response(null, {
-      status: 303,
-      headers: {
-        Location: "/portal",
-        "Set-Cookie": `${PORTAL_USER_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`,
-      },
-    });
+    const headers = new Headers({ Location: "/portal", "Cache-Control": "no-store" });
+    headers.append("Set-Cookie", portalSessionCookie("", true));
+    headers.append("Set-Cookie", LEGACY_PORTAL_COOKIE_CLEAR);
+    const token = readPortalSessionToken(request);
+    try {
+      if (token) await revokeRegisteredPortalSession(prisma.portalLoginSession, token);
+    } catch {
+      headers.delete("Location");
+      return new Response("Session revocation unavailable. Contact an administrator.", { status: 503, headers });
+    }
+    return new Response(null, { status: 303, headers });
   }
+
+  if (!currentUser) return new Response("Authentication required", { status: 401, headers: { "Cache-Control": "no-store" } });
 
   if (intent === "add_portal_user") {
     if (!canManageUsers) return null;
@@ -1813,7 +1844,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const role = allowedRoles.includes(roleRaw as PortalUserRole) ? (roleRaw as PortalUserRole) : "user";
     const passwordHash = await bcrypt.hash(password, 10);
     const isAdmin = role === "superadmin" || role === "admin";
-    await savePortalUsers([...users, { id: crypto.randomUUID(), name, username: name.toLowerCase(), passwordHash, role, admin: isAdmin, canLoadInventory: isAdmin, active: true, pageAccess: {}, preorderAccess: { manage: false, eta: false, safetyBuffer: false, notifications: false, reports: false } }]);
+    try {
+      await addLockedPortalStaffAccount(prisma, request, sessionKey, { id: crypto.randomUUID(), name, username: name.toLowerCase(), passwordHash, role, admin: isAdmin, canLoadInventory: isAdmin, active: true, pageAccess: {}, preorderAccess: { manage: false, eta: false, safetyBuffer: false, notifications: false, reports: false } });
+    } catch { return { userError: "Staff creation denied or staff settings changed. Reload and try again." }; }
     return null;
   }
 
@@ -1857,7 +1890,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (form.has("canLoadInventory")) updated.canLoadInventory = form.get("canLoadInventory") === "on";
     if (form.has("canSeeProductStatus")) updated.canSeeProductStatus = form.get("canSeeProductStatus") === "on";
-    await savePortalUsers(users.map((u) => u.id === userId ? updated : u));
+    const expected = rawUsers.find((u) => u.id === userId);
+    if (!expected) return { userError: "Staff account changed. Reload and try again." };
+    try {
+      await replaceLockedPortalStaffAccount(prisma, request, sessionKey, expected, { ...expected, ...updated });
+    } catch { return { userError: "Staff update denied or staff settings changed. Reload and try again." }; }
     return null;
   }
 
@@ -1868,11 +1905,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!target) return null;
     if (target.role === "superadmin" && currentUser?.role !== "superadmin") return null;
     if (target.id === currentUser?.id) return null;
-    await savePortalUsers(users.filter((u) => u.id !== userId));
+    const expected = rawUsers.find((u) => u.id === userId);
+    if (!expected) return { userError: "Staff account changed. Reload and try again." };
+    try {
+      await removeLockedPortalStaffAccount(prisma, request, sessionKey, expected);
+    } catch { return { userError: "Staff removal denied or staff settings changed. Reload and try again." }; }
     return null;
   }
 
-  if (!currentUser) return null;
   if (!canAccessDesignAction(intent, currentUser)) {
     return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
   }
@@ -8365,7 +8405,7 @@ const DELETE_CONFIRM_SKIP_KEY = "supplier-portal-delete-confirm-skip-until";
 const PORTAL_LOGIN_REQUIRED_KEY = "supplier-portal-login-required-v1";
 const PORTAL_USERS_KEY = "supplier-portal-users-v1";
 const PORTAL_ACTIVE_USERS_KEY = "supplier-portal-active-users-v1";
-const PORTAL_USER_COOKIE = "supplier_portal_user";
+const LEGACY_PORTAL_COOKIE_CLEAR = "supplier_portal_user=; Path=/; SameSite=Lax; Max-Age=0";
 const ACTIVE_USER_WINDOW_MS = 5 * 60 * 1000;
 
 // Brand watermark — Karma East mark.
@@ -8439,7 +8479,8 @@ type PortalUser = {
   // chip in the Collections Name column. Off by default for regular users.
   canSeeProductStatus?: boolean;
 };
-type ActivePortalUser = PortalUser & { initials: string; lastSeen: number };
+type PortalPublicUser = Omit<PortalUser, "passwordHash">;
+type ActivePortalUser = PortalPublicUser & { initials: string; lastSeen: number };
 type RestockOption = { value: string; label: string; bg: string; color: string };
 type RestockSettings = {
   statusOptions: RestockOption[];
@@ -8545,52 +8586,15 @@ type ShopifySearchProduct = {
 };
 
 function normalizePortalUsers(value: unknown): PortalUser[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((item) => {
-      if (!item || typeof item !== "object") return null;
-      const user = item as Record<string, unknown>;
-      const id = String(user.id ?? "");
-      const name = String(user.name ?? "").trim();
-      if (!id || !name) return null;
-      const role = (["superadmin", "admin", "user"].includes(String(user.role)) ? user.role : "user") as PortalUserRole;
-      const isAdmin = role === "superadmin" || role === "admin";
-      return {
-        id,
-        name,
-        username: name.toLowerCase(),
-        passwordHash: String(user.passwordHash ?? ""),
-        role,
-        admin: isAdmin,
-        canLoadInventory: "canLoadInventory" in user ? Boolean(user.canLoadInventory) : isAdmin,
-        canSeeProductStatus: Boolean(user.canSeeProductStatus),
-        active: user.active !== false,
-        pageAccess: (user.pageAccess && typeof user.pageAccess === "object" && !Array.isArray(user.pageAccess))
-          ? user.pageAccess as Record<string, boolean>
-          : {},
-        preorderAccess: (() => {
-          const raw = user.preorderAccess && typeof user.preorderAccess === "object" && !Array.isArray(user.preorderAccess)
-            ? user.preorderAccess as Record<string, unknown>
-            : {};
-          return {
-            manage: Boolean(raw.manage),
-            eta: Boolean(raw.eta),
-            safetyBuffer: Boolean(raw.safetyBuffer),
-            notifications: Boolean(raw.notifications),
-            reports: Boolean(raw.reports),
-          };
-        })(),
-      };
-    })
-    .filter(Boolean) as PortalUser[];
+  return normalizePortalAuthUsers(value) as PortalUser[];
 }
 
 function normalizeBooleanSetting(value: unknown) {
   return value === true;
 }
 
-function canPortalUserLoadPackingInventory(users: PortalUser[], currentUser: PortalUser | null) {
-  if (users.length === 0) return true;
+function canPortalUserLoadPackingInventory(users: Pick<PortalUser, "id">[], currentUser: Pick<PortalUser, "canLoadInventory"> | null) {
+  if (users.length === 0) return false;
   return Boolean(currentUser?.canLoadInventory);
 }
 
@@ -10663,20 +10667,6 @@ function replaceFabricImagesWithUrls(sheets: FabricSheetData[], version: number)
   });
 }
 
-function getCookieValue(request: Request, key: string) {
-  const cookie = request.headers.get("Cookie") ?? "";
-  return cookie
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${key}=`))
-    ?.slice(key.length + 1);
-}
-
-function getCurrentPortalUser(request: Request, users: PortalUser[]) {
-  const userId = decodeURIComponent(getCookieValue(request, PORTAL_USER_COOKIE) ?? "");
-  return users.find((user) => user.id === userId && user.active) ?? null;
-}
-
 function initialsForName(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   return (parts.length > 1 ? `${parts[0][0]}${parts[parts.length - 1][0]}` : name.slice(0, 2)).toUpperCase();
@@ -10712,34 +10702,6 @@ async function recordAndGetActiveUsers(currentUser: PortalUser | null, users: Po
     .filter((user) => user.active && freshActiveMap[user.id])
     .map((user) => ({ ...user, initials: initialsForName(user.name), lastSeen: freshActiveMap[user.id] }))
     .sort((a, b) => b.lastSeen - a.lastSeen);
-}
-
-async function savePortalUsers(users: PortalUser[]) {
-  await prisma.portalSetting.upsert({
-    where: { key: PORTAL_USERS_KEY },
-    create: { key: PORTAL_USERS_KEY, value: users },
-    update: { value: users },
-  });
-}
-
-async function ensureSuperAdmin(users: PortalUser[]) {
-  if (users.some((u) => u.role === "superadmin")) return users;
-  const passwordHash = await bcrypt.hash("Koku", 10);
-  const seed: PortalUser = {
-    id: crypto.randomUUID(),
-    name: "Koku",
-    username: "koku",
-    passwordHash,
-    role: "superadmin",
-    admin: true,
-    active: true,
-    canLoadInventory: true,
-    pageAccess: {},
-    preorderAccess: { manage: true, eta: true, safetyBuffer: true, notifications: true, reports: true },
-  };
-  const next = [...users, seed];
-  await savePortalUsers(next);
-  return next;
 }
 
 function normalizeQtys(value: unknown): Record<string, number> {
@@ -14083,7 +14045,7 @@ function handleTableGridKeyDown(event: React.KeyboardEvent<HTMLTableElement>) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 // Redirect responses never render this component; derive types from the loader data.
-type PortalLoaderData = Exclude<Awaited<ReturnType<typeof loader>>, Response>;
+type PortalLoaderData = Exclude<Awaited<ReturnType<typeof loadAuthenticatedPortal>>, Response>;
 type Order = PortalLoaderData["orders"][number];
 type PortalMessageItem = PortalLoaderData["messages"][number];
 type RowMenuAction = {
@@ -14107,6 +14069,11 @@ type PortalUndoEntry = {
 };
 
 export default function PortalDashboard() {
+  const { loginBlocked } = useLoaderData<typeof loader>();
+  return loginBlocked ? <PortalLogin /> : <AuthenticatedPortalDashboard />;
+}
+
+function AuthenticatedPortalDashboard() {
   const {
     perf,
     orders,
@@ -14164,7 +14131,6 @@ export default function PortalDashboard() {
     messages,
     allNotes,
     messageOrderId,
-    loginBlocked,
     activityLogs,
     navOrder,
     preorderDashboard,
@@ -14188,7 +14154,7 @@ export default function PortalDashboard() {
     jjInboxCollectionId,
     jjTabs,
     fabricStockIndex,
-  } = useLoaderData<typeof loader>();
+  } = useLoaderData<typeof loadAuthenticatedPortal>();
   // Both the Karma East ("restock") and JJ ("jj-restock") pages render the
   // shared restock table; the loader has already scoped `orders` to the
   // right vendor. Behaviour below keys off this instead of a single page id.
@@ -14641,10 +14607,6 @@ export default function PortalDashboard() {
       if ((item as { superadminOnly?: boolean }).superadminOnly) return currentUser?.role === "superadmin";
       return currentUser?.role === "superadmin" || Boolean(currentUser?.pageAccess[item!.id]);
     }) as typeof ALL_NAV_ITEMS[number][];
-
-  if (loginBlocked) {
-    return <PortalLogin />;
-  }
 
   const startResize = (columnId: string, event: React.MouseEvent<HTMLSpanElement>) => {
     event.preventDefault();
@@ -15914,7 +15876,7 @@ function seenLabel(names: string[]): string {
   return `Seen by ${names.length} people`;
 }
 
-function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser: PortalUser | null }) {
+function ThreadPanel({ users, currentUser }: { users: PortalPublicUser[]; currentUser: PortalPublicUser | null }) {
   const replyRef = useRef<HTMLTextAreaElement>(null);
   const [searchParams, setSearchParams] = useSearchParams();
   const threadKey = searchParams.get("thread");
@@ -16050,7 +16012,7 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   // (minus me) plus anyone explicitly @-tagged in the draft. We also surface
   // @names that match NO user, so a silent mis-tag is caught before sending.
   const meName = (currentUser?.name ?? "").trim().toLowerCase();
-  const matchUser = (token: string): PortalUser | undefined => {
+  const matchUser = (token: string): PortalPublicUser | undefined => {
     const t = token.toLowerCase();
     return users.find((u) => u.active !== false && (
       u.name.toLowerCase() === t || u.name.toLowerCase().split(/\s+/)[0] === t || u.name.toLowerCase().replace(/\s+/g, "") === t
@@ -16408,7 +16370,7 @@ function renderHubBody(body: string): React.ReactNode {
 // @-mention autocomplete and an image attach (click, drag-drop, or paste).
 function HubComposer({ placeholder, users, onSubmit, uploadImage, submitting = false }: {
   placeholder: string;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   onSubmit: (body: string, imageKey: string | null) => void;
   uploadImage: (file: File) => Promise<string | null>;
   submitting?: boolean;
@@ -16495,7 +16457,7 @@ function hubDueInfo(due: string | null): { label: string; color: string; bg: str
   return { label: fmt, color: "#475569", bg: "#f1f4f7", over: false };
 }
 
-function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; currentUser: PortalUser | null }) {
+function CollectionHubDrawer({ users, currentUser }: { users: PortalPublicUser[]; currentUser: PortalPublicUser | null }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const hub = searchParams.get("hub");
   const tab = searchParams.get("hubtab") === "notes" ? "notes" : "tasks";
@@ -16788,7 +16750,7 @@ function renderBodyWithMentions(body: string): React.ReactNode {
 // author with a 3s bottom-right toast (and the mention renders blue elsewhere)
 // so it's obvious the message went out.
 function escapeRegExpPortal(s: string) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
-function mentionedActiveUsers(users: PortalUser[], text: string): PortalUser[] {
+function mentionedActiveUsers(users: PortalPublicUser[], text: string): PortalPublicUser[] {
   const t = text ?? "";
   const seen = new Set<string>();
   return users.filter((u) => {
@@ -16804,7 +16766,7 @@ function showPortalToast(message: string) {
   document.dispatchEvent(new CustomEvent("portal-toast", { detail: { message } }));
 }
 // Toast only for mentions ADDED between oldText and newText.
-function notifyNewMentions(users: PortalUser[], oldText: string, newText: string) {
+function notifyNewMentions(users: PortalPublicUser[], oldText: string, newText: string) {
   const before = new Set(mentionedActiveUsers(users, oldText).map((u) => u.id));
   const added = mentionedActiveUsers(users, newText).filter((u) => !before.has(u.id));
   if (added.length) showPortalToast(`Message sent to ${added.map((u) => u.name).join(", ")}`);
@@ -17589,8 +17551,8 @@ function SamplesPanel({
 }: {
   samples: SampleType[];
   search: string;
-  users: PortalUser[];
-  currentUser: PortalUser | null;
+  users: PortalPublicUser[];
+  currentUser: PortalPublicUser | null;
 }) {
   const fetcher = useFetcher();
   const [localSamples, setLocalSamples] = useState(samples);
@@ -17986,8 +17948,8 @@ function SampleDetailPanel({
 }: {
   sample: SampleType;
   onClose: () => void;
-  users: PortalUser[];
-  currentUser: PortalUser | null;
+  users: PortalPublicUser[];
+  currentUser: PortalPublicUser | null;
   onIterationLocalUpdate: (iterationId: number, patch: Partial<SampleIterationType>) => void;
   onIterationAdded: (sampleId: number, iteration: SampleIterationType) => void;
   onRenamed?: (sampleId: number, name: string) => void;
@@ -18105,8 +18067,8 @@ function SampleIterationBlock({
   defaultExpanded,
 }: {
   iteration: SampleIterationType;
-  users: PortalUser[];
-  currentUser: PortalUser | null;
+  users: PortalPublicUser[];
+  currentUser: PortalPublicUser | null;
   onLocalUpdate: (iterationId: number, patch: Partial<SampleIterationType>) => void;
   defaultExpanded: boolean;
 }) {
@@ -18293,7 +18255,7 @@ function SampleIterationBlock({
     }
   };
 
-  const selectMention = (user: PortalUser) => {
+  const selectMention = (user: PortalPublicUser) => {
     const tag = user.name.trim().split(/\s+/)[0].toLowerCase();
     const before = notes.slice(0, mentionStart);
     const after = notes.slice(mentionStart + 1 + (mentionQuery ?? "").length);
@@ -20049,7 +20011,7 @@ function ButtonSpinner({ size = 14, color = "currentColor" }: { size?: number; c
 // which shipments each size went in and how many. Drives the collection size-cell
 // annotation + the auto "Not / Partly / Fully in shipment" status.
 type CollectionShipDetailMap = Record<string, Record<string, { total: number; parts: Array<{ ship: string; qty: number }> }>>;
-function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
+function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalPublicUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
   const fetcher = useFetcher();
   // Kept: "Import one tab (Google Sheet)" (importFetcher) and "Upload tab
   // (creates collection)" (tabImportFetcher). The bulk-import / recompress /
@@ -21539,7 +21501,7 @@ function CollectionSpreadsheetPage({
   fabricStockIndex: FabricStockEntry[];
   inrPerAudCachedRate: number | null;
   shopDomain: string | null;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   allCollections: CollectionListItem[];
   photoShoots: PhotoShootListItem[];
   etaByProductId: Record<string, string>;
@@ -25288,7 +25250,7 @@ function CollectionCellInner({
   generateSkuAndBarcode?: (rowIdx: number, baseNumber: string) => void;
   onAutoGenerateSku?: (rowIdx: number) => void;
   placeholder?: string;
-  users?: PortalUser[];
+  users?: PortalPublicUser[];
   rowKey?: string;
   collectionId?: number;
   rowName?: string;
@@ -26421,7 +26383,7 @@ function CollectionNotesCellWrapper({
 }: {
   threadKey: string | null;
   value: string;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   onCommit: (next: string) => void;
   total: number;
   unread: number;
@@ -28695,7 +28657,7 @@ function CombinedFabricStockPanel({
   sheets: FabricSheetData[];
   fabricSettings: FabricSettings;
   productInfo: ProductInfo;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   rowHeights: Record<string, number>;
   inrToAudRate: number | null;
   nameSearch: string;
@@ -29133,7 +29095,7 @@ function FabricNotesCell({
 }: {
   value: string;
   rowKey: string;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   threadCounts: Map<string, { total: number; unread: number }>;
   onCommit: (next: string) => void;
 }) {
@@ -29175,7 +29137,7 @@ function CombinedFabricRow({
   fetcher: ReturnType<typeof useFetcher>;
   fabricSettings: FabricSettings;
   productInfo: ProductInfo;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   rowHeights: Record<string, number>;
   sheets: FabricSheetData[];
   threadCounts: Map<string, { total: number; unread: number }>;
@@ -29535,7 +29497,7 @@ function FabricCell({
   fetcher: ReturnType<typeof useFetcher>;
   fabricSettings: FabricSettings;
   productInfo: ProductInfo;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   autoStyles?: Array<{ styleId: string; styleName: string; meters: string }>;
   pending?: FabricPendingInfo;
 }) {
@@ -30903,7 +30865,7 @@ function FabricMentionCell({
 }: {
   value: string;
   originalValue: string;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   onDraftChange: (value: string) => void;
   onSave: (value: string) => void;
 }) {
@@ -31117,7 +31079,7 @@ function NavOrderSection({ canManageUsers, settingsFetcher }: { canManageUsers: 
 
 const ROLE_LABELS: Record<PortalUserRole, string> = { superadmin: "Super Admin", admin: "Admin", user: "User" };
 
-function AddUserForm({ currentUser, onAdd }: { currentUser: PortalUser | null; onAdd: (f: Record<string, string>) => void }) {
+function AddUserForm({ currentUser, onAdd }: { currentUser: PortalPublicUser | null; onAdd: (f: Record<string, string>) => void }) {
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<PortalUserRole>("user");
@@ -31142,8 +31104,8 @@ function AddUserForm({ currentUser, onAdd }: { currentUser: PortalUser | null; o
 function UserEditForm({
   user, currentUser, navItems,
 }: {
-  user: PortalUser;
-  currentUser: PortalUser | null;
+  user: PortalPublicUser;
+  currentUser: PortalPublicUser | null;
   navItems: typeof ALL_NAV_ITEMS;
 }) {
   const [name, setName] = useState(user.name);
@@ -31286,8 +31248,8 @@ function SettingsPanel({
   restockSettings,
   universalSettings,
 }: {
-  users: PortalUser[];
-  currentUser: PortalUser | null;
+  users: PortalPublicUser[];
+  currentUser: PortalPublicUser | null;
   restockSettings: RestockSettings;
   universalSettings: UniversalSettings;
 }) {
@@ -34213,7 +34175,7 @@ function OrderRow({
   order: Order;
   rowIndex: number;
   sizes: string[];
-  users: PortalUser[];
+  users: PortalPublicUser[];
   restockSettings: RestockSettings;
   customColumns: TableCustomColumn[];
   customCells: Record<string, string>;
@@ -35842,7 +35804,7 @@ function MentionableTextarea({
   rowNumber,
 }: {
   value: string;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   onCommit: (next: string) => void;
   onChange?: (next: string) => void;
   placeholder?: string;
@@ -36054,7 +36016,7 @@ function NotesCell({
   orderId: number;
   field: string;
   value: string;
-  users: PortalUser[];
+  users: PortalPublicUser[];
   threadCounts?: Map<string, { total: number; unread: number }>;
 }) {
   const fetcher = useFetcher();
