@@ -199,6 +199,11 @@ function shipmentRowLabel(raw: string): string {
 // supplierStatus stage so the six department tabs have real data to show.
 type FactoryOpsOrder = {
   id: number;
+  // Unique across both sources ("r:<orderId>" / "c:<collectionId>:<rowKey>").
+  key: string;
+  source: "restock" | "collection";
+  collectionId: number | null;
+  collectionName: string | null;
   productId: string;
   productTitle: string;
   productImageUrl: string | null;
@@ -209,10 +214,36 @@ type FactoryOpsOrder = {
   productionDate: string | null; // the "cut" date, set on On Order → On Production
   eta: string | null;
   fabricName: string | null;
+  // Fabric swatch photo (the FABRIC column on a collection row).
+  fabricImageUrl: string | null;
   bySize: Record<string, number>;
   total: number;
 };
 type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string };
+
+// Collection size columns → the size label used on restock orders.
+const FACTORY_COLLECTION_SIZE_COLS: Array<[string, string]> = [
+  ["freeSize", "Free Size"], ["xs", "XS"], ["s", "S"], ["m", "M"], ["l", "L"], ["xl", "XL"],
+  ["xxl", "2XL"], ["xxxl", "3XL"], ["sm", "S/M"], ["ml", "M/L"], ["lxl", "L/XL"],
+];
+
+// "S-M", "s / m", "Small/Medium" and "S/M" are the same size: fold them into
+// one label so each size gets one column.
+function factoryNormalizeSize(raw: string): string {
+  let v = String(raw ?? "").trim();
+  if (!v) return "";
+  if (/^free\s*size$/i.test(v)) return "Free Size";
+  v = v.toUpperCase()
+    .replace(/\bEXTRA\s*LARGE\b/g, "XL")
+    .replace(/\bSMALL\b/g, "S")
+    .replace(/\bMEDIUM\b/g, "M")
+    .replace(/\bLARGE\b/g, "L")
+    .replace(/\s*[-–—/\\]\s*|\s+TO\s+/g, "/")
+    .replace(/\s+/g, " ")
+    .replace(/\bXXXL\b/g, "3XL")
+    .replace(/\bXXL\b/g, "2XL");
+  return v;
+}
 
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const rows = await prisma.supplierOrder.findMany({
@@ -230,10 +261,12 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     productionDate: Date | null; eta: Date | null; fabricName: string | null;
     lines: Array<{ variantTitle: string; qtyOrdered: number }>;
   }>);
-  const orders: FactoryOpsOrder[] = rows.map((o) => {
+  // Same split as the restock pages: JJ orders are made by JJ, not our factory.
+  const factoryRows = rows.filter((o: { supplier: string }) => (o.supplier ?? "").trim().toLowerCase() !== "jj");
+  const orders: FactoryOpsOrder[] = factoryRows.map((o) => {
     const bySize: Record<string, number> = {};
     for (const l of o.lines ?? []) {
-      const size = (l.variantTitle ?? "").trim();
+      const size = factoryNormalizeSize(l.variantTitle ?? "");
       const qty = Number(l.qtyOrdered) || 0;
       if (!size || qty <= 0) continue;
       bySize[size] = (bySize[size] ?? 0) + qty;
@@ -241,6 +274,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     const total = Object.values(bySize).reduce((s, n) => s + n, 0);
     return {
       id: o.id,
+      key: `r:${o.id}`,
+      source: "restock" as const,
+      collectionId: null,
+      collectionName: null,
       productId: o.productId ?? "",
       productTitle: o.productTitle ?? "",
       productImageUrl: o.productImageUrl ?? null,
@@ -251,11 +288,87 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       productionDate: o.productionDate ? o.productionDate.toISOString() : null,
       eta: o.eta ? o.eta.toISOString() : null,
       fabricName: o.fabricName ?? null,
+      fabricImageUrl: null,
       bySize,
       total,
     };
   });
-  return { orders, generatedAt: new Date().toISOString() };
+
+  // Collection products whose STATUS is On Order (or further along). Rows
+  // already linked to an open restock order show once, through that order.
+  const linkedProductIds = new Set<string>();
+  const openOrderIds = new Set<string>();
+  const openOrderTitles = new Set<string>();
+  for (const o of factoryRows) {
+    openOrderIds.add(String(o.id));
+    const t = String(o.productTitle ?? "").trim().toLowerCase();
+    if (t) openOrderTitles.add(t);
+  }
+  for (const o of rows) {
+    const pid = String(o.productId ?? "").trim();
+    if (!pid) continue;
+    linkedProductIds.add(pid);
+    const numeric = pid.replace(/[^0-9]/g, "");
+    if (numeric) linkedProductIds.add(numeric);
+  }
+  const collections = await prisma.collection.findMany({
+    where: { kind: "collection" },
+    select: { id: true, name: true, rows: true },
+    orderBy: { sortOrder: "asc" },
+  }).catch(() => [] as Array<{ id: number; name: string; rows: unknown }>);
+  for (const c of collections) {
+    const crows = normalizeCollectionRows(c.rows);
+    crows.forEach((row, index) => {
+      // Every collection product shows, whatever its STATUS (blank included).
+      const status = (row.status ?? "").trim();
+      if ((row[COL_ROW_JJ_ORDER_ID] ?? "").trim()) return;
+      const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
+      const pidNumeric = pid.replace(/[^0-9]/g, "");
+      if (pid && (linkedProductIds.has(pid) || (pidNumeric && linkedProductIds.has(pidNumeric)))) return;
+      // Also linked when the row points at an open restock order, or when an
+      // open restock order has the exact same product name (e.g. the Shopify
+      // product was re-created, so the ids no longer match).
+      const linkedOrderId = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
+      if (linkedOrderId && openOrderIds.has(linkedOrderId)) return;
+      const rowTitle = (row.name ?? "").trim().toLowerCase();
+      if (rowTitle && openOrderTitles.has(rowTitle)) return;
+      const bySize: Record<string, number> = {};
+      for (const [col, label] of FACTORY_COLLECTION_SIZE_COLS) {
+        const qty = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
+        if (Number.isFinite(qty) && qty > 0) bySize[factoryNormalizeSize(label)] = (bySize[factoryNormalizeSize(label)] ?? 0) + qty;
+      }
+      const total = Object.values(bySize).reduce((sum, n) => sum + n, 0);
+      if (total === 0) return; // no quantities = empty row, leave it out
+      const pic = parseMultiImageValue(row.modelPicture ?? "").find((e) => !entryIsVideo(e));
+      const image = pic ? (pic.key ? `/portal/collection-image/${pic.key}` : (pic.thumb || null)) : null;
+      const fab = parseMultiImageValue(row.fabric ?? "").find((e) => !entryIsVideo(e));
+      const fabricImage = fab ? (fab.key ? `/portal/collection-image/${fab.key}` : (fab.thumb || null)) : null;
+      const eta = (row.eta ?? "").trim();
+      const etaDate = eta ? new Date(eta) : null;
+      orders.push({
+        id: -(c.id * 100000 + index + 1),
+        key: `c:${c.id}:${(row.__rowKey ?? "").trim() || index}`,
+        source: "collection",
+        collectionId: c.id,
+        collectionName: c.name ?? null,
+        productId: pid,
+        productTitle: (row.name ?? "").trim(),
+        productImageUrl: image,
+        supplier: "",
+        supplierStatus: status,
+        priority: null,
+        destination: null,
+        productionDate: null,
+        eta: etaDate && Number.isFinite(etaDate.getTime()) ? etaDate.toISOString() : null,
+        fabricName: null,
+        fabricImageUrl: fabricImage,
+        bySize,
+        total,
+      });
+    });
+  }
+  // Orders with no quantities at all are empty rows — leave them out.
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString() };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -36910,7 +37023,6 @@ function usaAdminProductUrl(productId: string, shopDomain: string | null): strin
 // data; the middle departments (Tailoring/Finishing/Checking) show a "tracking
 // coming in Phase 2" state with the in-production count for context. No writes.
 const FACTORY_TABS = [
-  { id: "overview", label: "Overview" },
   { id: "cutting", label: "Fabric & Cutting" },
   { id: "tailoring", label: "Tailoring" },
   { id: "finishing", label: "Finishing" },
@@ -36939,7 +37051,7 @@ function factoryFmtDate(iso: string | null): string {
 }
 
 const fo = {
-  wrap: { padding: "4px 2px 48px" } as React.CSSProperties,
+  wrap: { padding: "4px 16px 12px", background: "#fff", borderRadius: 12 } as React.CSSProperties,
   tabBar: { display: "flex", gap: 2, flexWrap: "wrap", borderBottom: "1px solid #e5e7eb", marginBottom: 18 } as React.CSSProperties,
   tabBtn: { border: "none", background: "transparent", font: "inherit", fontSize: 14, fontWeight: 700, color: "#6b7280", padding: "10px 16px", cursor: "pointer", borderBottom: "2px solid transparent", marginBottom: -1 } as React.CSSProperties,
   tabBtnActive: { color: "#0f766e", borderBottom: "2px solid #0d9488" } as React.CSSProperties,
@@ -36954,14 +37066,19 @@ const fo = {
   table: { width: "100%", borderCollapse: "collapse", fontSize: 13 } as React.CSSProperties,
   th: { textAlign: "left", fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.3, padding: "8px 10px", borderBottom: "1px solid #e5e7eb", whiteSpace: "nowrap" } as React.CSSProperties,
   td: { padding: "10px", borderBottom: "1px solid #f1f5f9", verticalAlign: "middle" } as React.CSSProperties,
-  thumb: { width: 40, height: 40, objectFit: "cover", borderRadius: 8, background: "#f3f4f6", cursor: "pointer" } as React.CSSProperties,
-  thumbNone: { width: 40, height: 40, borderRadius: 8, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#cbd5e1" } as React.CSSProperties,
+  // Same size as the Existing Products Restock page pictures.
+  thumb: { width: 86, height: 115, objectFit: "contain", borderRadius: 2, background: "#fff", cursor: "zoom-in", display: "block" } as React.CSSProperties,
+  thumbNone: { width: 86, height: 115, borderRadius: 2, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#cbd5e1" } as React.CSSProperties,
   chip: { display: "inline-block", padding: "2px 8px", borderRadius: 999, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" } as React.CSSProperties,
   sizeStrip: { display: "flex", gap: 6, flexWrap: "wrap" } as React.CSSProperties,
   sizeCol: { minWidth: 30, textAlign: "center", border: "1px solid #eef2f7", borderRadius: 6, padding: "2px 4px" } as React.CSSProperties,
   sizeLabel: { fontSize: 10, fontWeight: 700, color: "#9ca3af" } as React.CSSProperties,
   sizeQty: { fontSize: 13, fontWeight: 700, color: "#111827" } as React.CSSProperties,
   empty: { padding: "48px 0", textAlign: "center", color: "#9ca3af", fontSize: 14 } as React.CSSProperties,
+  // Visible grid, same look as the Existing Products Restock table.
+  gtable: { borderCollapse: "separate", borderSpacing: 0, fontSize: 13, minWidth: "100%" } as React.CSSProperties,
+  gth: { padding: "8px 10px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#374151", background: "#eef2f7", border: "1px solid #cbd5e1", whiteSpace: "nowrap", textAlign: "left", position: "sticky", top: 0, zIndex: 5, boxShadow: "0 1px 0 #cbd5e1" } as React.CSSProperties,
+  gtd: { padding: "8px 10px", border: "1px solid #d1d5db", background: "#fff", verticalAlign: "middle" } as React.CSSProperties,
 };
 
 function FactoryStatCard({ label, value, sub, accent }: { label: string; value: React.ReactNode; sub?: string; accent?: string }) {
@@ -36975,70 +37092,114 @@ function FactoryStatCard({ label, value, sub, accent }: { label: string; value: 
 }
 
 function FactoryOrderTable({
-  orders, restockSettings, shopDomain, emptyText,
+  orders, restockSettings, emptyText,
 }: {
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
-  shopDomain: string | null;
+  shopDomain?: string | null;
   emptyText: string;
 }) {
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
   const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
   const priorityOpt = (v: string | null) => (v ? restockSettings.priorityOptions.find((o) => o.value === v) : undefined);
+  // One column per size, like the Existing Products Restock page. Only sizes
+  // that some order in this table actually uses get a column.
+  const used = new Set<string>();
+  for (const o of orders) for (const k of Object.keys(o.bySize)) used.add(k);
+  const sizeCols = factorySortSizes(Object.fromEntries([...used].map((k) => [k, 1])));
+  const qtyStyle: React.CSSProperties = {
+    ...fo.gtd, textAlign: "center", fontWeight: 700,
+    fontSize: Math.max(16, restockSettings.quantityFontSize || 0),
+    color: restockSettings.quantityFontColor || "#111827",
+  };
   return (
-    <div style={{ overflowX: "auto" }}>
-      <table style={fo.table}>
+    // Scrolls inside its own box so the header row can stay frozen on top.
+    // overflowX "scroll" keeps the horizontal scrollbar always visible at the
+    // bottom of the box (same as the restock / fabric tables).
+    <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 260px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
+      <table style={fo.gtable}>
         <thead>
           <tr>
-            <th style={fo.th}></th>
-            <th style={fo.th}>Product</th>
-            <th style={fo.th}>Fabric</th>
-            <th style={fo.th}>Sizes</th>
-            <th style={{ ...fo.th, textAlign: "right" }}>Total</th>
-            <th style={fo.th}>Priority</th>
-            <th style={fo.th}>Stage</th>
-            <th style={fo.th}>ETA</th>
+            <th style={{ ...fo.gth, width: 104 }}>Picture</th>
+            <th style={{ ...fo.gth, width: 104 }}>Fabric</th>
+            <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
+            {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 60, fontSize: 14, color: "#111827" }}>{k}</th>)}
+            <th style={{ ...fo.gth, textAlign: "center", width: 76, fontSize: 14, color: "#111827" }}>Total</th>
+            <th style={fo.gth}>Priority</th>
+            <th style={fo.gth}>Stage</th>
+            <th style={fo.gth}>ETA</th>
           </tr>
         </thead>
         <tbody>
           {orders.map((o) => {
-            const sizes = factorySortSizes(o.bySize);
             const so = statusOpt(o.supplierStatus);
             const po = priorityOpt(o.priority);
             const overdue = factoryIsOverdue(o);
-            const adminUrl = o.productId ? usaAdminProductUrl(o.productId, shopDomain) : "";
+            // Destination stamp + tint, same as the Existing Products Restock
+            // page: Picture, Fabric and Product cells take the colour and the
+            // stamp sits centred across those three.
+            const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
+            const tint = stamp ? { background: stamp.rowBg } : null;
             return (
-              <tr key={o.id}>
-                <td style={fo.td}>
+              <tr key={o.key}>
+                <td style={{ ...fo.gtd, padding: 6, ...tint }}>
                   {o.productImageUrl
-                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={fo.thumb} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
-                    : <div style={fo.thumbNone}>—</div>}
+                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
+                    : <div style={{ ...fo.thumbNone, margin: "0 auto" }}>—</div>}
                 </td>
-                <td style={fo.td}>
-                  <div style={{ fontWeight: 700, color: "#111827" }}>
-                    {adminUrl ? <a href={adminUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "none" }} title="Open in Shopify admin">{o.productTitle || "(untitled)"}</a> : (o.productTitle || "(untitled)")}
-                  </div>
-                  {o.supplier ? <div style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600 }}>{o.supplier}</div> : null}
+                <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1", ...tint }}>
+                  {o.fabricImageUrl ? (
+                    <img src={o.fabricImageUrl} alt={o.fabricName || "Fabric"} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.fabricImageUrl, alt: o.fabricName || "Fabric" } }))} />
+                  ) : null}
+                  {o.fabricName ? <div style={{ fontSize: 12, fontWeight: 600, textAlign: "center", marginTop: o.fabricImageUrl ? 4 : 0 }}>{o.fabricName}</div> : (o.fabricImageUrl ? null : <div style={{ textAlign: "center" }}>—</div>)}
                 </td>
-                <td style={{ ...fo.td, color: o.fabricName ? "#374151" : "#cbd5e1" }}>{o.fabricName || "—"}</td>
-                <td style={fo.td}>
-                  <div style={fo.sizeStrip}>
-                    {sizes.length === 0 ? <span style={{ color: "#cbd5e1" }}>—</span> : sizes.map((k) => (
-                      <div key={k} style={fo.sizeCol}>
-                        <div style={fo.sizeLabel}>{k}</div>
-                        <div style={fo.sizeQty}>{o.bySize[k]}</div>
-                      </div>
-                    ))}
-                  </div>
+                <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
+                  <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
+                  {stamp ? (
+                    <div
+                      aria-hidden
+                      style={{
+                        position: "absolute",
+                        bottom: 6,
+                        // centre across Picture + Fabric (104px each) + this cell
+                        left: "calc((100% - 208px) / 2)",
+                        transform: "translateX(-50%)",
+                        pointerEvents: "none",
+                        color: stamp.stampColor,
+                        border: `3px solid ${stamp.stampColor}`,
+                        borderRadius: 6,
+                        padding: "4px 12px",
+                        fontSize: 16,
+                        fontWeight: 900,
+                        letterSpacing: "0.06em",
+                        textTransform: "uppercase",
+                        opacity: 0.7,
+                        fontFamily: "Georgia, 'Times New Roman', serif",
+                        whiteSpace: "nowrap",
+                        zIndex: 3,
+                        textShadow: "0 0 2px #fff",
+                      }}
+                    >
+                      {stamp.label}
+                    </div>
+                  ) : null}
+                  {o.source === "collection" ? (
+                    <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
+                      Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
+                    </a>
+                  ) : null}
                 </td>
-                <td style={{ ...fo.td, textAlign: "right", fontWeight: 800 }}>{o.total}</td>
-                <td style={fo.td}>
+                {sizeCols.map((k) => (
+                  <td key={k} style={qtyStyle}>{o.bySize[k] ? o.bySize[k] : ""}</td>
+                ))}
+                <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc" }}>{o.total}</td>
+                <td style={fo.gtd}>
                   {po ? <span style={{ ...fo.chip, background: po.bg, color: po.color }}>{po.label}</span> : <span style={{ color: "#cbd5e1" }}>—</span>}
                 </td>
-                <td style={fo.td}>
-                  {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span>}
+                <td style={fo.gtd}>
+                  {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
                 </td>
-                <td style={{ ...fo.td, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
+                <td style={{ ...fo.gtd, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
                   {factoryFmtDate(o.eta)}{overdue ? " ⚠" : ""}
                 </td>
               </tr>
@@ -37058,8 +37219,8 @@ function FactoryOperationsPanel({
   shopDomain: string | null;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const rawTab = searchParams.get("factoryTab") ?? "overview";
-  const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "overview") as FactoryTabId;
+  const rawTab = searchParams.get("factoryTab") ?? "cutting";
+  const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "cutting") as FactoryTabId;
   const setTab = (next: FactoryTabId) => {
     const p = new URLSearchParams(searchParams);
     p.set("factoryTab", next);
@@ -37073,15 +37234,6 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
-  const overdue = useMemo(() => all.filter(factoryIsOverdue), [all]);
-  const urgent = useMemo(() => all.filter((o) => o.priority === "urgent" || o.priority === "high"), [all]);
-  const attention = useMemo(() => {
-    const seen = new Set<number>();
-    const list: FactoryOpsOrder[] = [];
-    const rank = (o: FactoryOpsOrder) => (o.priority === "urgent" ? 0 : o.priority === "high" ? 1 : 2);
-    for (const o of [...urgent, ...overdue]) { if (!seen.has(o.id)) { seen.add(o.id); list.push(o); } }
-    return list.sort((a, b) => rank(a) - rank(b) || b.total - a.total);
-  }, [urgent, overdue]);
 
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -37103,22 +37255,7 @@ function FactoryOperationsPanel({
         })}
       </div>
 
-      {tab === "overview" ? (
-        <div>
-          <div style={fo.statGrid}>
-            <FactoryStatCard label="Open orders" value={all.length} sub={`${pieces(all)} pcs in the factory`} />
-            <FactoryStatCard label="To cut" value={byStage.on_order.length} sub={`${pieces(byStage.on_order)} pcs`} />
-            <FactoryStatCard label="In production" value={byStage.on_production.length} sub={`${pieces(byStage.on_production)} pcs`} />
-            <FactoryStatCard label="Ready to pack" value={byStage.ready.length} sub={`${pieces(byStage.ready)} pcs`} />
-            <FactoryStatCard label="In shipment" value={byStage.in_shipment.length} sub={`${pieces(byStage.in_shipment)} pcs`} />
-            <FactoryStatCard label="Urgent / high" value={urgent.length} sub="priority flagged" accent={urgent.length ? "#dc2626" : undefined} />
-            <FactoryStatCard label="Overdue" value={overdue.length} sub="past ETA, not shipped" accent={overdue.length ? "#b91c1c" : undefined} />
-          </div>
-          <div style={fo.sectionTitle}>Needs attention</div>
-          <p style={fo.sectionNote}>Urgent or high-priority orders and anything past its ETA that hasn&rsquo;t shipped. Per-department, per-size progress tracking (how many cut, stitched, checked, packed) arrives in the next phase — for now this reads the live production orders.</p>
-          <FactoryOrderTable orders={attention} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="Nothing urgent or overdue right now. 🎉" />
-        </div>
-      ) : tab === "cutting" ? (
+      {tab === "cutting" ? (
         <div>
           <div style={fo.sectionTitle}>Fabric &amp; Cutting — waiting to be cut</div>
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
