@@ -364,3 +364,16 @@ test('count parent parsing rejects malformed and repeated IDs without widening s
   assert.deepEqual(parse('entityId=2147483647'), { valid: true, id: 2147483647 });
   for (const query of ['entityId=', 'entityId=abc', 'entityId=0', 'entityId=-1', 'entityId=1.5', 'entityId=1e2', 'entityId=0x10', 'entityId=+7', 'entityId=2147483648', 'entityId=7&entityId=7', 'entityId=7&entityId=bad']) assert.deepEqual(parse(query), { valid: false, id: null }, query);
 });
+
+
+import { parsePortalThreadQuery } from './portal-session.server.mjs';
+test('thread drawer parser preserves real keys and rejects ambiguous parent IDs', () => {
+  const parse = thread => parsePortalThreadQuery(new URLSearchParams({ thread }));
+  assert.deepEqual(parse('supplier_order:7::sample_notes'), { thread: 'supplier_order:7::sample_notes', where: { entityType: 'supplier_order', orderId: 7, entityKey: null, field: 'sample_notes' } });
+  assert.deepEqual(parse('fabric_row:0:stable-row:notes')?.where, { entityType: 'fabric_row', orderId: 0, entityKey: 'stable-row', field: 'notes' });
+  assert.deepEqual(parse('collection_row:2147483647:row:custom:notes')?.where, { entityType: 'collection_row', orderId: 2147483647, entityKey: 'row', field: 'custom:notes' });
+  for (const id of ['', '-1', '1.5', '1e2', '0x10', '07', '+7', ' 7', '2147483648', '9007199254740992', 'Infinity']) assert.equal(parse('supplier_order:' + id + '::notes'), null, id);
+  for (const value of ['', 'supplier_order:7', 'supplier_order:7:', 'supplier_order:7::', ':7::notes']) assert.equal(parse(value), null, value);
+  assert.equal(parsePortalThreadQuery(new URLSearchParams()), null);
+  assert.equal(parsePortalThreadQuery(new URLSearchParams('thread=supplier_order%3A7%3A%3Anotes&thread=supplier_order%3A8%3A%3Anotes')), null);
+});

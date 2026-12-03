@@ -328,3 +328,21 @@ export function parsePortalCountParent(params) {
   return Number.isSafeInteger(id) && id <= 2147483647
     ? { valid: true, id } : { valid: false, id: null };
 }
+
+
+// Drawer keys use canonical integer IDs. Fabric threads deliberately use 0
+// as their shared parent namespace. Preserve field suffixes (custom columns)
+// and reject duplicate query values instead of silently selecting one.
+// Parsing is NOT authorization; every caller still needs a signed identity
+// and a parent/field policy before querying or marking messages read.
+export function parsePortalThreadQuery(params) {
+  const values = params.getAll('thread');
+  if (values.length !== 1) return null;
+  const thread = values[0].trim();
+  const [entityType, rawId, entityKey, ...fieldParts] = thread.split(':');
+  const field = fieldParts.join(':');
+  if (!entityType || !field || !/^(0|[1-9][0-9]*)$/.test(rawId ?? '')) return null;
+  const orderId = Number(rawId);
+  if (!Number.isSafeInteger(orderId) || orderId > 2147483647) return null;
+  return { thread, where: { entityType, orderId, entityKey: entityKey || null, field } };
+}

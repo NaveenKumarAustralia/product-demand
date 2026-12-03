@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { parsePortalThreadQuery } from "../mcp/portal-session.server.mjs";
 import { logicalThreadGroupKey } from "../mcp/logical-message-identity.js";
 import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers, NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server";
@@ -40,21 +41,10 @@ async function currentUserIdFor(request: Request): Promise<string | null> {
 // Response: { messages: PortalMessage[] }
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
-  const thread = url.searchParams.get("thread")?.trim();
-  if (!thread) return Response.json({ messages: [] });
-  const parts = thread.split(":");
-  if (parts.length < 4) return Response.json({ messages: [] });
-  const [entityType, entityIdRaw, entityKey, ...fieldParts] = parts;
-  const field = fieldParts.join(":");
-  const entityId = Number(entityIdRaw);
-  if (!entityType || !field || !Number.isFinite(entityId)) return Response.json({ messages: [] });
-
-  const where = {
-    entityType,
-    orderId: entityId,
-    entityKey: entityKey ? entityKey : null,
-    field,
-  };
+  const parsed = parsePortalThreadQuery(url.searchParams);
+  if (!parsed) return Response.json({ messages: [] }, { status: 400, headers: { "Cache-Control": "no-store" } });
+  const { thread, where } = parsed;
+  const { entityType, orderId: entityId, entityKey, field } = where;
   const currentUserId = await currentUserIdFor(request).catch(() => null);
   // Older collection notes that were never synced (e.g. no @-tag) have no
   // message yet — create the note record from the cell text so the drawer
@@ -130,5 +120,5 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     });
   }
 
-  return Response.json({ messages, resolved, resolvedBy, resolvedAt });
+  return Response.json({ messages, resolved, resolvedBy, resolvedAt }, { headers: { "Cache-Control": "no-store" } });
 };
