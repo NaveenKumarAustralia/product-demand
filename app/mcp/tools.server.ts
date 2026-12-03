@@ -19,6 +19,8 @@ import { costingRangeError } from "./costing-range.js";
 import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
+import { listCollectionTasks } from "./collection-task-read.js";
+import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
 import { approvalPageConfig } from "./human-approval-page.js";
 import { previewApprovedReply, executeApprovedReply } from "./staff-reply-store.js";
@@ -451,6 +453,15 @@ const readTools: ToolDef[] = [
       if (!detail) throw new ToolInputError("Vision board not found");
       return { structured: detail };
     },
+  },
+  {
+    name: "list_collection_tasks",
+    title: "Read collection checklist tasks",
+    description: "Super Admin only. Read tasks for one exact collection sheet or group ID. Returns bounded task text, assignee, due date and completion state. No comments, attachments, read receipts or changes. Empty results do not prove the collection exists. Offset pages reflect current data.",
+    inputSchema: { type: "object", properties: { scope_type: { type: "string", enum: ["group", "collection"] }, scope_id: { type: "string", minLength: 1, maxLength: 200 }, offset: { type: "integer", minimum: 0, maximum: 10000 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["scope_type", "scope_id"], additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args, ctx) => ({ structured: await listCollectionTasks(id => portalUserDirectory.getUser(id), () => readAllCollectionTasks(true), ctx.principal.portalUserId, args) }),
   },
   {
     name: "get_product_information",
