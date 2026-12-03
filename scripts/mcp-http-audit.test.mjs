@@ -349,6 +349,68 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     await checkVisionDenied();
     assert.equal((await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1})).sample.id,fixtureSample.id);
     assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
+    // Actual built MCP collection checklist reader, using synthetic scoped tasks and unread note.
+    const taskKey = "collections-tasks-v1";
+    const taskArgs = {scope_type:"group",scope_id:"ci-group"};
+    const task = {id:"ci-t2",scopeType:"group",scopeId:"ci-group",scopeName:"CI group",
+      text:"x".repeat(2001),assigneeId:"ci-staff",assigneeName:"Synthetic Staff",due:"2026-12-10",
+      done:false,doneAt:null,imageKey:"CI-PRIVATE-TASK-IMAGE",createdAt:"2026-01-01"};
+    assert.equal(designTools.find(t=>t.name==="list_collection_tasks")?.annotations?.readOnlyHint,true);
+    assert.equal((await rpc("tools/call",{name:"list_collection_tasks",arguments:taskArgs},null)).status,401);
+    const collectionNote = await db.portalMessage.create({data:{userId:"ci-admin",userName:"Synthetic Admin",
+      fromName:"Synthetic Staff",entityType:"collection_group",orderId:0,entityKey:"ci-group",
+      field:"hub_note",body:"CI-PRIVATE-COLLECTION-NOTE"}});
+    const taskSnapshot = async()=>({
+      settings:await db.portalSetting.findMany({orderBy:{key:"asc"}}),
+      messages:await db.portalMessage.findMany({orderBy:{id:"asc"}}),
+      pending:await db.mcpPendingChange.findMany({orderBy:{id:"asc"}})
+    });
+    try {
+      await db.portalSetting.create({data:{key:taskKey,value:{tasks:[
+        task,{...task,id:"ci-t1",done:true,doneAt:"2026-12-01"},
+        {...task,id:"ci-t3",scopeId:"ci-other",text:"CI-PRIVATE-OTHER-SCOPE"},
+        {...task,id:"ci-t4",scopeType:"collection",scopeId:"123",text:"CI sheet task"}
+      ],metadata:"preserve"}}});
+      const denied = await call("list_collection_tasks",taskArgs,designBearer);
+      assert.equal(denied.isError,true);
+      assert.match(denied.structuredContent.error,/active Super Admin/);
+      await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
+      const beforeTasks = await taskSnapshot();
+      const first = await checkRead("list_collection_tasks",{...taskArgs,limit:1});
+      assert.equal(first.total,2);
+      assert.equal(first.next_offset,1);
+      assert.equal(first.tasks[0].id,"ci-t1");
+      assert.equal(first.tasks[0].done,true);
+      assert.equal(first.tasks[0].assignee_id,"ci-staff");
+      assert.equal(first.tasks[0].due,"2026-12-10");
+      assert.equal(first.tasks[0].text.length,2000);
+      assert.equal(first.tasks[0].text_truncated,true);
+      const next = await checkRead("list_collection_tasks",{...taskArgs,offset:1,limit:1});
+      assert.equal(next.tasks[0].id,"ci-t2");
+      assert.equal(next.next_offset,null);
+      assert.equal(next.tasks[0].done,false);
+      const sheet = await checkRead("list_collection_tasks",{scope_type:"collection",scope_id:"123"});
+      assert.deepEqual(sheet.tasks.map(t=>t.id),["ci-t4"]);
+      assert.equal((await checkRead("list_collection_tasks",{scope_type:"group",scope_id:"missing"})).total,0);
+      assert.equal((await call("list_collection_tasks",{scope_type:"collection",scope_id:"01"},designBearer)).isError,true);
+      assert.deepEqual(await taskSnapshot(),beforeTasks,"checklist reads preserve settings, unread notes and pending changes");
+      await db.portalSetting.update({where:{key:taskKey},data:{value:[task,task]}});
+      const beforeAmbiguous = await taskSnapshot();
+      assert.equal((await call("list_collection_tasks",taskArgs,designBearer)).isError,true);
+      assert.deepEqual(await taskSnapshot(),beforeAmbiguous);
+      await db.portalSetting.update({where:{key:taskKey},data:{value:[{id:"broken"}]}});
+      const beforeMalformed = await taskSnapshot();
+      assert.equal((await call("list_collection_tasks",taskArgs,designBearer)).isError,true);
+      assert.deepEqual(await taskSnapshot(),beforeMalformed);
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      assert.equal((await call("list_collection_tasks",taskArgs,designBearer)).isError,true,"same bearer follows demoted role");
+      console.log("Collection checklist MCP HTTP: role, scope, pagination and read-only preservation verified");
+    } finally {
+      // Only fixtures created above in the guarded disposable schema.
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      await db.portalSetting.deleteMany({where:{key:taskKey}});
+      await db.portalMessage.delete({where:{id:collectionNote.id}});
+    }
     for (const name of ["preview_send_staff_message", "preview_send_fabric_staff_message", "preview_staff_thread_reply",
       "preview_create_production_order", "confirm_change", "cancel_change"]) {
       const denied = await call(name, {}, read.access_token);
