@@ -297,3 +297,15 @@ export function portalSupplierThreadCountFilter(identity) {
   if (samples) return { field: 'sample_notes' };
   return null;
 }
+
+// Supplier order threads must follow the same parent classification as the
+// Restock and JJ Restock pages. A page-level check alone is not sufficient.
+// Sample notes have a distinct parent namespace and are intentionally excluded.
+export async function canReadPortalSupplierOrderParent(db, identity, id, field) {
+  if (!Number.isSafeInteger(id) || id <= 0 || !['notes', 'factory_notes'].includes(field)) return false;
+  if (!canReadPortalPage(identity, 'restock') && !canReadPortalPage(identity, 'jj-restock')) return false;
+  const parent = await db.supplierOrder.findUnique({ where: { id }, select: { supplier: true } });
+  if (!parent || typeof parent.supplier !== 'string') return false;
+  const page = parent.supplier.trim().toLowerCase() === 'jj' ? 'jj-restock' : 'restock';
+  return canReadPortalPage(identity, page);
+}

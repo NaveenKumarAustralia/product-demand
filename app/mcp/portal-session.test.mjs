@@ -304,3 +304,32 @@ test('configured public HTTPS origin handles TLS termination without trusting fo
   }
   assert.equal(isSameOriginPortalMutation(new Request('http://internal.example.test:8080/portal', { method: 'POST' }), publicOrigin), false);
 });
+
+import { canReadPortalSupplierOrderParent } from './portal-session.server.mjs';
+test('supplier thread parent policy separates JJ and ordinary restock, including legacy supplier spelling', async () => {
+  const staff = pageAccess => ({ active: true, role: 'user', pageAccess });
+  const restock = staff({ restock: true });
+  const jj = staff({ 'jj-restock': true });
+  const samples = staff({ samples: true });
+  const parents = { 1: { supplier: 'Karma East' }, 2: { supplier: ' jJ ' }, 3: { supplier: 'Other factory' }, 4: { supplier: '' } };
+  let calls = 0;
+  const db = { supplierOrder: { findUnique: async query => {
+    calls++;
+    assert.deepEqual(query.select, { supplier: true });
+    return parents[query.where.id] ?? null;
+  } } };
+  for (const id of [1, 3, 4]) {
+    assert.equal(await canReadPortalSupplierOrderParent(db, restock, id, 'notes'), true);
+    assert.equal(await canReadPortalSupplierOrderParent(db, jj, id, 'notes'), false);
+  }
+  assert.equal(await canReadPortalSupplierOrderParent(db, restock, 2, 'factory_notes'), false);
+  assert.equal(await canReadPortalSupplierOrderParent(db, jj, 2, 'factory_notes'), true);
+  assert.equal(await canReadPortalSupplierOrderParent(db, { ...jj, role: 'superadmin' }, 1, 'notes'), true);
+  assert.equal(await canReadPortalSupplierOrderParent(db, restock, 99, 'notes'), false);
+  const before = calls;
+  for (const [identity, id, field] of [[samples, 1, 'notes'], [restock, 1, 'sample_notes'], [restock, 1, 'unknown'], [restock, -1, 'notes'], [restock, 1.5, 'notes'], [{ ...jj, active: false }, 2, 'notes'], [null, 2, 'notes']]) {
+    assert.equal(await canReadPortalSupplierOrderParent(db, identity, id, field), false);
+  }
+  assert.equal(calls, before);
+  await assert.rejects(canReadPortalSupplierOrderParent({ supplierOrder: { findUnique: async () => { throw new Error('synthetic database outage'); } } }, restock, 1, 'notes'), /synthetic database outage/);
+});
