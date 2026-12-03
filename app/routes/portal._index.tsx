@@ -37029,6 +37029,10 @@ const fo = {
   sizeLabel: { fontSize: 10, fontWeight: 700, color: "#9ca3af" } as React.CSSProperties,
   sizeQty: { fontSize: 13, fontWeight: 700, color: "#111827" } as React.CSSProperties,
   empty: { padding: "48px 0", textAlign: "center", color: "#9ca3af", fontSize: 14 } as React.CSSProperties,
+  // Visible grid, same look as the Existing Products Restock table.
+  gtable: { borderCollapse: "collapse", fontSize: 13, minWidth: "100%" } as React.CSSProperties,
+  gth: { padding: "8px 10px", fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", color: "#374151", background: "#eef2f7", border: "1px solid #cbd5e1", whiteSpace: "nowrap", textAlign: "left", position: "sticky", top: 0, zIndex: 2 } as React.CSSProperties,
+  gtd: { padding: "8px 10px", border: "1px solid #d1d5db", background: "#fff", verticalAlign: "middle" } as React.CSSProperties,
 };
 
 function FactoryStatCard({ label, value, sub, accent }: { label: string; value: React.ReactNode; sub?: string; accent?: string }) {
@@ -37042,75 +37046,73 @@ function FactoryStatCard({ label, value, sub, accent }: { label: string; value: 
 }
 
 function FactoryOrderTable({
-  orders, restockSettings, shopDomain, emptyText,
+  orders, restockSettings, emptyText,
 }: {
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
-  shopDomain: string | null;
+  shopDomain?: string | null;
   emptyText: string;
 }) {
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
   const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
   const priorityOpt = (v: string | null) => (v ? restockSettings.priorityOptions.find((o) => o.value === v) : undefined);
+  // One column per size, like the Existing Products Restock page. Only sizes
+  // that some order in this table actually uses get a column.
+  const used = new Set<string>();
+  for (const o of orders) for (const k of Object.keys(o.bySize)) used.add(k);
+  const sizeCols = factorySortSizes(Object.fromEntries([...used].map((k) => [k, 1])));
+  const qtyStyle: React.CSSProperties = {
+    ...fo.gtd, textAlign: "center", fontWeight: 700,
+    fontSize: Math.max(16, restockSettings.quantityFontSize || 0),
+    color: restockSettings.quantityFontColor || "#111827",
+  };
   return (
     <div style={{ overflowX: "auto" }}>
-      <table style={fo.table}>
+      <table style={fo.gtable}>
         <thead>
           <tr>
-            <th style={fo.th}></th>
-            <th style={fo.th}>Product</th>
-            <th style={fo.th}>Fabric</th>
-            <th style={fo.th}>Sizes</th>
-            <th style={{ ...fo.th, textAlign: "right" }}>Total</th>
-            <th style={fo.th}>Priority</th>
-            <th style={fo.th}>Stage</th>
-            <th style={fo.th}>ETA</th>
+            <th style={{ ...fo.gth, width: 104 }}>Picture</th>
+            <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
+            <th style={fo.gth}>Fabric</th>
+            {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 60, fontSize: 14, color: "#111827" }}>{k}</th>)}
+            <th style={{ ...fo.gth, textAlign: "center", width: 76, fontSize: 14, color: "#111827" }}>Total</th>
+            <th style={fo.gth}>Priority</th>
+            <th style={fo.gth}>Stage</th>
+            <th style={fo.gth}>ETA</th>
           </tr>
         </thead>
         <tbody>
           {orders.map((o) => {
-            const sizes = factorySortSizes(o.bySize);
             const so = statusOpt(o.supplierStatus);
             const po = priorityOpt(o.priority);
             const overdue = factoryIsOverdue(o);
             return (
               <tr key={o.key}>
-                <td style={fo.td}>
+                <td style={{ ...fo.gtd, padding: 6 }}>
                   {o.productImageUrl
-                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={fo.thumb} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
-                    : <div style={fo.thumbNone}>—</div>}
+                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
+                    : <div style={{ ...fo.thumbNone, margin: "0 auto" }}>—</div>}
                 </td>
-                <td style={fo.td}>
-                  <div style={{ fontWeight: 700, color: "#111827" }}>
-                    {o.productTitle || "(untitled)"}
-                  </div>
+                <td style={fo.gtd}>
+                  <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
                   {o.source === "collection" ? (
                     <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
                       Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
                     </a>
-                  ) : (
-                    <div style={{ fontSize: 11, color: "#9ca3af", fontWeight: 600 }}>Restock{o.supplier ? ` · ${o.supplier}` : ""}</div>
-                  )}
+                  ) : null}
                 </td>
-                <td style={{ ...fo.td, color: o.fabricName ? "#374151" : "#cbd5e1" }}>{o.fabricName || "—"}</td>
-                <td style={fo.td}>
-                  <div style={fo.sizeStrip}>
-                    {sizes.length === 0 ? <span style={{ color: "#cbd5e1" }}>—</span> : sizes.map((k) => (
-                      <div key={k} style={fo.sizeCol}>
-                        <div style={fo.sizeLabel}>{k}</div>
-                        <div style={fo.sizeQty}>{o.bySize[k]}</div>
-                      </div>
-                    ))}
-                  </div>
-                </td>
-                <td style={{ ...fo.td, textAlign: "right", fontWeight: 800 }}>{o.total}</td>
-                <td style={fo.td}>
+                <td style={{ ...fo.gtd, color: o.fabricName ? "#374151" : "#cbd5e1" }}>{o.fabricName || "—"}</td>
+                {sizeCols.map((k) => (
+                  <td key={k} style={qtyStyle}>{o.bySize[k] ? o.bySize[k] : ""}</td>
+                ))}
+                <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc" }}>{o.total}</td>
+                <td style={fo.gtd}>
                   {po ? <span style={{ ...fo.chip, background: po.bg, color: po.color }}>{po.label}</span> : <span style={{ color: "#cbd5e1" }}>—</span>}
                 </td>
-                <td style={fo.td}>
+                <td style={fo.gtd}>
                   {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
                 </td>
-                <td style={{ ...fo.td, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
+                <td style={{ ...fo.gtd, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
                   {factoryFmtDate(o.eta)}{overdue ? " ⚠" : ""}
                 </td>
               </tr>
