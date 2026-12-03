@@ -36977,7 +36977,6 @@ function usaAdminProductUrl(productId: string, shopDomain: string | null): strin
 // data; the middle departments (Tailoring/Finishing/Checking) show a "tracking
 // coming in Phase 2" state with the in-production count for context. No writes.
 const FACTORY_TABS = [
-  { id: "overview", label: "Overview" },
   { id: "cutting", label: "Fabric & Cutting" },
   { id: "tailoring", label: "Tailoring" },
   { id: "finishing", label: "Finishing" },
@@ -37006,7 +37005,7 @@ function factoryFmtDate(iso: string | null): string {
 }
 
 const fo = {
-  wrap: { padding: "4px 2px 48px" } as React.CSSProperties,
+  wrap: { padding: "4px 16px 48px", background: "#fff", borderRadius: 12, minHeight: "100%" } as React.CSSProperties,
   tabBar: { display: "flex", gap: 2, flexWrap: "wrap", borderBottom: "1px solid #e5e7eb", marginBottom: 18 } as React.CSSProperties,
   tabBtn: { border: "none", background: "transparent", font: "inherit", fontSize: 14, fontWeight: 700, color: "#6b7280", padding: "10px 16px", cursor: "pointer", borderBottom: "2px solid transparent", marginBottom: -1 } as React.CSSProperties,
   tabBtnActive: { color: "#0f766e", borderBottom: "2px solid #0d9488" } as React.CSSProperties,
@@ -37021,8 +37020,9 @@ const fo = {
   table: { width: "100%", borderCollapse: "collapse", fontSize: 13 } as React.CSSProperties,
   th: { textAlign: "left", fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.3, padding: "8px 10px", borderBottom: "1px solid #e5e7eb", whiteSpace: "nowrap" } as React.CSSProperties,
   td: { padding: "10px", borderBottom: "1px solid #f1f5f9", verticalAlign: "middle" } as React.CSSProperties,
-  thumb: { width: 40, height: 40, objectFit: "cover", borderRadius: 8, background: "#f3f4f6", cursor: "pointer" } as React.CSSProperties,
-  thumbNone: { width: 40, height: 40, borderRadius: 8, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#cbd5e1" } as React.CSSProperties,
+  // Same size as the Existing Products Restock page pictures.
+  thumb: { width: 86, height: 115, objectFit: "contain", borderRadius: 2, background: "#fff", cursor: "zoom-in", display: "block" } as React.CSSProperties,
+  thumbNone: { width: 86, height: 115, borderRadius: 2, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#cbd5e1" } as React.CSSProperties,
   chip: { display: "inline-block", padding: "2px 8px", borderRadius: 999, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" } as React.CSSProperties,
   sizeStrip: { display: "flex", gap: 6, flexWrap: "wrap" } as React.CSSProperties,
   sizeCol: { minWidth: 30, textAlign: "center", border: "1px solid #eef2f7", borderRadius: 6, padding: "2px 4px" } as React.CSSProperties,
@@ -37073,7 +37073,6 @@ function FactoryOrderTable({
             const so = statusOpt(o.supplierStatus);
             const po = priorityOpt(o.priority);
             const overdue = factoryIsOverdue(o);
-            const adminUrl = o.productId ? usaAdminProductUrl(o.productId, shopDomain) : "";
             return (
               <tr key={o.key}>
                 <td style={fo.td}>
@@ -37083,7 +37082,7 @@ function FactoryOrderTable({
                 </td>
                 <td style={fo.td}>
                   <div style={{ fontWeight: 700, color: "#111827" }}>
-                    {adminUrl ? <a href={adminUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "none" }} title="Open in Shopify admin">{o.productTitle || "(untitled)"}</a> : (o.productTitle || "(untitled)")}
+                    {o.productTitle || "(untitled)"}
                   </div>
                   {o.source === "collection" ? (
                     <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
@@ -37131,8 +37130,8 @@ function FactoryOperationsPanel({
   shopDomain: string | null;
 }) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const rawTab = searchParams.get("factoryTab") ?? "overview";
-  const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "overview") as FactoryTabId;
+  const rawTab = searchParams.get("factoryTab") ?? "cutting";
+  const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "cutting") as FactoryTabId;
   const setTab = (next: FactoryTabId) => {
     const p = new URLSearchParams(searchParams);
     p.set("factoryTab", next);
@@ -37146,15 +37145,6 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
-  const overdue = useMemo(() => all.filter(factoryIsOverdue), [all]);
-  const urgent = useMemo(() => all.filter((o) => o.priority === "urgent" || o.priority === "high"), [all]);
-  const attention = useMemo(() => {
-    const seen = new Set<string>();
-    const list: FactoryOpsOrder[] = [];
-    const rank = (o: FactoryOpsOrder) => (o.priority === "urgent" ? 0 : o.priority === "high" ? 1 : 2);
-    for (const o of [...urgent, ...overdue]) { if (!seen.has(o.key)) { seen.add(o.key); list.push(o); } }
-    return list.sort((a, b) => rank(a) - rank(b) || b.total - a.total);
-  }, [urgent, overdue]);
 
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -37176,22 +37166,7 @@ function FactoryOperationsPanel({
         })}
       </div>
 
-      {tab === "overview" ? (
-        <div>
-          <div style={fo.statGrid}>
-            <FactoryStatCard label="Open orders" value={all.length} sub={`${pieces(all)} pcs in the factory`} />
-            <FactoryStatCard label="To cut" value={byStage.on_order.length} sub={`${pieces(byStage.on_order)} pcs`} />
-            <FactoryStatCard label="In production" value={byStage.on_production.length} sub={`${pieces(byStage.on_production)} pcs`} />
-            <FactoryStatCard label="Ready to pack" value={byStage.ready.length} sub={`${pieces(byStage.ready)} pcs`} />
-            <FactoryStatCard label="In shipment" value={byStage.in_shipment.length} sub={`${pieces(byStage.in_shipment)} pcs`} />
-            <FactoryStatCard label="Urgent / high" value={urgent.length} sub="priority flagged" accent={urgent.length ? "#dc2626" : undefined} />
-            <FactoryStatCard label="Overdue" value={overdue.length} sub="past ETA, not shipped" accent={overdue.length ? "#b91c1c" : undefined} />
-          </div>
-          <div style={fo.sectionTitle}>Needs attention</div>
-          <p style={fo.sectionNote}>Urgent or high-priority orders and anything past its ETA that hasn&rsquo;t shipped. Per-department, per-size progress tracking (how many cut, stitched, checked, packed) arrives in the next phase — for now this reads the live production orders.</p>
-          <FactoryOrderTable orders={attention} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="Nothing urgent or overdue right now. 🎉" />
-        </div>
-      ) : tab === "cutting" ? (
+      {tab === "cutting" ? (
         <div>
           <div style={fo.sectionTitle}>Fabric &amp; Cutting — waiting to be cut</div>
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
