@@ -37113,49 +37113,54 @@ function FactoryOrderTable({
             const so = statusOpt(o.supplierStatus);
             const po = priorityOpt(o.priority);
             const overdue = factoryIsOverdue(o);
+            // Destination stamp + tint, same as the Existing Products Restock
+            // page: Picture, Fabric and Product cells take the colour and the
+            // stamp sits centred across those three.
+            const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
+            const tint = stamp ? { background: stamp.rowBg } : null;
             return (
               <tr key={o.key}>
-                <td style={{ ...fo.gtd, padding: 6 }}>
+                <td style={{ ...fo.gtd, padding: 6, ...tint }}>
                   {o.productImageUrl
                     ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
                     : <div style={{ ...fo.thumbNone, margin: "0 auto" }}>—</div>}
                 </td>
-                <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1" }}>
+                <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1", ...tint }}>
                   {o.fabricImageUrl ? (
                     <img src={o.fabricImageUrl} alt={o.fabricName || "Fabric"} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.fabricImageUrl, alt: o.fabricName || "Fabric" } }))} />
                   ) : null}
                   {o.fabricName ? <div style={{ fontSize: 12, fontWeight: 600, textAlign: "center", marginTop: o.fabricImageUrl ? 4 : 0 }}>{o.fabricName}</div> : (o.fabricImageUrl ? null : <div style={{ textAlign: "center" }}>—</div>)}
                 </td>
-                <td style={fo.gtd}>
+                <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
-                  {(() => {
-                    // Destination stamp (Send to Australia / USA / Keep at factory),
-                    // same look as on the Existing Products Restock page.
-                    const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
-                    return stamp ? (
-                      <div
-                        aria-hidden
-                        style={{
-                          display: "inline-block",
-                          margin: "8px 0 4px",
-                          color: stamp.stampColor,
-                          border: `3px solid ${stamp.stampColor}`,
-                          borderRadius: 6,
-                          padding: "3px 10px",
-                          fontSize: 14,
-                          fontWeight: 900,
-                          letterSpacing: "0.06em",
-                          textTransform: "uppercase",
-                          opacity: 0.75,
-                          fontFamily: "Georgia, 'Times New Roman', serif",
-                          whiteSpace: "nowrap",
-                          transform: "rotate(-4deg)",
-                        }}
-                      >
-                        {stamp.label}
-                      </div>
-                    ) : null;
-                  })()}
+                  {stamp ? (
+                    <div
+                      aria-hidden
+                      style={{
+                        position: "absolute",
+                        bottom: 6,
+                        // centre across Picture + Fabric (104px each) + this cell
+                        left: "calc((100% - 208px) / 2)",
+                        transform: "translateX(-50%)",
+                        pointerEvents: "none",
+                        color: stamp.stampColor,
+                        border: `3px solid ${stamp.stampColor}`,
+                        borderRadius: 6,
+                        padding: "4px 12px",
+                        fontSize: 16,
+                        fontWeight: 900,
+                        letterSpacing: "0.06em",
+                        textTransform: "uppercase",
+                        opacity: 0.7,
+                        fontFamily: "Georgia, 'Times New Roman', serif",
+                        whiteSpace: "nowrap",
+                        zIndex: 3,
+                        textShadow: "0 0 2px #fff",
+                      }}
+                    >
+                      {stamp.label}
+                    </div>
+                  ) : null}
                   {o.source === "collection" ? (
                     <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
                       Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
