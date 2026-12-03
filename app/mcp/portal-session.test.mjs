@@ -377,3 +377,47 @@ test('thread drawer parser preserves real keys and rejects ambiguous parent IDs'
   assert.equal(parsePortalThreadQuery(new URLSearchParams()), null);
   assert.equal(parsePortalThreadQuery(new URLSearchParams('thread=supplier_order%3A7%3A%3Anotes&thread=supplier_order%3A8%3A%3Anotes')), null);
 });
+
+
+import { filterPortalSupplierCountGroups } from './portal-session.server.mjs';
+test('supplier count groups use actual supplier and separate sample iteration namespaces', async () => {
+  const groups = [
+    { orderId: 7, entityKey: null, field: 'notes', _count: { _all: 3 } },
+    { orderId: 7, entityKey: null, field: 'sample_notes', _count: { _all: 5 } },
+    { orderId: 8, entityKey: null, field: 'factory_notes', _count: { _all: 2 } },
+    { orderId: 9, entityKey: null, field: 'sample_notes' },
+    { orderId: 10, entityKey: null, field: 'notes' },
+    { orderId: 7, entityKey: null, field: 'unexpected' },
+    { orderId: 7, entityKey: 'wrong-key', field: 'notes' },
+    { orderId: 0, entityKey: null, field: 'notes' },
+    { orderId: 2147483648, entityKey: null, field: 'notes' },
+  ];
+  const calls = [];
+  const db = {
+    supplierOrder: { findMany: async q => { calls.push(['orders', q]); return [{ id: 7, supplier: ' JJ ' }, { id: 8, supplier: 'Other' }].filter(p => q.where.id.in.includes(p.id)); } },
+    sampleIteration: { findMany: async q => { calls.push(['samples', q]); return [{ id: 7 }].filter(p => q.where.id.in.includes(p.id)); } },
+  };
+  const identity = (...pages) => ({ active: true, role: 'user', pageAccess: Object.fromEntries(pages.map(p => [p, true])) });
+  const filter = actor => filterPortalSupplierCountGroups(db, actor, groups);
+  assert.deepEqual(await filter(identity('restock')), [groups[2]]);
+  assert.deepEqual(await filter(identity('jj-restock')), [groups[0]]);
+  assert.deepEqual(await filter(identity('samples')), [groups[1]]);
+  assert.deepEqual(await filter(identity('restock', 'samples')), [groups[1], groups[2]]);
+  assert.deepEqual(await filter({ active: true, role: 'superadmin' }), groups.slice(0, 3));
+  calls.length = 0;
+  assert.deepEqual(await filter(null), []);
+  assert.deepEqual(await filter({ ...identity('restock'), active: false }), []);
+  assert.equal(calls.length, 0);
+  await assert.rejects(filterPortalSupplierCountGroups({ supplierOrder: { findMany: async () => { throw new Error('database unavailable'); } } }, identity('restock'), groups), /database unavailable/);
+});
+test('supplier count scope batches parent lookups without returning missing parents', async () => {
+  const groups = Array.from({ length: 1001 }, (_, i) => ({ orderId: i + 1, entityKey: null, field: 'notes' }));
+  const batches = [];
+  const db = { supplierOrder: { findMany: async q => {
+    batches.push(q.where.id.in.length);
+    assert.deepEqual(q.select, { id: true, supplier: true });
+    return q.where.id.in.filter(id => id === 1001).map(id => ({ id, supplier: 'Other' }));
+  } } };
+  assert.deepEqual(await filterPortalSupplierCountGroups(db, { active: true, role: 'user', pageAccess: { restock: true } }, groups), [groups[1000]]);
+  assert.deepEqual(batches, [500, 500, 1]);
+});

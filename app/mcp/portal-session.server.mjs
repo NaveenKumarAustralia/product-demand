@@ -346,3 +346,39 @@ export function parsePortalThreadQuery(params) {
   if (!Number.isSafeInteger(orderId) || orderId > 2147483647) return null;
   return { thread, where: { entityType, orderId, entityKey: entityKey || null, field } };
 }
+
+
+// Review-only aggregate policy: authorize each supplier_order count group
+// against its real parent namespace. Sample iterations may share numeric IDs
+// with supplier orders, so never use a single unqualified list of order IDs.
+// Call only with server-fetched groupBy results and a verified identity.
+// This does not itself authenticate or activate the legacy count route.
+export async function filterPortalSupplierCountGroups(db, identity, groups) {
+  const ordinary = canReadPortalPage(identity, 'restock');
+  const jj = canReadPortalPage(identity, 'jj-restock');
+  const samples = canReadPortalPage(identity, 'samples');
+  if (!ordinary && !jj && !samples) return [];
+  const valid = groups.filter(g => Number.isSafeInteger(g.orderId) && g.orderId > 0 &&
+    g.orderId <= 2147483647 && g.entityKey === null);
+  const orderIds = [...new Set(valid.filter(g => (ordinary || jj) &&
+    ['notes', 'factory_notes'].includes(g.field)).map(g => g.orderId))];
+  const iterationIds = [...new Set(valid.filter(g => samples && g.field === 'sample_notes').map(g => g.orderId))];
+  const allowedOrders = new Set(), allowedIterations = new Set();
+  // Bound each IN clause to avoid database parameter limits on large histories.
+  for (let i = 0; i < orderIds.length; i += 500) {
+    const ids = orderIds.slice(i, i + 500);
+    const parents = await db.supplierOrder.findMany({ where: { id: { in: ids } }, select: { id: true, supplier: true } });
+    for (const parent of parents) {
+      if (!ids.includes(parent.id) || typeof parent.supplier !== 'string') continue;
+      const isJJ = parent.supplier.trim().toLowerCase() === 'jj';
+      if (isJJ ? jj : ordinary) allowedOrders.add(parent.id);
+    }
+  }
+  for (let i = 0; i < iterationIds.length; i += 500) {
+    const ids = iterationIds.slice(i, i + 500);
+    const parents = await db.sampleIteration.findMany({ where: { id: { in: ids } }, select: { id: true } });
+    for (const parent of parents) if (ids.includes(parent.id)) allowedIterations.add(parent.id);
+  }
+  return valid.filter(g => g.field === 'sample_notes' ? allowedIterations.has(g.orderId) :
+    ['notes', 'factory_notes'].includes(g.field) && allowedOrders.has(g.orderId));
+}
