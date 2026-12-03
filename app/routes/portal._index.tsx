@@ -6844,6 +6844,44 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     });
   }
 
+  if (intent === "set_fabric_status") {
+    return withFabricSheetsLock(async () => {
+    // Fabric status chip (Arrived / Checking / Ready for Production). Same
+    // find-or-create as set_fabric_type, for a "Fabric Status" column.
+    const gid = String(form.get("gid") ?? "");
+    const rowIndex = Number(form.get("rowIndex"));
+    const value = String(form.get("value") ?? "").trim();
+    if (!gid || !Number.isInteger(rowIndex) || rowIndex < 0) return null;
+    const sheets = await loadManualFabricSheetsForAction();
+    const sheet = sheets.find((item) => item.gid === gid);
+    if (!sheet?.rows[rowIndex]) return null;
+    let idx = sheet.headers.findIndex((h) => /^fabric\s*status$/i.test(h.trim()));
+    if (idx < 0) {
+      if (!value) return null; // nothing to store, don't add an empty column
+      await backupFabricSheets(sheets, currentUser?.name ?? null, "before-column-change", { force: true });
+      // Values typed into display-only pad columns (Collection, Products…)
+      // sit past the saved headers. Save those headers first so appending
+      // the new column can't shift them out of place.
+      const hasOrphanData = sheet.rows.some((r) => r.slice(sheet.headers.length).some((v) => String(v ?? "").trim()));
+      if (hasOrphanData) {
+        const existing = sheet.headers.map((h) => h.trim().toLowerCase());
+        for (const col of COMBINED_FABRIC_PAD_COLUMNS) {
+          if (!existing.some((h) => col.regex.test(h))) sheet.headers.push(col.header);
+        }
+      }
+      sheet.headers.push("Fabric Status");
+      idx = sheet.headers.length - 1;
+      for (const r of sheet.rows) { while (r.length <= idx) r.push(""); }
+    } else {
+      await backupFabricSheets(sheets, currentUser?.name ?? null, "autosave");
+    }
+    while (sheet.rows[rowIndex].length <= idx) sheet.rows[rowIndex].push("");
+    sheet.rows[rowIndex][idx] = value;
+    await saveManualFabricSheets(sheets);
+    return null;
+    });
+  }
+
   if (intent === "set_fabric_notes") {
     return withFabricSheetsLock(async () => {
     // Same find-or-create as set_fabric_type, for the Notes column — lets a
@@ -28426,6 +28464,7 @@ const UNIFIED_FABRIC_COLUMNS = [
   { key: "fabricType", label: "Fabric Type", header: "Fabric Type", defaultWidth: 130 },
   { key: "fabricImage", label: "Fabric", header: "Fabric", defaultWidth: 120 },
   { key: "name", label: "Name", header: "Name", defaultWidth: 150 },
+  { key: "fabricStatus", label: "Status", header: "Fabric Status", defaultWidth: 170 },
   { key: "notes", label: "Notes", header: "Notes", defaultWidth: 200 },
   { key: "collection", label: "Collection", header: "Collection", defaultWidth: 120 },
   { key: "costPerMeter", label: "Cost per Meter", header: "Cost per Meter", defaultWidth: 100 },
@@ -28436,6 +28475,48 @@ const UNIFIED_FABRIC_COLUMNS = [
   { key: "onOrder", label: "On Order", header: "Quantity Ordered", defaultWidth: 90 },
   { key: "orderDate", label: "Order Date", header: "Order Date", defaultWidth: 110 },
 ] as const;
+
+// Where a fabric is in the factory: it arrives, Bablu's team checks it
+// (shrinkage, quality), then marks it ready so Manoj can send it to cutting.
+// Stored per row in a "Fabric Status" column on the fabric sheet.
+const FABRIC_STATUS_OPTIONS: Array<{ label: string; bg: string; color: string }> = [
+  { label: "Arrived", bg: "#dbeafe", color: "#1e40af" },
+  { label: "Checking", bg: "#fef3c7", color: "#92400e" },
+  { label: "Ready for Production", bg: "#dcfce7", color: "#166534" },
+];
+const FABRIC_STATUS_NONE = "__none__";
+
+function FabricStatusChip({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const current = value.trim();
+  const option = FABRIC_STATUS_OPTIONS.find((o) => o.label.toLowerCase() === current.toLowerCase());
+  const known = Boolean(option) || !current;
+  return (
+    <select
+      value={option?.label ?? current}
+      onChange={(event) => onChange(event.currentTarget.value)}
+      title="Fabric status"
+      style={{
+        width: "100%",
+        appearance: "none",
+        border: option ? "1px solid transparent" : "1px dashed #cbd5e1",
+        borderRadius: 999,
+        padding: "4px 10px",
+        fontSize: 12,
+        fontWeight: 700,
+        cursor: "pointer",
+        background: option?.bg ?? "#fff",
+        color: option?.color ?? "#94a3b8",
+        textAlign: "center",
+      }}
+    >
+      <option value="">{current ? "Clear status" : "Set status"}</option>
+      {!known && <option value={current}>{current}</option>}
+      {FABRIC_STATUS_OPTIONS.map((o) => (
+        <option key={o.label} value={o.label}>{o.label}</option>
+      ))}
+    </select>
+  );
+}
 
 const FABRIC_COLUMN_DEFAULT_WIDTHS: Record<string, number> = Object.fromEntries(
   UNIFIED_FABRIC_COLUMNS.map((column) => [column.key, column.defaultWidth]),
@@ -28467,6 +28548,7 @@ function unifyFabricRow(sheet: FabricSheetData, displayRowIndex: number): Unifie
   const fabricTypeIdx = find((h) => /^fabric\s*type$/.test(h) || /^type$/.test(h));
   const imageIdx = find((h) => /^fabric$/.test(h) || /^picture$/.test(h));
   const nameIdx = find((h) => /^name$/.test(h));
+  const fabricStatusIdx = find((h) => /^fabric\s*status$/.test(h));
   const notesIdx = find((h) => /^notes?$/.test(h));
   const collectionIdx = find((h) => /^collection$/.test(h));
   const costIdx = find((h) => /cost\s*per\s*meter|price\s*per\s*meter|^price$/.test(h));
@@ -28500,6 +28582,7 @@ function unifyFabricRow(sheet: FabricSheetData, displayRowIndex: number): Unifie
       },
       fabricImage: make(imageIdx, "Fabric"),
       name: make(nameIdx, "Name"),
+      fabricStatus: make(fabricStatusIdx, "Fabric Status"),
       notes: make(notesIdx, "Notes"),
       collection: make(collectionIdx, "Collection"),
       costPerMeter: make(costIdx, "Cost per Meter"),
@@ -28614,6 +28697,7 @@ function CombinedFabricStockPanel({
   }, []);
   const [fabricTypeFilter, setFabricTypeFilter] = useState("");
   const [supplierFilter, setSupplierFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
   const [pendingDeletes, setPendingDeletes] = useState<Set<string>>(new Set());
   useEffect(() => setPendingDeletes(new Set()), [sheets]);
 
@@ -28673,6 +28757,10 @@ function CombinedFabricStockPanel({
       if (supplier) {
         if ((entry.cells.supplier?.value ?? "").trim().toLowerCase() !== supplier) return false;
       }
+      if (statusFilter) {
+        const rowStatus = (entry.cells.fabricStatus?.value ?? "").trim().toLowerCase();
+        if (statusFilter === FABRIC_STATUS_NONE ? rowStatus !== "" : rowStatus !== statusFilter.toLowerCase()) return false;
+      }
       if (search) {
         const name = (entry.cells.name?.value ?? "").toLowerCase();
         if (!name.includes(search)) return false;
@@ -28693,7 +28781,7 @@ function CombinedFabricStockPanel({
         return a.t.localeCompare(b.t);
       })
       .map((x) => x.entry);
-  }, [allRows, nameSearch, fabricTypeFilter, supplierFilter]);
+  }, [allRows, nameSearch, fabricTypeFilter, supplierFilter, statusFilter]);
 
   // Render rows in progressive batches. Each row mounts ~10 FabricCells (each a
   // useFetcher subscriber), so rendering hundreds at once — and remounting them
@@ -28702,7 +28790,7 @@ function CombinedFabricStockPanel({
   // instantly and the rest fill in on idle.
   const rowLimit = useProgressiveReveal(
     filteredRows.length,
-    `${nameSearch}|${fabricTypeFilter}|${supplierFilter}`,
+    `${nameSearch}|${fabricTypeFilter}|${supplierFilter}|${statusFilter}`,
   );
   const visibleRows = useMemo(() => filteredRows.slice(0, rowLimit), [filteredRows, rowLimit]);
 
@@ -28838,8 +28926,22 @@ function CombinedFabricStockPanel({
               ))}
             </select>
           </label>
-          {(fabricTypeFilter || supplierFilter) && (
-            <button type="button" style={s.secondaryButton} onClick={() => { setFabricTypeFilter(""); setSupplierFilter(""); }}>
+          <label style={s.filterLabel}>
+            Status
+            <select
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.currentTarget.value)}
+              style={s.productTypeFilter}
+            >
+              <option value="">All statuses</option>
+              {FABRIC_STATUS_OPTIONS.map((o) => (
+                <option key={o.label} value={o.label}>{o.label}</option>
+              ))}
+              <option value={FABRIC_STATUS_NONE}>No status</option>
+            </select>
+          </label>
+          {(fabricTypeFilter || supplierFilter || statusFilter) && (
+            <button type="button" style={s.secondaryButton} onClick={() => { setFabricTypeFilter(""); setSupplierFilter(""); setStatusFilter(""); }}>
               Clear filter
             </button>
           )}
@@ -29113,6 +29215,15 @@ function CombinedFabricRow({
                   cell
                     ? { label: "Undo fabric note", fields: { intent: "update_fabric_cell", gid: cell.gid, rowIndex: cell.sourceRowIndex, colIndex: cell.colIndex, value: cell.value } }
                     : undefined,
+                )}
+              />
+            ) : column.key === "fabricStatus" ? (
+              <FabricStatusChip
+                value={cell?.value ?? ""}
+                onChange={(v) => submitPortalCell(
+                  fetcher,
+                  { intent: "set_fabric_status", gid: cell?.gid ?? primaryGid, rowIndex: cell?.sourceRowIndex ?? primaryRowIndex, value: v },
+                  { label: "Undo fabric status", fields: { intent: "set_fabric_status", gid: cell?.gid ?? primaryGid, rowIndex: cell?.sourceRowIndex ?? primaryRowIndex, value: cell?.value ?? "" } },
                 )}
               />
             ) : cell ? (
