@@ -7,6 +7,19 @@ import { approvalPreviewDigest } from "./approval-preview-binding.js";
 const USER_KEY = "supplier-portal-users-v1";
 const MAX_APPROVAL_MS = 5 * 60 * 1000;
 
+const COLLECTION_HUB_TYPES = new Set(["collection_group", "collection_sheet", "collection_task"]);
+
+// Match the same conservative Collection Hub role boundary as the connector
+// reader. The approval transaction must not accept an earlier elevated role.
+export function staffReplyScopeAllowed(users, portalUserId, entityType) {
+  if (!Array.isArray(users) || typeof portalUserId !== "string" || !portalUserId ||
+      typeof entityType !== "string" || !entityType) return false;
+  const matches = users.filter(u => u && typeof u === "object" && String(u.id ?? "") === portalUserId);
+  if (matches.length !== 1 || !["admin", "superadmin"].includes(matches[0].role) ||
+      !(matches[0].active === true || matches[0].active === undefined)) return false;
+  return !COLLECTION_HUB_TYPES.has(entityType) || matches[0].role === "superadmin";
+}
+
 export function approvalAuthorityMatches(users, tokens, change, portalUserId, now) {
   if (!change || typeof portalUserId !== "string" || !portalUserId ||
       change.portalUserId !== portalUserId || !Array.isArray(users) ||
@@ -14,6 +27,7 @@ export function approvalAuthorityMatches(users, tokens, change, portalUserId, no
   const matches = users.filter(u => u && typeof u === "object" && String(u.id ?? "") === portalUserId);
   if (matches.length !== 1 || !["admin", "superadmin"].includes(matches[0].role) ||
       !(matches[0].active === true || matches[0].active === undefined)) return false;
+  if (change.kind === "staff_reply" && !staffReplyScopeAllowed(users, portalUserId, change.before?.entityType)) return false;
   if (!tokens.length || tokens.some(t => !t || t.grantId !== change.grantId ||
       t.portalUserId !== portalUserId || t.revokedAt !== null)) return false;
   const current = tokens.filter(t => t.rotatedAt === null);

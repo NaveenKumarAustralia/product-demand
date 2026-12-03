@@ -5,7 +5,7 @@ import { rateLimited, clientIp } from "../mcp/http.server";
 import { mayReviewStoredApproval, recordStoredApproval } from "../mcp/human-approval-record.js";
 import { approvalPreviewDigest } from "../mcp/approval-preview-binding.js";
 import { previewNewFabricStaffMessage } from "../mcp/fabric-staff-message-store.js";
-import { previewApprovedReply } from "../mcp/staff-reply-store.js";
+import { previewAuthorizedReply } from "../mcp/staff-reply-store.js";
 import { isDeepStrictEqual } from "node:util";
 import { normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
 import { approvalPageConfig, humanRequestAllowed, validChangeId, issuePageChallenge,
@@ -72,7 +72,7 @@ export const action = async ({request}: ActionFunctionArgs) => {
         "</dd><dt>Sheet ID</dt><dd>"+esc(e.sheetId)+"</dd><dt>Exact row ID</dt><dd>"+esc(e.entityKey)+
         "</dd><dt>Existing note</dt><dd>Empty</dd></dl><p>Exact new note and notification text:</p><pre>"+esc(preview.body)+"</pre>";
     } else if (reply) {
-      const plan = await previewApprovedReply(prisma,reply.parentMessageId,reply.body,normalizePortalMessageUsers,taggedUsersFromText);
+      const plan = await previewAuthorizedReply(prisma,reply.parentMessageId,reply.body,normalizePortalMessageUsers,taggedUsersFromText,user.id);
       if (!isDeepStrictEqual(plan.parent,reply.parent) || !isDeepStrictEqual(plan.recipients,reply.recipients)) return denied();
       // Render every bound parent field, including nullable values and exact body.
       details = "<h1>Approve a staff conversation reply?</h1><p>Exact original message and target:</p><pre>"+

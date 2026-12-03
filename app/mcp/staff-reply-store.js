@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { resolveHistoricalReplyAuthor, isActiveReplyRecipient } from "./reply-recipient-safety.js";
 import { claimStoredApprovalInTransaction } from "./human-approval-claim.js";
+import { staffReplyScopeAllowed } from "./human-approval-record.js";
 
 const STAFF_KEY = "supplier-portal-users-v1";
 const SENDER = "mcp-chatgpt";
@@ -53,7 +54,21 @@ export async function previewApprovedReply(db,parentMessageId,body,normalizeUser
   return db.$transaction(tx=>planReply(tx,parentMessageId,body,normalizeUsers,taggedUsers),{isolationLevel:"Serializable"});
 }
 
-// Candidate prototype only. No runtime confirm or approval-page caller yet.
+// Runtime preview callers must use this authorization wrapper. Keep the
+// planner above for isolated tests. The role and parent are read in the same
+// transaction as the full reply plan; denied accounts never see thread details.
+export async function previewAuthorizedReply(db,parentMessageId,body,normalizeUsers,taggedUsers,portalUserId) {
+  return db.$transaction(async tx => {
+    const setting = await tx.portalSetting.findUnique({where:{key:STAFF_KEY},select:{value:true}});
+    const parent = await tx.portalMessage.findUnique({where:{id:parentMessageId},select:{entityType:true}});
+    if (!parent || !staffReplyScopeAllowed(setting?.value,portalUserId,parent.entityType)) {
+      throw new Error("Staff reply unavailable for the current account or message");
+    }
+    return planReply(tx,parentMessageId,body,normalizeUsers,taggedUsers);
+  },{isolationLevel:"Serializable"});
+}
+
+// Approved executor; current role is also checked under the authority locks.
 // Full parent identity and exact recipient names/IDs must match the stored
 // independently approved preview. Never accepts the old reply payload shape.
 export async function executeApprovedReply(db,id,principal,normalizeUsers,taggedUsers) {

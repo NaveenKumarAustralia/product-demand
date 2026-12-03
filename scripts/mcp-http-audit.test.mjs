@@ -730,6 +730,59 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(await db.mcpPendingChange.count({ where: { status: "done" } }), 2);
     assert.equal(await db.mcpPendingChange.count({ where: { status: "failed" } }), 0);
     assert.equal(await db.mcpPendingChange.count({ where: { status: "cancelled" } }), 1);
+    // Synthetic Collection Hub reply: ordinary admin may not preview or approve;
+    // an independently approved reply must fail if the account is demoted.
+    const hubParent=await db.portalMessage.create({data:{userId:"ci-staff",userName:"Synthetic Staff",
+      fromName:"Other Recipient",entityType:"collection_task",orderId:0,entityKey:"ci-hub-task",
+      field:"task_comment",body:"CI-PRIVATE-HUB-PARENT"}});
+    const hubArgs={parent_message_id:hubParent.id,message:"Synthetic hub reply"};
+    const hubMessages=await allMessages();
+    const hubPendingBefore=await db.mcpPendingChange.count();
+    let hubChangeId;
+    try {
+      const denied=await call("preview_staff_thread_reply",hubArgs,bearer);
+      assert.equal(denied.isError,true);
+      assert.doesNotMatch(JSON.stringify(denied),/CI-PRIVATE-HUB-PARENT/);
+      assert.equal(await db.mcpPendingChange.count(),hubPendingBefore);
+      assert.deepEqual(await allMessages(),hubMessages);
+      await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
+      const permitted=await call("preview_staff_thread_reply",hubArgs,bearer);
+      assert.equal(permitted.isError,false);
+      hubChangeId=permitted.structuredContent.change_id;
+      assert.equal(permitted.structuredContent.preview.parent.body,"CI-PRIVATE-HUB-PARENT");
+      const hubHuman=(form,headers={})=>handle(new Request(humanOrigin+"/mcp-human-approval?change_id="+encodeURIComponent(hubChangeId),{
+        method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:humanOrigin,
+          "x-forwarded-for":"192.0.2.44",...headers},body:new URLSearchParams(form)
+      }));
+      process.env.MCP_PUBLIC_URL=humanOrigin;
+      process.env.MCP_HUMAN_APPROVAL_SECRET=randomBytes(32).toString("base64url");
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      const blockedReview=await hubHuman({decision:"review",...credentials});
+      assert.equal(blockedReview.status,403);
+      assert.doesNotMatch(await blockedReview.text(),/CI-PRIVATE-HUB-PARENT/);
+      assert.equal(await db.mcpHumanApproval.findUnique({where:{changeId:hubChangeId}}),null);
+      await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
+      const reviewedHub=await hubHuman({decision:"review",...credentials});
+      assert.equal(reviewedHub.status,200);
+      const hubNonce=(await reviewedHub.text()).match(/name="nonce" value="([A-Za-z0-9_-]{43})"/)?.[1];
+      assert.ok(hubNonce);
+      const hubCookie=reviewedHub.headers.get("set-cookie").split(";")[0];
+      assert.equal((await hubHuman({decision:"approve",...credentials,nonce:hubNonce},{cookie:hubCookie})).status,200);
+      const approvedHub=await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:hubChangeId}});
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      assert.equal((await call("confirm_change",{change_id:hubChangeId},bearer)).isError,true);
+      assert.deepEqual(await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:hubChangeId}}),approvedHub);
+      assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:hubChangeId}})).status,"pending");
+      assert.deepEqual(await allMessages(),hubMessages);
+      assert.equal((await call("cancel_change",{change_id:hubChangeId},bearer)).structuredContent.status,"cancelled");
+      console.log("Collection Hub reply MCP HTTP: ordinary admin denial, elevated preview, demoted review and approved execution denial verified");
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      await db.portalMessage.delete({where:{id:hubParent.id}});
+      if(oldPublicUrl===undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL=oldPublicUrl;
+      if(oldApprovalSecret===undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET=oldApprovalSecret;
+    }
+    assert.deepEqual(await allMessages(),finalMessages);
     // Run the portal action after the messaging fixtures: portal initialization
     // may seed the manual fabric setting on first request.
     // Real built portal action: a signed-out request cannot delete a sample.

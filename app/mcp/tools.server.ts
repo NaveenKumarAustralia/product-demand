@@ -23,7 +23,7 @@ import { listCollectionTasks } from "./collection-task-read.js";
 import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
 import { approvalPageConfig } from "./human-approval-page.js";
-import { previewApprovedReply, executeApprovedReply } from "./staff-reply-store.js";
+import { previewAuthorizedReply, executeApprovedReply } from "./staff-reply-store.js";
 import { selectProductForLookup } from "./product-identity.js";
 import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
@@ -950,7 +950,7 @@ const previewTools: ToolDef[] = [
     handler: async (args, ctx) => {
       const parentMessageId = int(args.parent_message_id, "parent_message_id", { required: true, min: 1 })!;
       const body = str(args.message, "message", { required: true, max: 2000 })!;
-      const plan = await previewApprovedReply(prisma,parentMessageId,body,normalizePortalMessageUsers,taggedUsersFromText);
+      const plan = await previewAuthorizedReply(prisma,parentMessageId,body,normalizePortalMessageUsers,taggedUsersFromText,ctx.principal.portalUserId);
       const recipients: {id:string;name:string}[] = plan.recipients;
       const summary = `Reply to portal message #${parentMessageId} and notify ${recipients.map(({ name }) => name).join(", ")}.`;
       return stagePendingChange(ctx, "staff_reply", { parentMessageId, body, recipients },
