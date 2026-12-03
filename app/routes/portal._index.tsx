@@ -37128,6 +37128,34 @@ function FactoryOrderTable({
                 </td>
                 <td style={fo.gtd}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
+                  {(() => {
+                    // Destination stamp (Send to Australia / USA / Keep at factory),
+                    // same look as on the Existing Products Restock page.
+                    const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
+                    return stamp ? (
+                      <div
+                        aria-hidden
+                        style={{
+                          display: "inline-block",
+                          margin: "8px 0 4px",
+                          color: stamp.stampColor,
+                          border: `3px solid ${stamp.stampColor}`,
+                          borderRadius: 6,
+                          padding: "3px 10px",
+                          fontSize: 14,
+                          fontWeight: 900,
+                          letterSpacing: "0.06em",
+                          textTransform: "uppercase",
+                          opacity: 0.75,
+                          fontFamily: "Georgia, 'Times New Roman', serif",
+                          whiteSpace: "nowrap",
+                          transform: "rotate(-4deg)",
+                        }}
+                      >
+                        {stamp.label}
+                      </div>
+                    ) : null;
+                  })()}
                   {o.source === "collection" ? (
                     <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
                       Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
