@@ -533,8 +533,23 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       ] }
     ];
     await db.portalSetting.create({ data: { key: fabricKey, value: sheets } });
-    const lookup = await call("list_fabric_message_rows", { search: "Synthetic fabric", fabric_type: "Cotton" }, bearer);
-    assert.equal(lookup.isError, false);
+    const anchorQuery = { search: "Synthetic fabric", fabric_type: "Cotton" };
+    assert.equal((await call("list_fabric_message_rows", anchorQuery, bearer)).isError, true, "ungranted OAuth admin cannot discover fabric anchors");
+    const usersBeforeAnchor = (await db.portalSetting.findUniqueOrThrow({where:{key:userKey}})).value;
+    let lookup;
+    try {
+      await db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeAnchor.map(u=>u.id==="ci-admin"?{...u,pageAccess:{reorder:true}}:u)}});
+      assert.equal((await call("list_fabric_message_rows", anchorQuery, bearer)).isError,true,"reorder grant alone does not permit fabric anchor discovery");
+      await db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeAnchor.map(u=>u.id==="ci-admin"?{...u,pageAccess:{fabric:true}}:u)}});
+      lookup = await call("list_fabric_message_rows", anchorQuery, bearer);
+      assert.equal(lookup.isError, false);
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeAnchor}});
+    }
+    assert.equal((await call("list_fabric_message_rows",anchorQuery,bearer)).isError,true,"revoked Fabric grant applies to the same OAuth token");
+    assert.deepEqual((await db.portalSetting.findUniqueOrThrow({where:{key:fabricKey}})).value,sheets);
+    assert.equal(await db.portalMessage.count(),0);
+    assert.equal(await db.mcpPendingChange.count(),0);
     assert.equal(lookup.structuredContent.rows.length, 1);
     const anchor = lookup.structuredContent.rows[0];
     assert.equal(anchor.entity_key, "ci-fabric");

@@ -19,6 +19,7 @@ import { costingRangeError } from "./costing-range.js";
 import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
+import { normalizePortalAuthUsers, canReadPortalPage } from "./portal-session.server.mjs";
 import { listCollectionTasks } from "./collection-task-read.js";
 import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
@@ -369,7 +370,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_fabric_message_rows",
     title: "Find fabric note conversation anchors",
-    description: "Search saved Fabric in Stock rows by fabric name and optionally exact fabric type. Returns stable entity keys for existing note threads, not aggregated fabric stock. Missing or duplicated keys cannot be used for messaging. Does not create keys or change any records.",
+    description: "Search saved Fabric in Stock rows by fabric name and optionally exact fabric type. Returns stable entity keys for existing note threads, not aggregated fabric stock. Missing or duplicated keys cannot be used for messaging. Requires the current Fabric page grant. Does not create keys or change any records.",
     inputSchema: { type: "object", properties: {
       search: { type: "string", minLength: 1, maxLength: 200 },
       fabric_type: { type: "string", maxLength: 100 },
@@ -377,13 +378,23 @@ const readTools: ToolDef[] = [
     }, required: ["search"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const search = str(args.search, "search", { required: true, max: 200 })!;
       if (!search) throw new ToolInputError("A fabric name search is required");
       const fabricType = str(args.fabric_type, "fabric_type", { max: 100 });
       const limit = int(args.limit, "limit", { min: 1, max: 100 }) ?? 30;
-      const setting = await prisma.portalSetting.findUnique({ where: { key: "production-portal-fabric-manual-sheets-v1" }, select: { value: true } });
-      return { structured: findFabricMessageRows(setting?.value, { search, fabricType, limit }) };
+      // Match the browser Fabric page boundary. Resolve the actual OAuth
+      // principal from current staff data, not the generic service account.
+      // Use one snapshot for authorization and anchor lookup; never backfill IDs.
+      return prisma.$transaction(async tx => {
+        const users = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(users?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "fabric")) {
+          throw new ToolInputError("Fabric message lookup requires current Fabric page access.");
+        }
+        const setting = await tx.portalSetting.findUnique({ where: { key: "production-portal-fabric-manual-sheets-v1" }, select: { value: true } });
+        return { structured: findFabricMessageRows(setting?.value, { search, fabricType, limit }) };
+      }, { isolationLevel: "RepeatableRead" });
     },
   },
   {
