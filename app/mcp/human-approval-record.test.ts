@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { approvalAuthorityMatches, recordStoredApproval } from "./human-approval-record.js";
+import { approvalAuthorityMatches, recordStoredApproval, staffReplyScopeAllowed } from "./human-approval-record.js";
 
 test("human approval authority rejects stale, ambiguous or unauthorized grants", () => {
   const now = new Date("2026-11-29T00:00:00Z");
@@ -30,4 +30,22 @@ test("invalid record input cannot start a database transaction", async () => {
   for (const args of [["", "owner", "a".repeat(64)], ["id", "", "a".repeat(64)], ["id", "owner", "bad"]]) {
     assert.equal(await recordStoredApproval(db, args[0], args[1], args[2]), false);
   }
+});
+
+
+test("fabric reply permission follows current Fabric page grant", () => {
+  const user = { id: "owner", name: "Synthetic owner", role: "admin", active: true };
+  const check = (users: unknown) => staffReplyScopeAllowed(users, "owner", "fabric_row");
+  const allowed = { ...user, pageAccess: { fabric: true } };
+  assert.equal(check([allowed]), true);
+  assert.equal(check([{ ...user, role: "superadmin" }]), true);
+  for (const users of [[user], [{ ...user, pageAccess: { reorder: true } }],
+    [{ ...allowed, pageAccess: { fabric: "true" } }], [{ ...allowed, active: false }],
+    [{ ...allowed, role: "user" }], [allowed, allowed]]) assert.equal(check(users), false);
+  const now = new Date("2026-11-29T00:00:00Z");
+  const change = { grantId: "grant", portalUserId: "owner", kind: "staff_reply", before: { entityType: "fabric_row" } };
+  const token = { grantId: "grant", portalUserId: "owner", scope: "portal:read portal:write",
+    revokedAt: null, rotatedAt: null, refreshExpiresAt: new Date(now.getTime()+60000) };
+  assert.equal(approvalAuthorityMatches([allowed], [token], change, "owner", now), true);
+  assert.equal(approvalAuthorityMatches([user], [token], change, "owner", now), false);
 });

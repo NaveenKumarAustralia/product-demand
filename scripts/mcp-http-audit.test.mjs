@@ -728,7 +728,17 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.deepEqual(thread.structuredContent.messages.map(m => m.id).sort((a,b) => a-b), originals.map(m => m.id));
     assert.deepEqual(await allMessages(), originals, "reading thread must not mark messages read");
     const replyBody = "Fictional follow-up";
-    const reply = await call("preview_staff_thread_reply", { parent_message_id: originals[0].id, message: replyBody }, bearer);
+    const fabricReplyInput = { parent_message_id: originals[0].id, message: replyBody };
+    const replyGrant = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeThread.map(u=>u.id==="ci-admin"?{...u,role:"admin",pageAccess}:u)}});
+    await replyGrant({reorder:true});
+    const pendingBeforeReply = await db.mcpPendingChange.count();
+    const deniedReply = await call("preview_staff_thread_reply",fabricReplyInput,bearer);
+    assert.equal(deniedReply.isError,true);
+    assert.doesNotMatch(JSON.stringify(deniedReply),/Competing fictional preview/);
+    assert.equal(await db.mcpPendingChange.count(),pendingBeforeReply);
+    assert.deepEqual(await allMessages(),originals);
+    await replyGrant({fabric:true});
+    const reply = await call("preview_staff_thread_reply",fabricReplyInput,bearer);
     assert.equal(reply.isError, false);
     assert.deepEqual(reply.structuredContent.preview.recipients.map(u => u.id).sort(), exactIds);
     assert.deepEqual(await allMessages(), originals, "reply preview must not notify");
@@ -746,6 +756,13 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     try {
       process.env.MCP_PUBLIC_URL=humanOrigin;
       process.env.MCP_HUMAN_APPROVAL_SECRET=randomBytes(32).toString("base64url");
+      await replyGrant({reorder:true});
+      assert.ok(!(await call("list_pending_changes",{},bearer)).structuredContent.pending.some(r=>r.change_id===replyArgs.change_id));
+      const deniedReview=await replyHuman({decision:"review",...credentials});
+      assert.equal(deniedReview.status,403);
+      assert.doesNotMatch(await deniedReview.text(),/Fictional follow-up|Competing fictional preview/);
+      assert.equal(await db.mcpHumanApproval.findUnique({where:{changeId:replyArgs.change_id}}),null);
+      await replyGrant({fabric:true});
       const reviewed=await replyHuman({decision:"review",...credentials});
       assert.equal(reviewed.status,200);
       const html=await reviewed.text();
@@ -779,11 +796,23 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       if(oldPublicUrl===undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL=oldPublicUrl;
       if(oldApprovalSecret===undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET=oldApprovalSecret;
     }
+    const approvedBeforeRevocation=await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:replyArgs.change_id}});
+    await replyGrant({});
+    assert.equal((await call("confirm_change",replyArgs,bearer)).isError,true);
+    assert.deepEqual(await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:replyArgs.change_id}}),approvedBeforeRevocation);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:replyArgs.change_id}})).status,"pending");
+    assert.deepEqual(await allMessages(),originals);
+    await replyGrant({fabric:true});
     const appliedReply=await call("confirm_change",replyArgs,bearer);
     assert.equal(appliedReply.structuredContent.status,"applied");
     assert.ok((await db.mcpHumanApproval.findUniqueOrThrow({where:{changeId:replyArgs.change_id}})).consumedAt);
     assert.equal(await db.mcpAuditLog.count({where:{changeId:replyArgs.change_id,outcome:"applied",kind:"staff_reply"}}),1);
     assert.equal((await call("confirm_change", replyArgs, bearer)).structuredContent.status, "already_applied");
+    await replyGrant({});
+    const deniedReplay=await call("confirm_change",replyArgs,bearer);
+    assert.equal(deniedReplay.isError,true);
+    assert.doesNotMatch(JSON.stringify(deniedReplay),/Fictional follow-up/);
+    await db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeThread}});
     const finalMessages = await allMessages();
     assert.equal(finalMessages.length, 4);
     assert.deepEqual(finalMessages.slice(0, 2), originals, "existing copies preserved");

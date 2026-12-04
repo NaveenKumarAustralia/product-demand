@@ -208,7 +208,7 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
 
     // Record helper: synthetic authenticated identity only, not HTTP consent.
     const ownerId = "ci-record-owner", grantId = "ci-record-grant";
-    const owner = { id: ownerId, name: "CI owner", role: "admin", active: true };
+    const owner = { id: ownerId, name: "CI owner", role: "admin", active: true, pageAccess: { fabric: true } };
     await db.portalSetting.update({ where: { key: staffKey }, data: { value: [...staff, owner] } });
     const token = await db.mcpOAuthToken.create({ data: {
       grantId, clientId: "ci-client", portalUserId: ownerId, scope: "portal:read portal:write",

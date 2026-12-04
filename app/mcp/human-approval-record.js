@@ -1,4 +1,5 @@
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
+import { normalizePortalAuthUsers, canReadPortalPage } from "./portal-session.server.mjs";
 
 // Candidate human approval route uses this helper; not deployed to production.
 // The caller MUST separately authenticate and reauthenticate the human,
@@ -17,6 +18,13 @@ export function staffReplyScopeAllowed(users, portalUserId, entityType) {
   const matches = users.filter(u => u && typeof u === "object" && String(u.id ?? "") === portalUserId);
   if (matches.length !== 1 || !["admin", "superadmin"].includes(matches[0].role) ||
       !(matches[0].active === true || matches[0].active === undefined)) return false;
+  // Fabric replies disclose the parent and participant list just like reads.
+  // Reuse the same current page grant for preview, human review, confirmation
+  // and stored reply disclosure. A revoked grant must not survive in a token.
+  if (entityType === "fabric_row") {
+    const actor = normalizePortalAuthUsers(users).find(u => u.id === portalUserId);
+    return !!actor?.admin && canReadPortalPage(actor, "fabric");
+  }
   return !COLLECTION_HUB_TYPES.has(entityType) || matches[0].role === "superadmin";
 }
 
