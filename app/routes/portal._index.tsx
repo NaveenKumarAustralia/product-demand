@@ -903,7 +903,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         { value: "on_stitching", label: "On Stitching", bg: "#fef9c3", color: "#854d0e" },
         { value: "on_finishing", label: "On Finishing", bg: "#e0e7ff", color: "#3730a3" },
         { value: "on_checking", label: "On Checking", bg: "#fce7f3", color: "#9d174d" },
-        { value: "on_ironing", label: "On Ironing", bg: "#e2e8f0", color: "#334155" },
+        { value: "on_ironing", label: "On Ironing & Folding", bg: "#e2e8f0", color: "#334155" },
         { value: "on_packing", label: "On Packing", bg: "#ccfbf1", color: "#115e59" },
       ];
       const withStages = <T extends { value: string }>(list: T[]): T[] => {
@@ -933,6 +933,22 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   } catch (e) {
     console.warn("[factory stage chips] skipped:", e);
+  }
+  // If the stage chips were added before the rename, "On Ironing" becomes
+  // "On Ironing & Folding" (label only, same chip) on both pages.
+  if (restockSettings.statusOptions.some((o) => o.value === "on_ironing" && o.label === "On Ironing")) {
+    try {
+      const relabeled = restockSettings.statusOptions.map((o) => (o.value === "on_ironing" && o.label === "On Ironing" ? { ...o, label: "On Ironing & Folding" } : o));
+      const rRaw = restockSettingsSetting?.value;
+      const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+      const rNext = { ...rBase, statusOptions: relabeled };
+      await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: rNext as object }, update: { value: rNext as object } });
+      restockSettings.statusOptions = relabeled;
+      await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, relabeled);
+      collectionSettings.statusOptions = collectionSettings.statusOptions.map((o) => (o.value === "on_ironing" ? { ...o, label: "On Ironing & Folding" } : o));
+    } catch (e) {
+      console.warn("[ironing relabel] skipped:", e);
+    }
   }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
