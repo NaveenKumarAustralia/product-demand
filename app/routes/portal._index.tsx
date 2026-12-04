@@ -28878,33 +28878,16 @@ function CombinedFabricStockPanel({
   const pinAssignments = useMemo(() => computeFabricPinAssignments(productInfo), [productInfo]);
   // Pending on-order products per fabric (reserved meters + item list), fetched
   // once — powers the "N on order" click-through badge on each row.
-  const [pendingStatus, setPendingStatus] = useState<"loading" | "ready" | "unavailable">("loading");
-  const [pendingByKey, setPendingByKey] = useState<Record<string, FabricPendingInfo>>({});
-  const [pendingRetry, setPendingRetry] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    setPendingStatus("loading");
-    setPendingByKey({});
-    fetch("/api/reorder-fabric?pending=1", { signal: controller.signal, cache: "no-store" })
-      .then(async (response) => {
-        if (!response.ok) throw new Error("Fabric reservations unavailable");
-        const data = await response.json();
-        if (data?.ok !== true || !data.byKey || typeof data.byKey !== "object" || Array.isArray(data.byKey)) {
-          throw new Error("Invalid fabric reservations response");
-        }
-        if (!controller.signal.aborted) {
-          setPendingByKey(data.byKey);
-          setPendingStatus("ready");
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setPendingByKey({});
-          setPendingStatus("unavailable");
-        }
-      });
-    return () => controller.abort();
-  }, [pendingRetry]);
+  // Keep Remix fetcher revalidation after staff edits; never treat a failed
+  // or still-loading reservation response as a confirmed empty reservation map.
+  const pendingFetcher = useFetcher<{ ok?: boolean; byKey?: Record<string, FabricPendingInfo> }>();
+  useEffect(() => { pendingFetcher.load("/api/reorder-fabric?pending=1"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  const pendingData = pendingFetcher.data;
+  const pendingValid = pendingData?.ok === true && !!pendingData.byKey &&
+    typeof pendingData.byKey === "object" && !Array.isArray(pendingData.byKey);
+  const pendingStatus = pendingFetcher.state !== "idle" || !pendingData
+    ? "loading" : pendingValid ? "ready" : "unavailable";
+  const pendingByKey = pendingStatus === "ready" ? pendingData?.byKey ?? {} : {};
 
   const totalInStock = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.inStock?.value), 0);
   const totalOnOrder = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.onOrder?.value), 0);
@@ -28920,7 +28903,7 @@ function CombinedFabricStockPanel({
       {pendingStatus === "unavailable" && (
         <div role="alert" style={{ padding: "8px 12px", fontSize: 13, color: "#92400e", background: "#fffbeb" }}>
           Fabric reservations are unavailable. Missing reservation badges do not mean zero reserved metres. Verify before committing fabric.{" "}
-          <button type="button" onClick={() => { setPendingStatus("loading"); setPendingRetry((n) => n + 1); }}>Retry</button>
+          <button type="button" onClick={() => pendingFetcher.load("/api/reorder-fabric?pending=1")}>Retry</button>
         </div>
       )}
       <div style={s.fabricToolbar}>
