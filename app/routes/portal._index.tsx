@@ -226,7 +226,7 @@ type FactoryStaffResult = { staff: FactoryStaffMember[]; error: string | null };
 // how many pieces to cut and when. One settings map, no schema change.
 // returnedAt: the whole batch came back ("jama"). A batch only counts as
 // returned when ALL its pieces are back, so it's one tick per batch.
-type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string };
+type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string; productTitle?: string };
 // Factory flow, in order. Pieces marked "<Stage> Done" at one stage become
 // what the next stage can give out.
 const FACTORY_STAGES = ["cutting", "stitching", "finishing", "checking", "ironing", "packing"] as const;
@@ -4003,7 +4003,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     for (const [size, raw] of Object.entries(sizes)) {
       const qty = Math.floor(Number(raw));
       if (!size || !(qty > 0)) continue;
-      byOrder[size] = [...(byOrder[size] ?? []), { id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at, by: currentUser.name }];
+      byOrder[size] = [...(byOrder[size] ?? []), { id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at, by: currentUser.name, productTitle: String(form.get("productTitle") ?? "") || undefined }];
     }
     map[orderKey] = byOrder;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
@@ -4025,7 +4025,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const name = String(form.get("name") ?? "").trim();
       const staffId = Number(form.get("staffId")) || 0;
       if (!name || !Number.isFinite(qty) || qty <= 0) return Response.json({ ok: false, error: "Pick a master and a quantity" }, { status: 400 });
-      list.push({ id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at: new Date().toISOString(), by: currentUser.name });
+      list.push({ id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at: new Date().toISOString(), by: currentUser.name, productTitle: String(form.get("productTitle") ?? "") || undefined });
     } else if (intent === "factory_cut_return") {
       // Tick / un-tick "jama": the whole batch is back.
       const id = String(form.get("id") ?? "");
@@ -37422,9 +37422,135 @@ function FactoryStatCard({ label, value, sub, accent }: { label: string; value: 
 
 // Staff page inside Factory Operations: two tabs, read from Aisling Equation.
 // Later each person will open their own work-speed view.
-function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
+// Every hand-over one person got, across all stages, with the order title.
+type FactoryWorkRow = FactoryCutEntry & { stage: FactoryStage; orderKey: string; size: string; title: string };
+function factoryWorkFor(m: FactoryStaffMember, stages: Record<FactoryStage, FactoryCutMap>, orders: FactoryOpsOrder[]): FactoryWorkRow[] {
+  const titles = new Map(orders.map((o) => [o.key, o.productTitle]));
+  const out: FactoryWorkRow[] = [];
+  for (const st of FACTORY_STAGES) {
+    for (const [orderKey, bySize] of Object.entries(stages[st] ?? {})) {
+      for (const [size, list] of Object.entries(bySize)) {
+        for (const e of list) {
+          if (e.staffId ? e.staffId !== m.id : e.name !== m.full_name) continue;
+          out.push({ ...e, stage: st, orderKey, size, title: e.productTitle || titles.get(orderKey) || orderKey });
+        }
+      }
+    }
+  }
+  return out.sort((a, b) => b.at.localeCompare(a.at));
+}
+const factoryMonthOf = (iso: string) => iso.slice(0, 7);
+const factoryDays = (from: string, to: string) => Math.max(0, Math.round((new Date(to).getTime() - new Date(from).getTime()) / 86400000));
+
+function FactoryPersonReport({ member, stages, mistakes, orders, onBack }: {
+  member: FactoryStaffMember; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; onBack: () => void;
+}) {
+  const work = factoryWorkFor(member, stages, orders);
+  const myMistakes = mistakes.filter((x) => (x.staffId ? x.staffId === member.id : x.name === member.full_name)).sort((a, b) => b.at.localeCompare(a.at));
+  const thisMonth = new Date().toISOString().slice(0, 7);
+  const months = Array.from(new Set([thisMonth, ...work.map((w) => factoryMonthOf(w.at)), ...myMistakes.map((x) => factoryMonthOf(x.at))])).sort().reverse();
+  const [month, setMonth] = useState(thisMonth);
+  const rows = work.filter((w) => factoryMonthOf(w.at) === month);
+  const mis = myMistakes.filter((x) => factoryMonthOf(x.at) === month);
+  const given = rows.reduce((a, w) => a + w.qty, 0);
+  const doneRows = rows.filter((w) => w.returnedAt);
+  const done = doneRows.reduce((a, w) => a + w.qty, 0);
+  const avgDays = doneRows.length ? doneRows.reduce((a, w) => a + factoryDays(w.at, w.returnedAt!), 0) / doneRows.length : null;
+  const misPcs = mis.reduce((a, x) => a + x.qty, 0);
+  const activeDays = new Set(rows.flatMap((w) => [w.at.slice(0, 10), ...(w.returnedAt ? [w.returnedAt.slice(0, 10)] : [])])).size;
+  const fmt = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  const monthLabel = (ym: string) => new Date(`${ym}-01T00:00:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const tile = (label: string, value: string, color = "#111827") => (
+    <div style={{ flex: "1 1 120px", border: "1px solid #e5e7eb", borderRadius: 10, padding: "10px 12px", background: "#fff" }}>
+      <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase" }}>{label}</div>
+      <div style={{ fontSize: 24, fontWeight: 800, color }}>{value}</div>
+    </div>
+  );
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+        <button type="button" onClick={onBack} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>← All staff</button>
+        <div>
+          <div style={{ fontSize: 20, fontWeight: 800, color: "#111827" }}>{member.full_name}</div>
+          <div style={{ fontSize: 13, color: "#6b7280" }}>{[member.employee_type || "Fixed Staff", member.position, member.department].filter(Boolean).join(" · ")}</div>
+        </div>
+        <select value={month} onChange={(e) => setMonth(e.currentTarget.value)} style={{ marginLeft: "auto", border: "1px solid #cbd5e1", borderRadius: 8, padding: "7px 10px", fontSize: 14, fontWeight: 700 }}>
+          {months.map((ym) => <option key={ym} value={ym}>{monthLabel(ym)}</option>)}
+        </select>
+      </div>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+        {tile("Pieces given", String(given))}
+        {tile("Pieces done", String(done), "#166534")}
+        {tile("Still with them", String(given - done), given - done ? "#b45309" : "#111827")}
+        {tile("Avg days per batch", avgDays == null ? "—" : avgDays.toFixed(1))}
+        {tile("Days worked", String(activeDays))}
+        {tile("Mistakes", misPcs ? `${misPcs} pcs${done ? ` · ${((misPcs / done) * 100).toFixed(1)}%` : ""}` : "0", misPcs ? "#b91c1c" : "#111827")}
+      </div>
+      <div style={fo.sectionTitle}>Work in {monthLabel(month)}</div>
+      {rows.length === 0 ? (
+        <div style={fo.empty}>No work recorded for {member.full_name} in {monthLabel(month)}.</div>
+      ) : (
+        <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 420px - var(--portal-bottom-gap, 0px))", minHeight: 200, overflowX: "scroll", overflowY: "auto", border: "1px solid #cbd5e1", marginBottom: 16 }}>
+          <table style={fo.gtable}>
+            <thead>
+              <tr>
+                <th style={fo.gth}>Given on</th>
+                <th style={fo.gth}>Stage</th>
+                <th style={{ ...fo.gth, minWidth: 220 }}>Product</th>
+                <th style={fo.gth}>Size</th>
+                <th style={fo.gth}>Pieces</th>
+                <th style={fo.gth}>Done on</th>
+                <th style={fo.gth}>Days</th>
+                <th style={fo.gth}>Mistakes</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((w) => {
+                const m = myMistakes.filter((x) => x.orderKey === w.orderKey && x.size === w.size && x.respStage === w.stage).reduce((a, x) => a + x.qty, 0);
+                return (
+                  <tr key={w.id}>
+                    <td style={{ ...fo.gtd, whiteSpace: "nowrap" }}>{fmt(w.at)}</td>
+                    <td style={fo.gtd}>{FACTORY_STAGE_META[w.stage].icon} {FACTORY_STAGE_META[w.stage].label}</td>
+                    <td style={{ ...fo.gtd, fontWeight: 700 }}>{w.title}</td>
+                    <td style={{ ...fo.gtd, textAlign: "center" }}>{w.size}</td>
+                    <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800 }}>{w.qty}</td>
+                    <td style={{ ...fo.gtd, whiteSpace: "nowrap", color: w.returnedAt ? "#166534" : "#b45309", fontWeight: 700 }}>{w.returnedAt ? fmt(w.returnedAt) : "Still with them"}</td>
+                    <td style={{ ...fo.gtd, textAlign: "center" }}>{w.returnedAt ? factoryDays(w.at, w.returnedAt) : factoryDays(w.at, new Date().toISOString())}{w.returnedAt ? "" : "…"}</td>
+                    <td style={{ ...fo.gtd, textAlign: "center", color: m ? "#b91c1c" : "#cbd5e1", fontWeight: 800 }}>{m ? `⚠ ${m}` : "—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {mis.length > 0 && (
+        <>
+          <div style={fo.sectionTitle}>Mistakes in {monthLabel(month)}</div>
+          <div style={{ border: "1px solid #fecaca", borderRadius: 10, background: "#fffafa", padding: "4px 12px" }}>
+            {mis.map((x) => (
+              <div key={x.id} style={{ display: "flex", gap: 10, padding: "7px 0", borderTop: "1px solid #fee2e2", fontSize: 14, flexWrap: "wrap" }}>
+                <span style={{ color: "#6b7280", minWidth: 60 }}>{fmt(x.at)}</span>
+                <span style={{ fontWeight: 800, color: "#b91c1c" }}>{x.qty} pcs</span>
+                <span style={{ fontWeight: 700 }}>{x.kind}</span>
+                <span style={{ flex: 1 }}>{x.productTitle} · {x.size}{x.note ? ` — ${x.note}` : ""}</span>
+                <span style={{ fontSize: 12, color: "#6b7280" }}>found at {FACTORY_STAGE_META[x.caughtAt].label} by {x.by}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function FactoryStaffPage({ result, stages, mistakes, orders }: { result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[] }) {
   const [group, setGroup] = useState<"fixed" | "tailors">("fixed");
   const [showInactive, setShowInactive] = useState(false);
+  const [openId, setOpenId] = useState<number | null>(null);
+  const thisMonth = new Date().toISOString().slice(0, 7);
+  const opened = openId != null ? result.staff.find((m) => m.id === openId) : undefined;
+  if (opened) return <FactoryPersonReport member={opened} stages={stages} mistakes={mistakes} orders={orders} onBack={() => setOpenId(null)} />;
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
   const visible = result.staff.filter((m) => showInactive || (m.status || "Active") === "Active");
   const fixed = visible.filter((m) => !isContractor(m)).sort((a, b) => a.full_name.localeCompare(b.full_name));
@@ -37444,7 +37570,7 @@ function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
           <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.currentTarget.checked)} /> Show inactive
         </label>
       </div>
-      <p style={fo.sectionNote}>From Aisling Equation &middot; add or change people there and refresh this page.</p>
+      <p style={fo.sectionNote}>From Aisling Equation &middot; add or change people there and refresh this page. Click a name to see their work report.</p>
       {result.error ? (
         <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
       ) : members.length === 0 ? (
@@ -37459,18 +37585,27 @@ function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
                 <th style={{ ...fo.gth, minWidth: 140 }}>Department</th>
                 <th style={fo.gth}>Type</th>
                 <th style={fo.gth}>Status</th>
+                <th style={fo.gth}>Pieces this month</th>
+                <th style={fo.gth}>Mistakes this month</th>
               </tr>
             </thead>
             <tbody>
-              {members.map((m) => (
-                <tr key={m.id}>
-                  <td style={{ ...fo.gtd, fontWeight: 700, fontSize: 15 }}>{m.full_name}</td>
+              {members.map((m) => {
+                const w = factoryWorkFor(m, stages, orders).filter((x) => factoryMonthOf(x.at) === thisMonth);
+                const pcs = w.reduce((a, x) => a + x.qty, 0);
+                const mis = mistakes.filter((x) => (x.staffId ? x.staffId === m.id : x.name === m.full_name) && factoryMonthOf(x.at) === thisMonth).reduce((a, x) => a + x.qty, 0);
+                return (
+                <tr key={m.id} onClick={() => setOpenId(m.id)} style={{ cursor: "pointer" }} title="Open work report">
+                  <td style={{ ...fo.gtd, fontWeight: 700, fontSize: 15, color: "#0f766e" }}>{m.full_name}</td>
                   <td style={{ ...fo.gtd, color: m.position ? "#111827" : "#cbd5e1" }}>{m.position || "—"}</td>
                   <td style={{ ...fo.gtd, color: m.department ? "#111827" : "#cbd5e1" }}>{m.department || "—"}</td>
                   <td style={fo.gtd}>{m.employee_type || "Fixed Staff"}</td>
                   <td style={{ ...fo.gtd, color: (m.status || "Active") === "Active" ? "#166534" : "#9ca3af", fontWeight: 700 }}>{m.status || "Active"}</td>
+                  <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800, color: pcs ? "#111827" : "#cbd5e1" }}>{pcs || "—"}</td>
+                  <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800, color: mis ? "#b91c1c" : "#cbd5e1" }}>{mis ? `⚠ ${mis}` : "—"}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -37613,13 +37748,13 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
     if (!chosen) return;
     if (wholeOrder) {
       if (!Object.keys(leftBySize).length) return;
-      submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(leftBySize) });
+      submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, productTitle: order.productTitle, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(leftBySize) });
       setStaffId("");
       return;
     }
     const n = Math.floor(Number(qty));
     if (!(n > 0)) return;
-    submitPortalCell(fetcher, { intent: "factory_cut_assign", stage, orderKey: order.key, size, staffId: chosen.id, name: chosen.full_name, qty: n });
+    submitPortalCell(fetcher, { intent: "factory_cut_assign", stage, orderKey: order.key, productTitle: order.productTitle, size, staffId: chosen.id, name: chosen.full_name, qty: n });
     setStaffId("");
   };
   if (typeof document === "undefined") return null;
@@ -38015,7 +38150,7 @@ function FactoryOperationsPanel({
           <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
-        <FactoryStaffPage result={data.staff} />
+        <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} />
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
