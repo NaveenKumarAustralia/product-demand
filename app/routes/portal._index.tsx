@@ -264,15 +264,15 @@ async function loadFactoryMistakes(): Promise<FactoryMistake[]> {
   const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_MISTAKES_KEY }, select: { value: true } }).catch(() => null);
   return Array.isArray(row?.value) ? (row!.value as unknown as FactoryMistake[]) : [];
 }
-// Daily work that isn't pieces: "Fabric shifting, 2 hrs". Task list is editable.
+// Daily EXTRA work that isn't piece work (piece work is given out by the head
+// on the stage tabs): "Fabric shifting, 2 hrs". Task list is editable.
 type FactoryWorkLog = { id: string; staffId: number; name: string; date: string; task: string; hours: number; note?: string; at: string; by: string };
 const FACTORY_LOG_KEY = "factory-worklog-v1";
 const FACTORY_TASKS_KEY = "factory-task-list-v1";
 // Personal phone links (/daily/<token>) so staff log their own day.
 const FACTORY_LINKS_KEY = "factory-staff-links-v1";
 const FACTORY_DEFAULT_TASKS = [
-  "Fabric shifting / stacking", "Fabric checking", "Layering", "Cutting", "Stitching", "Alteration / repair",
-  "Thread cutting", "Kaj / Button", "Ironing & Folding", "Checking", "Packing", "Sampling",
+  "Fabric shifting / stacking", "Fabric checking", "Alteration / repair", "Sampling",
   "Ordering trims (zips, buttons, labels)", "Production Portal entries", "Stock count", "Loading / unloading",
   "Machine maintenance", "Cleaning", "Supervision", "Other",
 ];
@@ -38585,7 +38585,7 @@ function FactoryPlanRebuild() {
   const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
   return (
     <p style={fo.sectionNote}>
-      📋 Every night around 9 pm India time the AI looks at sales, stock, trends, sale items, new collections and your ⬆/⬇ pins (with your reasons) and sets tomorrow&rsquo;s order for every stage. Staff see it on their phone link.{" "}
+      📋 Every night around 9 pm India time the AI looks at sales, stock, trends, sale items, new collections and your ⬆/⬇ pins (with your reasons) and sets tomorrow&rsquo;s order for every stage. Heads hand out work from these tabs.{" "}
       <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
         {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
       </button>
