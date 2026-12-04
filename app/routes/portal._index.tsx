@@ -206,6 +206,11 @@ type FactoryOpsOrder = {
   fabricName: string | null;
   // Fabric swatch photo (the FABRIC column on a collection row).
   fabricImageUrl: string | null;
+  // One per size, shown one per line like the restock page.
+  skus: string[];
+  barcodes: string[];
+  // Same label list the restock / collection "Print barcodes" popup uses.
+  printItems: BarcodeItem[];
   bySize: Record<string, number>;
   total: number;
 };
@@ -242,14 +247,14 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       id: true, productId: true, productTitle: true, productImageUrl: true,
       supplier: true, supplierStatus: true, priority: true, destination: true,
       productionDate: true, eta: true, fabricName: true,
-      lines: { select: { variantTitle: true, qtyOrdered: true } },
+      lines: { select: { variantTitle: true, qtyOrdered: true, sku: true, barcode: true } },
     },
     orderBy: { updatedAt: "desc" },
   }).catch(() => [] as Array<{
     id: number; productId: string; productTitle: string; productImageUrl: string | null;
     supplier: string; supplierStatus: string; priority: string | null; destination: string | null;
     productionDate: Date | null; eta: Date | null; fabricName: string | null;
-    lines: Array<{ variantTitle: string; qtyOrdered: number }>;
+    lines: Array<{ variantTitle: string; qtyOrdered: number; sku: string | null; barcode: string | null }>;
   }>);
   // Same split as the restock pages: JJ orders are made by JJ, not our factory.
   const factoryRows = rows.filter((o: { supplier: string }) => (o.supplier ?? "").trim().toLowerCase() !== "jj");
@@ -279,6 +284,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       eta: o.eta ? o.eta.toISOString() : null,
       fabricName: o.fabricName ?? null,
       fabricImageUrl: null,
+      printItems: (o.lines ?? []).map((l: { variantTitle: string; sku: string | null; barcode: string | null; qtyOrdered: number }) => ({ label: l.variantTitle, sku: l.sku ?? "", barcode: l.barcode ?? "", qty: l.qtyOrdered })),
+      skus: (o.lines ?? []).map((l: { sku: string | null }) => String(l.sku ?? "").trim()).filter(Boolean),
+      barcodes: (o.lines ?? []).map((l: { barcode: string | null }) => String(l.barcode ?? "").trim()).filter(Boolean),
       bySize,
       total,
     };
@@ -331,6 +339,8 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       if (total === 0) return; // no quantities = empty row, leave it out
       const pic = parseMultiImageValue(row.modelPicture ?? "").find((e) => !entryIsVideo(e));
       const image = pic ? (pic.key ? `/portal/collection-image/${pic.key}` : (pic.thumb || null)) : null;
+      // Per-size SKU / barcode, worked out the same way as the collection page.
+      const printItems = collectionRowBarcodeItems(row);
       const fab = parseMultiImageValue(row.fabric ?? "").find((e) => !entryIsVideo(e));
       const fabricImage = fab ? (fab.key ? `/portal/collection-image/${fab.key}` : (fab.thumb || null)) : null;
       const eta = (row.eta ?? "").trim();
@@ -352,6 +362,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
         eta: etaDate && Number.isFinite(etaDate.getTime()) ? etaDate.toISOString() : null,
         fabricName: null,
         fabricImageUrl: fabricImage,
+        printItems,
+        skus: printItems.map((it) => it.sku).filter(Boolean),
+        barcodes: printItems.map((it) => it.barcode).filter(Boolean),
         bySize,
         total,
       });
@@ -37092,7 +37105,9 @@ function FactoryOrderTable({
   shopDomain?: string | null;
   emptyText: string;
 }) {
+  const [printKey, setPrintKey] = useState<string | null>(null);
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
+  const printOrder = printKey ? orders.find((o) => o.key === printKey) : undefined;
   const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
   const priorityOpt = (v: string | null) => (v ? restockSettings.priorityOptions.find((o) => o.value === v) : undefined);
   // One column per size, like the Existing Products Restock page. Only sizes
@@ -37109,6 +37124,15 @@ function FactoryOrderTable({
     // Scrolls inside its own box so the header row can stay frozen on top.
     // overflowX "scroll" keeps the horizontal scrollbar always visible at the
     // bottom of the box (same as the restock / fabric tables).
+    <>
+    {printOrder && (
+      <PrintBarcodesModal
+        title={printOrder.productTitle || "Product"}
+        productId={printOrder.productId || ""}
+        items={printOrder.printItems}
+        onClose={() => setPrintKey(null)}
+      />
+    )}
     <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 260px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
       <table style={fo.gtable}>
         <thead>
@@ -37116,8 +37140,10 @@ function FactoryOrderTable({
             <th style={{ ...fo.gth, width: 104 }}>Picture</th>
             <th style={{ ...fo.gth, width: 104 }}>Fabric</th>
             <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
+            <th style={fo.gth}>SKU</th>
+            <th style={fo.gth}>Barcode</th>
             {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 60, fontSize: 14, color: "#111827" }}>{k}</th>)}
-            <th style={{ ...fo.gth, textAlign: "center", width: 76, fontSize: 14, color: "#111827" }}>Total</th>
+            <th style={{ ...fo.gth, textAlign: "center", width: 96, fontSize: 14, color: "#111827" }}>Total</th>
             <th style={fo.gth}>Priority</th>
             <th style={fo.gth}>Stage</th>
             <th style={fo.gth}>ETA</th>
@@ -37182,10 +37208,23 @@ function FactoryOrderTable({
                     </a>
                   ) : null}
                 </td>
+                <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.skus.length ? "#111827" : "#cbd5e1" }}>{o.skus.length ? o.skus.join("\n") : "—"}</td>
+                <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.barcodes.length ? "#111827" : "#cbd5e1" }}>{o.barcodes.length ? o.barcodes.join("\n") : "—"}</td>
                 {sizeCols.map((k) => (
                   <td key={k} style={qtyStyle}>{o.bySize[k] ? o.bySize[k] : ""}</td>
                 ))}
-                <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc" }}>{o.total}</td>
+                {/* Total — value on top, Print barcodes button pinned to the bottom (same as restock). */}
+                <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc", height: 1, verticalAlign: "top" }}>
+                  <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 64, alignItems: "center", gap: 6 }}>
+                    <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>{o.total}</div>
+                    <button
+                      type="button"
+                      onClick={() => setPrintKey(o.key)}
+                      style={{ marginTop: "auto", width: "100%", background: "#0e7490", color: "#fff", border: "none", borderRadius: 6, padding: "5px 6px", fontSize: 11, fontWeight: 700, cursor: "pointer", lineHeight: 1.2, whiteSpace: "normal" }}
+                      title="Print barcodes for this product"
+                    >🏷️ Print barcodes</button>
+                  </div>
+                </td>
                 <td style={fo.gtd}>
                   {po ? <span style={{ ...fo.chip, background: po.bg, color: po.color }}>{po.label}</span> : <span style={{ color: "#cbd5e1" }}>—</span>}
                 </td>
@@ -37201,6 +37240,7 @@ function FactoryOrderTable({
         </tbody>
       </table>
     </div>
+    </>
   );
 }
 
