@@ -491,8 +491,9 @@ const readTools: ToolDef[] = [
     inputSchema: { type: "object", properties: { product_title: { type: "string", minLength: 2, maxLength: 200 } }, required: ["product_title"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const title = str(args.product_title, "product_title", { required: true, max: 200 })!;
+      const fabric = await readFabric({ title }, ctx.principal.portalUserId);
       const key = title.toLowerCase();
       const rows = await prisma.$queryRaw<Array<{ style: unknown; category: unknown; style_override: unknown; fabric_override: unknown }>>`
         SELECT (sty.style - 'images' - 'image' - 'thumbnail') AS style, cat.category->'name' AS category,
@@ -508,7 +509,6 @@ const readTools: ToolDef[] = [
         ORDER BY (sty.style->>'id' = ps."value"->'titleStyleOverrides'->>${key}) DESC NULLS LAST,
           length(trim(sty.style->>'name')) DESC
         LIMIT 10`;
-      const fabric = await readFabric({ title });
       return { structured: compactForModel({ product_title: title, matching_styles: rows,
         fabric_planner: fabric, warning: "Check exact style match and all component fabrics before committing production." }) };
     },

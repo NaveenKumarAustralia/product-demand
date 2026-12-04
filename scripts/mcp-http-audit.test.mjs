@@ -1104,7 +1104,9 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal((await fabricPicker(query,portalCookie)).status,403);
     }
     const fabricMcp = (product_title) => call("get_fabric_availability", product_title ? {product_title} : {}, bearer);
+    const productInfoMcp = (product_title) => call("get_product_information", {product_title}, bearer);
     assert.equal((await fabricMcp("CI Synthetic")).isError,true,"OAuth admin without reorder grant denied");
+    assert.equal((await productInfoMcp("CI Synthetic")).isError,true,"combined product information requires reorder grant");
     assert.equal((await fabricMcp()).isError,true,"OAuth admin without fabric grant denied");
     const forged = await handle(new Request(origin + "/api/reorder-fabric?pending=1&portalUserId=ci-admin", {headers:{"x-portal-user-id":"ci-admin",authorization:"Bearer "+bearer}}));
     assert.equal(forged.status,401,"public request cannot impersonate internal bridge");
@@ -1127,6 +1129,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal((await fabricPicker("title=CI%20Synthetic",portalCookie)).status,403);
       assert.equal((await fabricMcp()).isError,false);
       assert.equal((await fabricMcp("CI Synthetic")).isError,true,"removed reorder grant applies immediately");
+      assert.equal((await productInfoMcp("CI Synthetic")).isError,true,"removed reorder grant applies to combined product information");
       assert.deepEqual(await readSheet(),fabricBeforePicker);
       assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"}}),ordersBeforePicker);
     } finally {
@@ -1165,6 +1168,10 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       const mcpPicker = await fabricMcp("CI Dress Audit Print");
       assert.equal(mcpPicker.isError,false);
       assert.equal(mcpPicker.structuredContent.all.find(f=>f.key==="ci stock::audit print").available,80);
+      const productInfo = await productInfoMcp("CI Dress Audit Print");
+      assert.equal(productInfo.isError,false);
+      assert.equal(productInfo.structuredContent.matching_styles[0].style.name,"CI Dress");
+      assert.equal(productInfo.structuredContent.fabric_planner.all.find(f=>f.key==="ci stock::audit print").available,80);
       const mcpPending = await fabricMcp();
       assert.equal(mcpPending.isError,false);
       assert.equal(mcpPending.structuredContent.byKey["ci stock::audit print"].reserved,20);
@@ -1187,6 +1194,10 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         assert.equal(failure.isError,true);
         for (const key of ["all","candidates","byKey","consumption"]) assert.equal(key in failure.structuredContent,false);
       }
+      const productInfoFailure = await productInfoMcp("CI Dress Audit Print");
+      assert.equal(productInfoFailure.isError,true);
+      assert.equal("fabric_planner" in productInfoFailure.structuredContent,false);
+      assert.equal("matching_styles" in productInfoFailure.structuredContent,false);
       assert.deepEqual(await db.portalSetting.findMany({orderBy:{key:"asc"}}),beforeFailure);
       assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"}}),beforeFailureOrders);
       await db.portalSetting.update({where:{key:pricingInfoKey},data:{value:reservationInfo}});
