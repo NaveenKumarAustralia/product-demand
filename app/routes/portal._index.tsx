@@ -253,7 +253,21 @@ async function loadFactoryMistakes(): Promise<FactoryMistake[]> {
   const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_MISTAKES_KEY }, select: { value: true } }).catch(() => null);
   return Array.isArray(row?.value) ? (row!.value as unknown as FactoryMistake[]) : [];
 }
-type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[] };
+// Daily work that isn't pieces: "Fabric shifting, 2 hrs". Task list is editable.
+type FactoryWorkLog = { id: string; staffId: number; name: string; date: string; task: string; hours: number; note?: string; at: string; by: string };
+const FACTORY_LOG_KEY = "factory-worklog-v1";
+const FACTORY_TASKS_KEY = "factory-task-list-v1";
+const FACTORY_DEFAULT_TASKS = [
+  "Fabric shifting / stacking", "Fabric checking", "Layering", "Cutting", "Stitching", "Alteration / repair",
+  "Thread cutting", "Kaj / Button", "Ironing & Folding", "Checking", "Packing", "Sampling",
+  "Ordering trims (zips, buttons, labels)", "Production Portal entries", "Stock count", "Loading / unloading",
+  "Machine maintenance", "Cleaning", "Supervision", "Other",
+];
+async function loadFactoryJson<T>(key: string, fallback: T): Promise<T> {
+  const row = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);
+  return (row?.value ?? fallback) as T;
+}
+type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[] };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
 async function fetchAislingStaff(): Promise<FactoryStaffResult> {
@@ -299,6 +313,8 @@ function factoryNormalizeSize(raw: string): string {
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
+  const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
+  const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
   const stagesPromise = Promise.all(FACTORY_STAGES.map((st) => loadFactoryCutting(st)))
     .then((maps) => Object.fromEntries(FACTORY_STAGES.map((st, i) => [st, maps[i]])) as Record<FactoryStage, FactoryCutMap>);
   const rows = await prisma.supplierOrder.findMany({
@@ -431,7 +447,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -3955,6 +3971,37 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       orderId, entityType, entityKey, field,
       fromName: currentUser.name, productTitle: scopeName, body, createdAt,
     } })));
+    return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_log_add" || intent === "factory_log_remove" || intent === "factory_tasks_save") {
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (intent === "factory_tasks_save") {
+      const tasks = String(form.get("tasks") ?? "").split("\n").map((t) => t.trim()).filter(Boolean);
+      if (!tasks.length) return Response.json({ ok: false, error: "The list can't be empty" }, { status: 400 });
+      const uniq = Array.from(new Set(tasks)).slice(0, 100);
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_TASKS_KEY }, create: { key: FACTORY_TASKS_KEY, value: uniq }, update: { value: uniq } });
+      return jsonResponse({ ok: true });
+    }
+    const logs = await loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []);
+    const list = Array.isArray(logs) ? [...logs] : [];
+    if (intent === "factory_log_add") {
+      const task = String(form.get("task") ?? "").trim();
+      const name = String(form.get("name") ?? "").trim();
+      const date = String(form.get("date") ?? "").slice(0, 10);
+      const hours = Math.round(Number(form.get("hours")) * 4) / 4;
+      if (!task || !name || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !(hours > 0 && hours <= 24)) return Response.json({ ok: false, error: "Pick a date, a task and the hours" }, { status: 400 });
+      list.push({
+        id: `log_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+        staffId: Number(form.get("staffId")) || 0, name, date, task, hours,
+        note: String(form.get("note") ?? "").trim() || undefined, at: new Date().toISOString(), by: currentUser.name,
+      });
+    } else {
+      const id = String(form.get("id") ?? "");
+      const i = list.findIndex((l) => l.id === id);
+      if (i >= 0) list.splice(i, 1);
+    }
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_LOG_KEY }, create: { key: FACTORY_LOG_KEY, value: list as unknown as object }, update: { value: list as unknown as object } });
     return jsonResponse({ ok: true });
   }
 
@@ -37442,13 +37489,100 @@ function factoryWorkFor(m: FactoryStaffMember, stages: Record<FactoryStage, Fact
 const factoryMonthOf = (iso: string) => iso.slice(0, 7);
 const factoryDays = (from: string, to: string) => Math.max(0, Math.round((new Date(to).getTime() - new Date(from).getTime()) / 86400000));
 
-function FactoryPersonReport({ member, stages, mistakes, orders, onBack }: {
-  member: FactoryStaffMember; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; onBack: () => void;
+// "Daily work" in a person's report: what they did today and for how long.
+function FactoryDailyWork({ member, month, logs, tasks }: { member: FactoryStaffMember; month: string; logs: FactoryWorkLog[]; tasks: string[] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const busy = fetcher.state !== "idle";
+  const today = new Date().toISOString().slice(0, 10);
+  const [date, setDate] = useState(today);
+  const [task, setTask] = useState(tasks[0] ?? "");
+  const [hours, setHours] = useState("1");
+  const [note, setNote] = useState("");
+  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setNote(""); setHours("1"); } }, [fetcher.state, fetcher.data]);
+  const mine = logs.filter((l) => (l.staffId ? l.staffId === member.id : l.name === member.full_name) && l.date.slice(0, 7) === month)
+    .sort((a, b) => b.date.localeCompare(a.date) || b.at.localeCompare(a.at));
+  const totalHrs = mine.reduce((a, l) => a + l.hours, 0);
+  const byTask = new Map<string, number>();
+  for (const l of mine) byTask.set(l.task, (byTask.get(l.task) ?? 0) + l.hours);
+  const byDay = new Map<string, FactoryWorkLog[]>();
+  for (const l of mine) byDay.set(l.date, [...(byDay.get(l.date) ?? []), l]);
+  const box: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 8, padding: "7px 9px", fontSize: 14 };
+  const add = () => {
+    const h = Number(hours);
+    if (!task || !(h > 0)) return;
+    submitPortalCell(fetcher, { intent: "factory_log_add", staffId: member.id, name: member.full_name, date, task, hours: h, note });
+  };
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={fo.sectionTitle}>Daily work {totalHrs ? <span style={{ fontSize: 13, color: "#6b7280", fontWeight: 600 }}>· {totalHrs} hrs this month</span> : null}</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", border: "1px solid #e5e7eb", borderRadius: 10, padding: 10, background: "#f8fafc", marginBottom: 10 }}>
+        <input type="date" value={date} max={today} onChange={(e) => setDate(e.currentTarget.value)} style={box} />
+        <select value={task} onChange={(e) => setTask(e.currentTarget.value)} style={{ ...box, minWidth: 200 }}>
+          {tasks.map((t) => <option key={t} value={t}>{t}</option>)}
+        </select>
+        <input type="number" min={0.25} max={24} step={0.25} value={hours} onChange={(e) => setHours(e.currentTarget.value)} style={{ ...box, width: 70 }} aria-label="Hours" />
+        <span style={{ fontSize: 13, color: "#6b7280" }}>hrs</span>
+        <input type="text" value={note} onChange={(e) => setNote(e.currentTarget.value)} placeholder="Note (optional)" style={{ ...box, flex: 1, minWidth: 160 }} />
+        <button type="button" onClick={add} disabled={busy} style={{ border: "none", background: "#0d9488", color: "#fff", borderRadius: 8, padding: "8px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>{busy ? "Saving…" : "+ Add"}</button>
+        {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
+      </div>
+      {byTask.size > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+          {Array.from(byTask.entries()).sort((a, b) => b[1] - a[1]).map(([t, h]) => (
+            <span key={t} style={{ background: "#ecfeff", color: "#0e7490", borderRadius: 999, padding: "3px 10px", fontSize: 12.5, fontWeight: 700 }}>{t} · {h} hrs</span>
+          ))}
+        </div>
+      )}
+      {mine.length === 0 ? (
+        <div style={{ ...fo.empty, padding: 14 }}>No daily work written for this month yet.</div>
+      ) : (
+        <div style={{ border: "1px solid #e5e7eb", borderRadius: 10, padding: "2px 12px", background: "#fff" }}>
+          {Array.from(byDay.entries()).map(([d, list]) => (
+            <div key={d} style={{ padding: "8px 0", borderTop: "1px solid #f1f5f9" }}>
+              <div style={{ fontSize: 12, fontWeight: 800, color: "#374151", marginBottom: 4 }}>
+                {new Date(`${d}T00:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })} · {list.reduce((a, l) => a + l.hours, 0)} hrs
+              </div>
+              {list.map((l) => (
+                <div key={l.id} style={{ display: "flex", gap: 10, alignItems: "center", fontSize: 14, padding: "2px 0" }}>
+                  <span style={{ fontWeight: 700, minWidth: 50 }}>{l.hours} hrs</span>
+                  <span style={{ flex: 1 }}>{l.task}{l.note ? <span style={{ color: "#6b7280" }}> — {l.note}</span> : null}</span>
+                  <span style={{ fontSize: 11, color: "#9ca3af" }}>by {l.by}</span>
+                  <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_log_remove", id: l.id })} title="Remove" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FactoryTaskListEditor({ tasks, onClose }: { tasks: string[]; onClose: () => void }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [text, setText] = useState(tasks.join("\n"));
+  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) onClose(); }, [fetcher.state, fetcher.data, onClose]);
+  return (
+    <div style={{ border: "1px solid #e5e7eb", borderRadius: 10, padding: 12, background: "#f8fafc", marginBottom: 12 }}>
+      <div style={{ fontSize: 13, fontWeight: 700, color: "#374151", marginBottom: 6 }}>Work list (one task per line). Add, remove or rename anything.</div>
+      <textarea value={text} onChange={(e) => setText(e.currentTarget.value)} rows={12} style={{ width: "100%", border: "1px solid #cbd5e1", borderRadius: 8, padding: 8, fontSize: 14, fontFamily: "inherit" }} />
+      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 8 }}>
+        {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12, marginRight: "auto" }}>{fetcher.data.error}</span> : null}
+        <button type="button" onClick={onClose} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "6px 14px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
+        <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_tasks_save", tasks: text })} style={{ border: "none", background: "#0d9488", color: "#fff", borderRadius: 6, padding: "6px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Save list</button>
+      </div>
+    </div>
+  );
+}
+
+function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, onBack }: {
+  member: FactoryStaffMember; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[];
+  logs: FactoryWorkLog[]; tasks: string[]; onBack: () => void;
 }) {
   const work = factoryWorkFor(member, stages, orders);
   const myMistakes = mistakes.filter((x) => (x.staffId ? x.staffId === member.id : x.name === member.full_name)).sort((a, b) => b.at.localeCompare(a.at));
   const thisMonth = new Date().toISOString().slice(0, 7);
-  const months = Array.from(new Set([thisMonth, ...work.map((w) => factoryMonthOf(w.at)), ...myMistakes.map((x) => factoryMonthOf(x.at))])).sort().reverse();
+  const months = Array.from(new Set([thisMonth, ...work.map((w) => factoryMonthOf(w.at)), ...myMistakes.map((x) => factoryMonthOf(x.at)), ...logs.filter((l) => (l.staffId ? l.staffId === member.id : l.name === member.full_name)).map((l) => l.date.slice(0, 7))])).sort().reverse();
   const [month, setMonth] = useState(thisMonth);
   const rows = work.filter((w) => factoryMonthOf(w.at) === month);
   const mis = myMistakes.filter((x) => factoryMonthOf(x.at) === month);
@@ -37486,9 +37620,10 @@ function FactoryPersonReport({ member, stages, mistakes, orders, onBack }: {
         {tile("Days worked", String(activeDays))}
         {tile("Mistakes", misPcs ? `${misPcs} pcs${done ? ` · ${((misPcs / done) * 100).toFixed(1)}%` : ""}` : "0", misPcs ? "#b91c1c" : "#111827")}
       </div>
-      <div style={fo.sectionTitle}>Work in {monthLabel(month)}</div>
+      <FactoryDailyWork member={member} month={month} logs={logs} tasks={tasks} />
+      <div style={fo.sectionTitle}>Pieces work in {monthLabel(month)}</div>
       {rows.length === 0 ? (
-        <div style={fo.empty}>No work recorded for {member.full_name} in {monthLabel(month)}.</div>
+        <div style={{ ...fo.empty, padding: 14 }}>No pieces given to {member.full_name} in {monthLabel(month)}.</div>
       ) : (
         <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 420px - var(--portal-bottom-gap, 0px))", minHeight: 200, overflowX: "scroll", overflowY: "auto", border: "1px solid #cbd5e1", marginBottom: 16 }}>
           <table style={fo.gtable}>
@@ -37544,13 +37679,14 @@ function FactoryPersonReport({ member, stages, mistakes, orders, onBack }: {
   );
 }
 
-function FactoryStaffPage({ result, stages, mistakes, orders }: { result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[] }) {
+function FactoryStaffPage({ result, stages, mistakes, orders, logs, tasks }: { result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[] }) {
+  const [editTasks, setEditTasks] = useState(false);
   const [group, setGroup] = useState<"fixed" | "tailors">("fixed");
   const [showInactive, setShowInactive] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
   const thisMonth = new Date().toISOString().slice(0, 7);
   const opened = openId != null ? result.staff.find((m) => m.id === openId) : undefined;
-  if (opened) return <FactoryPersonReport member={opened} stages={stages} mistakes={mistakes} orders={orders} onBack={() => setOpenId(null)} />;
+  if (opened) return <FactoryPersonReport member={opened} stages={stages} mistakes={mistakes} orders={orders} logs={logs} tasks={tasks} onBack={() => setOpenId(null)} />;
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
   const visible = result.staff.filter((m) => showInactive || (m.status || "Active") === "Active");
   const fixed = visible.filter((m) => !isContractor(m)).sort((a, b) => a.full_name.localeCompare(b.full_name));
@@ -37566,11 +37702,13 @@ function FactoryStaffPage({ result, stages, mistakes, orders }: { result: Factor
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
         {subTab("fixed", "Fixed Staff", fixed.length)}
         {subTab("tailors", "Tailors & Fabricators", tailors.length)}
-        <label style={{ marginLeft: "auto", fontSize: 13, color: "#374151", display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+        <button type="button" onClick={() => setEditTasks((v) => !v)} style={{ marginLeft: "auto", border: "1px solid #cbd5e1", background: "#fff", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>📝 Work list ({tasks.length})</button>
+        <label style={{ fontSize: 13, color: "#374151", display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
           <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.currentTarget.checked)} /> Show inactive
         </label>
       </div>
-      <p style={fo.sectionNote}>From Aisling Equation &middot; add or change people there and refresh this page. Click a name to see their work report.</p>
+      {editTasks ? <FactoryTaskListEditor tasks={tasks} onClose={() => setEditTasks(false)} /> : null}
+      <p style={fo.sectionNote}>From Aisling Equation &middot; add or change people there and refresh this page. Click a name to see their work report and write their daily work.</p>
       {result.error ? (
         <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
       ) : members.length === 0 ? (
@@ -37587,6 +37725,7 @@ function FactoryStaffPage({ result, stages, mistakes, orders }: { result: Factor
                 <th style={fo.gth}>Status</th>
                 <th style={fo.gth}>Pieces this month</th>
                 <th style={fo.gth}>Mistakes this month</th>
+                <th style={fo.gth}>Hours logged this month</th>
               </tr>
             </thead>
             <tbody>
@@ -37594,6 +37733,7 @@ function FactoryStaffPage({ result, stages, mistakes, orders }: { result: Factor
                 const w = factoryWorkFor(m, stages, orders).filter((x) => factoryMonthOf(x.at) === thisMonth);
                 const pcs = w.reduce((a, x) => a + x.qty, 0);
                 const mis = mistakes.filter((x) => (x.staffId ? x.staffId === m.id : x.name === m.full_name) && factoryMonthOf(x.at) === thisMonth).reduce((a, x) => a + x.qty, 0);
+                const hrs = logs.filter((l) => (l.staffId ? l.staffId === m.id : l.name === m.full_name) && l.date.slice(0, 7) === thisMonth).reduce((a, l) => a + l.hours, 0);
                 return (
                 <tr key={m.id} onClick={() => setOpenId(m.id)} style={{ cursor: "pointer" }} title="Open work report">
                   <td style={{ ...fo.gtd, fontWeight: 700, fontSize: 15, color: "#0f766e" }}>{m.full_name}</td>
@@ -37603,6 +37743,7 @@ function FactoryStaffPage({ result, stages, mistakes, orders }: { result: Factor
                   <td style={{ ...fo.gtd, color: (m.status || "Active") === "Active" ? "#166534" : "#9ca3af", fontWeight: 700 }}>{m.status || "Active"}</td>
                   <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800, color: pcs ? "#111827" : "#cbd5e1" }}>{pcs || "—"}</td>
                   <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800, color: mis ? "#b91c1c" : "#cbd5e1" }}>{mis ? `⚠ ${mis}` : "—"}</td>
+                  <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800, color: hrs ? "#0e7490" : "#cbd5e1" }}>{hrs || "—"}</td>
                 </tr>
                 );
               })}
@@ -38150,7 +38291,7 @@ function FactoryOperationsPanel({
           <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
-        <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} />
+        <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} />
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
