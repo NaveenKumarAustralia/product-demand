@@ -25,7 +25,10 @@ async function post(path, body, bearer) {
   const headers = new Headers();
   headers.set("content-type", body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json");
   if (bearer) headers.set("authorization", "Bearer " + bearer);
-  if (path === "/portal") headers.set("origin", origin);
+  if (path === "/portal") {
+    headers.set("origin", origin);
+    headers.set("host", new URL(origin).host);
+  }
   // Call the actual built React Router request handler; no outgoing network or redirects.
   return handle(new Request(origin + path, {
     method: "POST", headers,
@@ -841,8 +844,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     await post("/portal", sampleForm());
     assert.equal(await db.sample.count({ where: { id: sample.id } }), 1, "signed-out deletion denied");
     assert.equal(await db.sampleIteration.count({ where: { sampleId: sample.id } }), 1);
-    const crossOrigin = await handle(new Request(origin + "/portal", { method: "POST", headers: { origin: "https://invalid.example", "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ intent: "portal_login", username: "Synthetic Admin", password }) }));
-    assert.equal(crossOrigin.status, 403);
+    const crossOrigin = await handle(new Request(origin + "/portal", { method: "POST", headers: { origin: "https://invalid.example", host: new URL(origin).host, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ intent: "portal_login", username: "Synthetic Admin", password }) }));
+    assert.ok([400, 403].includes(crossOrigin.status), "cross-origin request must be denied by the framework or portal");
     assert.equal(await db.portalLoginSession.count(), 0);
     const signedIn = await post("/portal", new URLSearchParams({ intent: "portal_login", username: "Synthetic Admin", password }));
     assert.equal(signedIn.status, 303);
@@ -852,7 +855,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(await db.portalLoginSession.count({where:{userId:"ci-admin"}}), 1);
     assert.deepEqual((await db.portalSetting.findUniqueOrThrow({where:{key:userKey}})).value, loginUsers);
     const portalAction = (body) => handle(new Request(origin + "/portal", { method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie, origin },
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: portalCookie, origin, host: new URL(origin).host },
       body
     }));
     // Exercise the actual loader via the built React Router data endpoint.

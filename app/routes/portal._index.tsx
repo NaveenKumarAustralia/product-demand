@@ -1671,7 +1671,7 @@ async function loadAuthenticatedPortal(request: Request, usersWithSeed: PortalUs
     restockProductResults,
     users: usersWithSeed.map(publicPortalUser),
     currentUser: publicPortalUser(currentUser),
-    activeUsers: activeUsers.map(publicPortalUser),
+    activeUsers,
     messages,
     allNotes,
     messageOrderId,
@@ -10700,7 +10700,7 @@ async function recordAndGetActiveUsers(currentUser: PortalUser | null, users: Po
   }
   return users
     .filter((user) => user.active && freshActiveMap[user.id])
-    .map((user) => ({ ...user, initials: initialsForName(user.name), lastSeen: freshActiveMap[user.id] }))
+    .map((user): ActivePortalUser => ({ ...publicPortalUser(user), initials: initialsForName(user.name), lastSeen: freshActiveMap[user.id] }))
     .sort((a, b) => b.lastSeen - a.lastSeen);
 }
 
@@ -31013,8 +31013,8 @@ function formatAudCurrency(value: number) {
 // ─── Nav Order Section ────────────────────────────────────────────────────────
 
 function NavOrderSection({ canManageUsers, settingsFetcher }: { canManageUsers: boolean; settingsFetcher: ReturnType<typeof useFetcher> }) {
-  const { navOrder } = useLoaderData<typeof import("./portal._index").loader>();
-  const [order, setOrder] = useState<NavItemId[]>(navOrder);
+  const data = useLoaderData<typeof import("./portal._index").loader>();
+  const [order, setOrder] = useState<NavItemId[]>(data.loginBlocked ? [] : data.navOrder);
   const dragId = useRef<NavItemId | null>(null);
 
   const saveOrder = () => {
