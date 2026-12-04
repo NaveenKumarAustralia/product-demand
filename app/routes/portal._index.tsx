@@ -235,6 +235,17 @@ const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = {
   cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", finishing: "factory-finishing-v1",
   checking: "factory-checking-v1", ironing: "factory-ironing-v1", packing: "factory-packing-v1",
 };
+// The rule order (before the AI looks at it): Koku's ⬆ pins, then restock
+// items by days of store stock left, then restock with no recent sales, then
+// new-collection items by ETA, then Sale items, then Koku's ⬇ "later".
+function factoryRuleRank(x: { collection: boolean; sale?: boolean; daysLeft: number | null; perDay: number | null; eta: string | null; override?: "top" | "later" }): [number, number] {
+  if (x.override === "top") return [-1, x.daysLeft ?? 0];
+  if (x.override === "later") return [5, 0];
+  if (x.sale) return [4, x.daysLeft ?? Number.MAX_SAFE_INTEGER];
+  if (x.collection) return [3, x.eta ? new Date(x.eta).getTime() : Number.MAX_SAFE_INTEGER];
+  if (x.daysLeft != null) return [0, x.daysLeft];
+  return [1, -(x.perDay ?? 0)];
+}
 const factoryStageOf = (v: unknown): FactoryStage => ((FACTORY_STAGES as readonly string[]).includes(String(v)) ? (v as FactoryStage) : "cutting");
 type FactoryCutMap = Record<string, Record<string, FactoryCutEntry[]>>;
 async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<FactoryCutMap> {
@@ -269,7 +280,17 @@ async function loadFactoryJson<T>(key: string, fallback: T): Promise<T> {
   const row = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);
   return (row?.value ?? fallback) as T;
 }
-type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> };
+// Koku's hand changes to the order, with his reason (the AI reads these).
+type FactoryPrioOverride = { move: "top" | "later"; reason: string; by: string; at: string; title?: string };
+const FACTORY_PRIO_OVERRIDES_KEY = "factory-prio-overrides-v1";
+const FACTORY_PRIO_REASONS_KEY = "factory-prio-reasons-v1"; // history, kept even after a pin is removed
+type FactoryAiRank = { key: string; reason: string };
+type FactoryOpsData = {
+  orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>;
+  mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>;
+  overrides: Record<string, FactoryPrioOverride>;
+  aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
+};
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
 async function fetchAislingStaff(): Promise<FactoryStaffResult> {
@@ -315,6 +336,13 @@ function factoryNormalizeSize(raw: string): string {
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
+  const overridesPromise = loadFactoryJson<Record<string, FactoryPrioOverride>>(FACTORY_PRIO_OVERRIDES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
+  const aiPlanPromise = loadFactoryJson<{ builtAt?: string; forDate?: string; ai?: boolean; stages?: Record<string, Array<{ key: string; aiRank?: number; aiReason?: string }>> } | null>("factory-plan-v1", null).then((p) => {
+    if (!p?.stages) return null;
+    const stages: Record<string, FactoryAiRank[]> = {};
+    for (const [st, items] of Object.entries(p.stages)) stages[st] = (Array.isArray(items) ? items : []).map((x) => ({ key: x.key, reason: x.aiReason ?? "" }));
+    return { builtAt: p.builtAt ?? "", forDate: p.forDate ?? "", ai: !!p.ai, stages };
+  });
   // staffId → token (only the newest link per person).
   const linksPromise = loadFactoryJson<Record<string, { staffId: number; canEditTasks?: boolean }>>(FACTORY_LINKS_KEY, {}).then((v) => {
     const out: Record<string, string> = {};
@@ -455,10 +483,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, aiPlan: await aiPlanPromise };
 }
 
-type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number };
+type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number; sale: boolean };
 // How many days each product's store stock lasts. Speed = the FASTEST daily
 // rate seen across the last 7, 14 and 30 days (each divided by the days it was
 // actually on sale): something that just took off isn't hidden by a slow
@@ -489,7 +517,8 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
     const perDay30 = rateOf(r30, id, 30);
     const perDay = Math.max(perDay7, rateOf(r14, id, 14), perDay30);
     const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
-    byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100 };
+    const sale = (p.productType || "").trim().toLowerCase() === "sale" || (p.tags ?? []).some((t) => t.toLowerCase().includes("sale"));
+    byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100, sale };
   }
   return { byProduct, salesAvailable: r30.soldByProduct !== null };
 }
@@ -498,11 +527,79 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
 // first (same order as the Factory Operations tabs). Saved as one setting so
 // the staff phone page can show it without touching Shopify.
 const FACTORY_PLAN_KEY = "factory-plan-v1";
-type FactoryPlanItem = { key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null; collection: boolean; eta: string | null };
-type FactoryPlan = { builtAt: string; forDate: string; stages: Record<FactoryStage, FactoryPlanItem[]> };
+type FactoryPlanItem = {
+  key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null;
+  collection: boolean; eta: string | null; sale?: boolean; stock?: number; perDay7?: number; perDay30?: number; override?: "top" | "later"; aiReason?: string;
+};
+type FactoryPlan = { builtAt: string; forDate: string; ai: boolean; stages: Record<FactoryStage, FactoryPlanItem[]> };
+
+// Morning AI pass: Claude looks at each stage's list (sales speed, stock left,
+// trend, sizes waiting, sale / new collection, Koku's pins and his past reasons)
+// and decides the order, with a one-line reason per item. Falls back to the
+// rule order if the AI isn't available.
+async function factoryAiOrder(stages: Record<FactoryStage, FactoryPlanItem[]>, reasons: Array<{ title: string; move: string; reason: string; at: string }>): Promise<boolean> {
+  const key = process.env.ANTHROPIC_API_KEY;
+  if (!key) return false;
+  const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-5";
+  const payload: Record<string, unknown> = {};
+  for (const st of FACTORY_STAGES) {
+    payload[st] = stages[st].slice(0, 40).map((x) => ({
+      key: x.key, product: x.title, piecesWaiting: x.total, sizes: x.sizes,
+      storeStock: x.stock ?? null, daysOfStockLeft: x.daysLeft, soldPerDay: x.perDay, perDay7d: x.perDay7 ?? null, perDay30d: x.perDay30 ?? null,
+      saleItem: !!x.sale, newCollection: x.collection, eta: x.eta, kokuPin: x.override ?? null,
+    }));
+  }
+  const prompt = `You plan tomorrow's work in a garment factory (Aisling, India) that makes clothes for the Karma East online store in Australia.
+For each stage (cutting, stitching, finishing, checking, ironing, packing) decide the order to work on the items listed, most important first.
+Principles from the owner (Koku):
+- What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 7-day vs 30-day trend, and how many pieces are waiting.
+- Sale items are low priority. New-collection items follow their ETA unless something is urgent.
+- kokuPin "top" must stay at the top; "later" must stay at the bottom.
+- Learn from Koku's past reasons when he moved items by hand:
+${reasons.slice(-30).map((r) => `  - ${r.move === "top" ? "Moved UP" : "Moved DOWN"} "${r.title}": ${r.reason}`).join("\n") || "  (none yet)"}
+Items per stage (JSON):
+${JSON.stringify(payload)}
+Reply with JSON only: {"cutting":[{"key":"...","reason":"short reason in simple Hindi-English, max 12 words"}], "stitching":[...], ...}. Include every key you were given for that stage, each once.`;
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model, max_tokens: 8000, messages: [{ role: "user", content: prompt }] }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!res.ok) { console.warn("[factory-plan] AI http", res.status); return false; }
+    const j = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
+    const text = (j.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+    const m = text.match(/\{[\s\S]*\}/);
+    if (!m) return false;
+    const parsed = JSON.parse(m[0]) as Record<string, Array<{ key?: string; reason?: string }>>;
+    let used = false;
+    for (const st of FACTORY_STAGES) {
+      const order = Array.isArray(parsed[st]) ? parsed[st] : [];
+      if (!order.length) continue;
+      const pos = new Map<string, number>();
+      const why = new Map<string, string>();
+      order.forEach((o, i) => { if (o?.key && !pos.has(o.key)) { pos.set(o.key, i); why.set(o.key, String(o.reason ?? "").slice(0, 140)); } });
+      const items = stages[st];
+      // Pins always win; AI order inside the rest; anything the AI skipped keeps its rule place at the end.
+      const grp = (x: FactoryPlanItem) => (x.override === "top" ? 0 : x.override === "later" ? 2 : 1);
+      const idx = new Map(items.map((x, i) => [x.key, i]));
+      items.sort((a, b) => grp(a) - grp(b) || (pos.get(a.key) ?? 1e6 + idx.get(a.key)!) - (pos.get(b.key) ?? 1e6 + idx.get(b.key)!));
+      for (const x of items) if (why.has(x.key)) x.aiReason = why.get(x.key);
+      used = true;
+    }
+    return used;
+  } catch (e) {
+    console.warn("[factory-plan] AI failed", e);
+    return false;
+  }
+}
 const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
 async function buildFactoryPlan(): Promise<FactoryPlan> {
-  const [data, prioRes] = await Promise.all([buildFactoryOpsData(), computeFactoryPriority().catch(() => null)]);
+  const [data, prioRes, reasonsRaw] = await Promise.all([
+    buildFactoryOpsData(), computeFactoryPriority().catch(() => null),
+    loadFactoryJson<Array<{ title: string; move: string; reason: string; at: string }>>(FACTORY_PRIO_REASONS_KEY, []),
+  ]);
   const prio = prioRes?.byProduct ?? {};
   const doneAt = (st: FactoryStage, key: string) => {
     const out: Record<string, number> = {};
@@ -528,14 +625,18 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
       const total = Object.values(sizes).reduce((a, b) => a + b, 0);
       if (!total) continue;
       const p = o.source !== "collection" && o.productId ? prio[o.productId] : undefined;
-      items.push({ key: o.key, title: o.productTitle, imageUrl: o.productImageUrl, sizes, total, daysLeft: p?.days ?? null, perDay: p?.perDay ?? null, collection: o.source === "collection", eta: o.eta });
+      items.push({
+        key: o.key, title: o.productTitle, imageUrl: o.productImageUrl, sizes, total, daysLeft: p?.days ?? null, perDay: p?.perDay ?? null,
+        collection: o.source === "collection", eta: o.eta, sale: !!p?.sale, stock: p?.stock, perDay7: p?.perDay7, perDay30: p?.perDay30,
+        override: data.overrides[o.key]?.move,
+      });
     }
-    const rank = (x: FactoryPlanItem): [number, number] => x.collection ? [2, x.eta ? new Date(x.eta).getTime() : Number.MAX_SAFE_INTEGER] : x.daysLeft != null ? [0, x.daysLeft] : [1, -(x.perDay ?? 0)];
-    items.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
+    items.sort((a, b) => { const ra = factoryRuleRank(a), rb = factoryRuleRank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
     stages[st] = items;
   });
+  const ai = await factoryAiOrder(stages, Array.isArray(reasonsRaw) ? reasonsRaw : []);
   const hourIst = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
-  const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: hourIst >= 18 ? indiaDate(1) : indiaDate(0), stages };
+  const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: hourIst >= 18 ? indiaDate(1) : indiaDate(0), ai, stages };
   await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: plan as unknown as object }, update: { value: plan as unknown as object } });
   return plan;
 }
@@ -4091,6 +4192,31 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const r = await computeFactoryPriority();
     if (!r) return jsonResponse({ ok: false, error: "no_session" });
     return jsonResponse({ ok: true, byProduct: r.byProduct, salesAvailable: r.salesAvailable });
+  }
+
+  if (intent === "factory_prio_override") {
+    // ⬆ / ⬇ an order by hand, with the reason. Reasons are also kept in a
+    // history list so the morning AI can learn how Koku decides.
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    const move = String(form.get("move") ?? "");
+    const reason = String(form.get("reason") ?? "").trim().slice(0, 300);
+    const title = String(form.get("title") ?? "").slice(0, 200);
+    if (!orderKey) return Response.json({ ok: false, error: "Missing order" }, { status: 400 });
+    const map = await loadFactoryJson<Record<string, FactoryPrioOverride>>(FACTORY_PRIO_OVERRIDES_KEY, {});
+    const next = { ...(map && typeof map === "object" ? map : {}) };
+    if (move === "top" || move === "later") {
+      next[orderKey] = { move, reason, by: currentUser.name, at: new Date().toISOString(), title };
+      if (reason) {
+        const hist = await loadFactoryJson<Array<{ title: string; move: string; reason: string; at: string }>>(FACTORY_PRIO_REASONS_KEY, []);
+        const list = [...(Array.isArray(hist) ? hist : []), { title, move, reason, at: new Date().toISOString() }].slice(-200);
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_PRIO_REASONS_KEY }, create: { key: FACTORY_PRIO_REASONS_KEY, value: list }, update: { value: list } });
+      }
+    } else {
+      delete next[orderKey];
+    }
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_PRIO_OVERRIDES_KEY }, create: { key: FACTORY_PRIO_OVERRIDES_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
+    return jsonResponse({ ok: true });
   }
 
   if (intent === "factory_plan_rebuild") {
@@ -38206,7 +38332,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
 }
 
 function FactoryOrderTable({
-  orders, restockSettings, emptyText, cutting, urgency,
+  orders, restockSettings, emptyText, cutting, urgency, pins,
 }: {
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
@@ -38218,6 +38344,8 @@ function FactoryOrderTable({
   cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number>; readOnly?: boolean; history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[] };
   // Cutting tab: "store stock lasts N days" badge under the title.
   urgency?: (o: FactoryOpsOrder) => { text: string; color: string; bg: string } | null;
+  // Koku's ⬆/⬇ pins + tonight's AI reason under the title.
+  pins?: { overrides: Record<string, FactoryPrioOverride>; aiReason: (o: FactoryOpsOrder) => string | null };
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
@@ -38307,6 +38435,8 @@ function FactoryOrderTable({
                 <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
                   {(() => { const u = urgency?.(o); return u ? <div style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: u.color, background: u.bg, borderRadius: 999, padding: "2px 8px" }}>{u.text}</div> : null; })()}
+                  {pins ? (() => { const r = pins.aiReason(o); return r ? <div style={{ marginTop: 3, fontSize: 12, color: "#4338ca", fontWeight: 600 }}>🤖 {r}</div> : null; })() : null}
+                  {pins ? <FactoryPinControl order={o} override={pins.overrides[o.key]} /> : null}
                   {stamp ? (
                     <div
                       aria-hidden
@@ -38416,11 +38546,46 @@ function FactoryOrderTable({
 
 // Staff phone links show "today's list"; it's rebuilt every night ~9 pm India
 // time. This button rebuilds it right now (e.g. after big changes).
+// ⬆ Top / ⬇ Later with a reason. The reason teaches the morning AI.
+function FactoryPinControl({ order, override }: { order: FactoryOpsOrder; override?: FactoryPrioOverride }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [mode, setMode] = useState<"top" | "later" | null>(null);
+  const [reason, setReason] = useState("");
+  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setMode(null); setReason(""); } }, [fetcher.state, fetcher.data]);
+  const busy = fetcher.state !== "idle";
+  const small: React.CSSProperties = { border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "1px 7px", fontSize: 11.5, fontWeight: 700, cursor: "pointer", color: "#374151" };
+  if (override) {
+    return (
+      <div style={{ marginTop: 4, fontSize: 12, fontWeight: 700, color: override.move === "top" ? "#9d174d" : "#6b7280" }} onClick={(e) => e.stopPropagation()}>
+        {override.move === "top" ? "📌 Pinned to top" : "⬇ Moved later"}{override.reason ? ` — ${override.reason}` : ""}{" "}
+        <button type="button" style={small} disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_prio_override", orderKey: order.key, move: "clear" })}>Undo</button>
+      </div>
+    );
+  }
+  return (
+    <div style={{ marginTop: 4 }} onClick={(e) => e.stopPropagation()}>
+      {mode ? (
+        <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+          <input autoFocus value={reason} onChange={(e) => setReason(e.currentTarget.value)} placeholder={mode === "top" ? "Why first? e.g. wholesale order" : "Why later? e.g. fabric not here"} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "3px 6px", fontSize: 12, minWidth: 180 }}
+            onKeyDown={(e) => { if (e.key === "Enter") submitPortalCell(fetcher, { intent: "factory_prio_override", orderKey: order.key, move: mode, reason, title: order.productTitle }); }} />
+          <button type="button" style={{ ...small, background: "#0d9488", color: "#fff", borderColor: "#0d9488" }} disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_prio_override", orderKey: order.key, move: mode, reason, title: order.productTitle })}>Save</button>
+          <button type="button" style={small} onClick={() => setMode(null)}>×</button>
+        </div>
+      ) : (
+        <div style={{ display: "flex", gap: 4 }}>
+          <button type="button" style={small} title="Put this first, with a reason" onClick={() => setMode("top")}>⬆ Top</button>
+          <button type="button" style={small} title="Push this down, with a reason" onClick={() => setMode("later")}>⬇ Later</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FactoryPlanRebuild() {
   const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
   return (
     <p style={fo.sectionNote}>
-      📋 Staff phones show <strong>today&rsquo;s list</strong> for their stage, rebuilt every night around 9 pm India time.{" "}
+      📋 Every night around 9 pm India time the AI looks at sales, stock, trends, sale items, new collections and your ⬆/⬇ pins (with your reasons) and sets tomorrow&rsquo;s order for every stage. Staff see it on their phone link.{" "}
       <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
         {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
       </button>
@@ -38455,35 +38620,46 @@ function FactoryOperationsPanel({
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
   // Cutting order: restock items whose store stock runs out soonest go first
   // (last 30 days of sales); new-collection items after, by their ETA.
-  const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null; perDay7?: number; perDay30?: number }> }>();
+  const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null; perDay7?: number; perDay30?: number; sale?: boolean }> }>();
   useEffect(() => {
     if (data && prioFetcher.state === "idle" && !prioFetcher.data) submitPortalCell(prioFetcher, { intent: "factory_priority" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data]);
   const prio = prioFetcher.data?.byProduct ?? null;
   const prioOf = (o: FactoryOpsOrder) => (o.source !== "collection" && o.productId && prio ? prio[o.productId] ?? null : null);
-  const prioritySort = (input: FactoryOpsOrder[]) => {
+  // Order: Koku's pins first/last, then tonight's AI order for that stage (if
+  // built), then the live rule order for anything new since.
+  const prioritySort = (input: FactoryOpsOrder[], st: FactoryStage) => {
     const list = [...input];
-    const rank = (o: FactoryOpsOrder) => {
+    const aiList = data?.aiPlan?.stages?.[st] ?? [];
+    const aiPos = new Map(aiList.map((x, i) => [x.key, i]));
+    const rank = (o: FactoryOpsOrder): [number, number, number] => {
       const p = prioOf(o);
-      if (o.source === "collection") return [2, o.eta ? new Date(o.eta).getTime() : Number.MAX_SAFE_INTEGER] as const;
-      if (p && p.days != null) return [0, p.days] as const;
-      return [1, -(p?.perDay ?? 0)] as const;
+      const ov = data?.overrides?.[o.key]?.move;
+      const rule = factoryRuleRank({ collection: o.source === "collection", sale: !!p?.sale, daysLeft: p?.days ?? null, perDay: p?.perDay ?? null, eta: o.eta, override: ov });
+      const g = ov === "top" ? 0 : ov === "later" ? 2 : 1;
+      const ai = aiPos.has(o.key) ? aiPos.get(o.key)! : Number.MAX_SAFE_INTEGER;
+      return [g, ai, rule[0] * 1e12 + rule[1]];
     };
-    return list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
+    return list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const cuttingOrders = useMemo(() => prioritySort(byStage.on_order), [byStage, prio]);
+  const cuttingOrders = useMemo(() => prioritySort(byStage.on_order, "cutting"), [byStage, prio, data]);
   const urgency = (o: FactoryOpsOrder) => {
     if (o.source === "collection") return null;
     if (!prio) return prioFetcher.state !== "idle" ? { text: "Checking sales…", color: "#6b7280", bg: "#f3f4f6" } : null;
     const p = prioOf(o);
     if (!p) return null;
+    if (p.sale) return { text: `Sale item · low priority${p.days != null ? ` · ${Math.round(p.days)} days stock` : ""}`, color: "#6b7280", bg: "#f3f4f6" };
     if (p.days == null) return { text: `No sales in 30 days · ${p.stock} in stock`, color: "#6b7280", bg: "#f3f4f6" };
     const trend = p.perDay7 != null && p.perDay30 != null && p.perDay30 > 0 ? (p.perDay7 > p.perDay30 * 1.3 ? " · ↑ selling faster" : p.perDay7 < p.perDay30 * 0.7 ? " · ↓ slowing" : "") : "";
     const d = Math.round(p.days);
     const tone = d <= 14 ? { color: "#991b1b", bg: "#fee2e2" } : d <= 45 ? { color: "#92400e", bg: "#fef3c7" } : { color: "#166534", bg: "#dcfce7" };
     return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day${trend}`, ...tone };
+  };
+  const pinsFor = (st: FactoryStage) => {
+    const reasons = new Map((data?.aiPlan?.ai ? data.aiPlan.stages[st] ?? [] : []).map((x) => [x.key, x.reason]));
+    return { overrides: data?.overrides ?? {}, aiReason: (o: FactoryOpsOrder) => reasons.get(o.key) || null };
   };
   // Pieces marked "<stage> Done", per order and size → what the next stage can give out.
   const doneAt = (st: FactoryStage) => (o: FactoryOpsOrder): Record<string, number> => {
@@ -38500,7 +38676,7 @@ function FactoryOperationsPanel({
     const i = FACTORY_STAGES.indexOf(st);
     if (i === 0) return { orders: cuttingOrders };
     const prev = FACTORY_STAGES[i - 1];
-    return { orders: prioritySort(readyFor(prev)), capacity: doneAt(prev) };
+    return { orders: prioritySort(readyFor(prev), st), capacity: doneAt(prev) };
   };
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -38530,7 +38706,7 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
           <FactoryPlanRebuild />
           <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
-          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
+          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
@@ -38563,6 +38739,7 @@ function FactoryOperationsPanel({
               shopDomain={shopDomain}
               emptyText={`Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
               urgency={urgency}
+              pins={pinsFor(st)}
               cutting={{ stage: st, map: data.stages[st], staff: data.staff.staff, capacity: view.capacity, history: data.stages, mistakes: data.mistakes }}
             />
           </div>

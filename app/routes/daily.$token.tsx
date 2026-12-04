@@ -19,7 +19,7 @@ const DEFAULT_TASKS = [
 type Link = { staffId: number; name: string; createdAt: string; canEditTasks?: boolean; stage?: string };
 const PLAN_KEY = "factory-plan-v1";
 const STAGES: Array<[string, string]> = [["cutting", "Cutting"], ["stitching", "Stitching"], ["finishing", "Finishing"], ["checking", "Checking"], ["ironing", "Ironing & Folding"], ["packing", "Packing"]];
-type PlanItem = { key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null; collection: boolean; eta: string | null };
+type PlanItem = { key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null; collection: boolean; eta: string | null; sale?: boolean; aiReason?: string };
 type Plan = { builtAt: string; forDate: string; stages: Record<string, PlanItem[]> };
 type Log = { id: string; staffId: number; name: string; date: string; task: string; hours: number; note?: string; at: string; by: string };
 
@@ -173,9 +173,12 @@ export default function DailyWorkPage() {
                 </div>
                 {it.collection ? (
                   <div style={{ fontSize: 12, color: "#7c3aed", fontWeight: 700, marginTop: 3 }}>New collection{it.eta ? ` · ETA ${new Date(it.eta).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}` : ""}</div>
+                ) : it.sale ? (
+                  <div style={{ fontSize: 12, color: "#64748b", fontWeight: 700, marginTop: 3 }}>Sale item · बाद में</div>
                 ) : it.daysLeft != null ? (
                   <div style={{ fontSize: 12, fontWeight: 800, marginTop: 3, color: it.daysLeft <= 14 ? "#b91c1c" : it.daysLeft <= 45 ? "#92400e" : "#166534" }}>Stock {Math.round(it.daysLeft)} दिन में खत्म · {it.perDay}/day</div>
                 ) : null}
+                {it.aiReason ? <div style={{ fontSize: 12, color: "#4338ca", marginTop: 2 }}>🤖 {it.aiReason}</div> : null}
               </div>
             </div>
           ))}
