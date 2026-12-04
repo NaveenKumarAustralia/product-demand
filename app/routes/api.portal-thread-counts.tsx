@@ -1,75 +1,82 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { parsePortalCountParent } from "../mcp/portal-session.server.mjs";
-import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
+import { parsePortalCountParent, readPortalRequestIdentity, canReadPortalPage, canReadPortalCollectionKind, filterPortalSupplierCountGroups } from "../mcp/portal-session.server.mjs";
+import { validFabricMessageSheets } from "../mcp/fabric-message-rows.js";
 
-const PORTAL_USER_COOKIE = "portal_user_id";
-function getCookieValue(request: Request, name: string): string | null {
-  const cookie = request.headers.get("cookie") ?? "";
-  for (const part of cookie.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return rest.join("=");
-  }
-  return null;
-}
-async function currentUserIdFor(request: Request): Promise<string | null> {
-  const userId = decodeURIComponent(getCookieValue(request, PORTAL_USER_COOKIE) ?? "");
-  if (!userId) return null;
-  const setting = await prisma.portalSetting.findUnique({
-    where: { key: PORTAL_USERS_KEY },
-    select: { value: true },
-  });
-  const users = normalizePortalMessageUsers(setting?.value);
-  const found = users.find((u) => u.id === userId && u.active !== false);
-  return found?.id ?? null;
-}
+const noStore = { "Cache-Control": "private, no-store" };
+const collectionFields = new Set(["factoryNotes", "notes", "loadingNotes"]);
 
-// Returns total + per-user-unread message counts grouped by thread
-// key for a given entityType (and optionally entityId). Used by the
-// per-cell 💬 badge across the portal pages.
-//
-// Query params:
-//   entityType (required): "supplier_order" | "collection_row" | etc.
-//   entityId (optional): restrict to one parent record
-//
-// Response: { counts: Array<{ key, total, unread }> }
-// key = `<entityType>:<orderId>:<entityKey || "">:<field>`
+// Counts are derived from the same snapshot as current staff and parent permissions.
+// This read endpoint must never initialize note records or update read receipts.
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  const url = new URL(request.url);
-  const entityType = url.searchParams.get("entityType")?.trim();
-  if (!entityType) return Response.json({ counts: [] });
-  const parent = parsePortalCountParent(url.searchParams);
-  if (!parent.valid) return Response.json({ error: "Invalid entityId" }, { status: 400, headers: { "Cache-Control": "no-store" } });
+  const params = new URL(request.url).searchParams;
+  const types = params.getAll("entityType");
+  const entityType = types[0];
+  const parent = parsePortalCountParent(params);
+  const json = (value: unknown, status = 200) => Response.json(value, { status, headers: noStore });
+  return prisma.$transaction(async tx => {
+    const identity = await readPortalRequestIdentity(tx, request, process.env.PORTAL_SESSION_SECRET);
+    if (!identity) return json({ error: "Unauthorized" }, 401);
+    if (types.length !== 1 || !parent.valid || !["supplier_order", "collection_row", "fabric_row"].includes(entityType)) {
+      return json({ error: "Invalid count scope" }, 400);
+    }
 
-  const where: Record<string, unknown> = { entityType };
-  if (parent.id !== null) where.orderId = parent.id;
+    const where: { entityType: string; orderId?: number } = { entityType };
+    if (parent.id !== null) where.orderId = parent.id;
+    const page = (name: string) => canReadPortalPage(identity, name);
+    let allowedKeys: Set<string> | null = null;
+    if (entityType === "supplier_order") {
+      if (!page("restock") && !page("jj-restock") && !page("samples")) return json({ error: "Forbidden" }, 403);
+    } else if (entityType === "collection_row") {
+      if (parent.id === null) return json({ error: "Collection parent required" }, 400);
+      if (!page("collections") && !page("jj-new-products")) return json({ error: "Forbidden" }, 403);
+      const collection = await tx.collection.findUnique({ where: { id: parent.id }, select: { kind: true, rows: true } });
+      if (!collection || !canReadPortalCollectionKind(identity, collection.kind)) return json({ error: "Forbidden" }, 403);
+      const keys = new Map<string, number>();
+      for (const row of Array.isArray(collection.rows) ? collection.rows : []) {
+        if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+        const key = row.__rowKey;
+        if (typeof key === "string" && key && !key.includes(":")) keys.set(key, (keys.get(key) ?? 0) + 1);
+      }
+      allowedKeys = new Set([...keys].filter(([, n]) => n === 1).map(([key]) => key));
+    } else {
+      if (!page("fabric")) return json({ error: "Forbidden" }, 403);
+      if (parent.id !== null) return json({ error: "Invalid fabric parent" }, 400);
+      where.orderId = 0;
+      const setting = await tx.portalSetting.findUnique({ where: { key: "production-portal-fabric-manual-sheets-v1" }, select: { value: true } });
+      const value = setting?.value;
+      if (!validFabricMessageSheets(value)) return json({ error: "Fabric scope unavailable" }, 409);
+      const keys = new Map<string, number>(), visible = new Set<string>();
+      for (const sheet of value as unknown as {name:string;headers:string[];rows:unknown[][]}[]) {
+        const i = sheet.headers.findIndex(h => typeof h === "string" && h.trim() === "__rowKey");
+        if (i < 0) continue;
+        const hidden = ["new fabric on order", "fabric on order"].includes(sheet.name.trim().toLowerCase().replace(/\s+/g, " "));
+        for (const row of sheet.rows) {
+          const raw = row[i];
+          if (typeof raw !== "string") continue;
+          const key = raw.trim();
+          if (!key || key.includes(":")) continue;
+          keys.set(key, (keys.get(key) ?? 0) + 1);
+          if (!hidden) visible.add(key);
+        }
+      }
+      allowedKeys = new Set([...visible].filter(key => keys.get(key) === 1));
+    }
 
-  const totals = await prisma.portalMessage.groupBy({
-    by: ["orderId", "entityKey", "field"],
-    where,
-    _count: { _all: true },
-  });
-
-  // Pull the current user's unread tally per group so the badge can
-  // show "3 / 5" (3 unread of 5 total) inline.
-  let unreadMap = new Map<string, number>();
-  const currentUserId = await currentUserIdFor(request).catch(() => null);
-  if (currentUserId) {
-    const unread = await prisma.portalMessage.groupBy({
+    const totals = await tx.portalMessage.groupBy({ by: ["orderId", "entityKey", "field"], where, _count: { _all: true } });
+    const permitted = entityType === "supplier_order"
+      ? await filterPortalSupplierCountGroups(tx, identity, totals) as typeof totals
+      : totals.filter(t => t.entityKey !== null && allowedKeys?.has(t.entityKey) &&
+          (entityType === "fabric_row" ? t.field === "notes" : collectionFields.has(t.field)));
+    const unread = await tx.portalMessage.groupBy({
       by: ["orderId", "entityKey", "field"],
-      where: { ...where, userId: currentUserId, readAt: null },
+      where: { ...where, userId: identity.id, readAt: null },
       _count: { _all: true },
     });
-    unreadMap = new Map(unread.map((u) => [`${u.orderId}:${u.entityKey ?? ""}:${u.field}`, u._count._all]));
-  }
-
-  const counts = totals.map((t) => {
-    const localKey = `${t.orderId}:${t.entityKey ?? ""}:${t.field}`;
-    return {
-      key: `${entityType}:${localKey}`,
-      total: t._count._all,
-      unread: unreadMap.get(localKey) ?? 0,
-    };
-  });
-  return Response.json({ counts });
+    const localKey = (t: {orderId:number;entityKey:string|null;field:string}) => `${t.orderId}:${t.entityKey ?? ""}:${t.field}`;
+    const unreadMap = new Map(unread.map(t => [localKey(t), t._count._all]));
+    return json({ counts: permitted.map(t => ({
+      key: `${entityType}:${localKey(t)}`, total: t._count._all, unread: unreadMap.get(localKey(t)) ?? 0,
+    })) });
+  }, { isolationLevel: "RepeatableRead" });
 };

@@ -872,6 +872,53 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(denied.status, 403, "direct design page requires matching grant");
       assert.ok(!(await denied.text()).includes(marker));
     }
+    // Actual browser count route: signed identity, distinct parent namespaces,
+    // read-only receipts and exact department scope, on disposable fixtures.
+    const countRequest = (query, cookie) => handle(new Request(origin + "/api/portal-thread-counts?" + query, { headers: { host: new URL(origin).host, ...(cookie ? {cookie} : {}) } }));
+    assert.equal((await countRequest("entityType=supplier_order")).status,401);
+    assert.equal((await countRequest("entityType=supplier_order","portal_user_id=ci-admin")).status,401);
+    assert.equal((await countRequest("entityType=supplier_order",portalCookie)).status,403);
+    const ordinaryOrder = await db.supplierOrder.create({data:{shop:"ci-test",supplier:"Karma East",productId:"ci-count-ordinary",productTitle:"CI ordinary"}});
+    const jjOrder = await db.supplierOrder.create({data:{shop:"ci-test",supplier:" JJ ",productId:"ci-count-jj",productTitle:"CI JJ"}});
+    const countCollection = await db.collection.create({data:{name:"CI count collection",kind:"collection",rows:[{__rowKey:"ci-count-row",notes:"CI note"}]}});
+    const countFixtures = [
+      {orderId:ordinaryOrder.id,entityType:"supplier_order",field:"notes",entityKey:null},
+      {orderId:jjOrder.id,entityType:"supplier_order",field:"notes",entityKey:null},
+      {orderId:countCollection.id,entityType:"collection_row",field:"notes",entityKey:"ci-count-row"},
+      {orderId:countCollection.id,entityType:"collection_row",field:"notes",entityKey:"ci-missing-row"},
+      {orderId:countCollection.id,entityType:"collection_row",field:"costPrice",entityKey:"ci-count-row"}
+    ];
+    const createdCountMessages = [];
+    for (const f of countFixtures) {
+      createdCountMessages.push(await db.portalMessage.create({data:{...f,userId:"ci-admin",userName:"Synthetic Admin",body:"CI count fixture"}}));
+    }
+    const beforeCounts = await db.portalMessage.findMany({orderBy:{id:"asc"}});
+    const grantCount = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:loginUsers.map(u=>u.id==="ci-admin"?{...u,pageAccess}:u)}});
+    try {
+      await grantCount({restock:true});
+      const ordinaryCounts = await countRequest("entityType=supplier_order",portalCookie);
+      assert.equal(ordinaryCounts.status,200);
+      assert.match(ordinaryCounts.headers.get("cache-control") ?? "",/no-store/);
+      const ordinaryResult = (await ordinaryCounts.json()).counts;
+      assert.ok(ordinaryResult.some(c=>c.key==="supplier_order:"+ordinaryOrder.id+"::notes" && c.unread===1));
+      assert.ok(!ordinaryResult.some(c=>c.key==="supplier_order:"+jjOrder.id+"::notes"));
+      assert.equal((await countRequest("entityType=supplier_order&entityId=bad",portalCookie)).status,400);
+      assert.equal((await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).status,403);
+      await grantCount({"jj-restock":true});
+      const jjResult = (await (await countRequest("entityType=supplier_order",portalCookie)).json()).counts;
+      assert.ok(jjResult.some(c=>c.key==="supplier_order:"+jjOrder.id+"::notes"));
+      assert.ok(!jjResult.some(c=>c.key==="supplier_order:"+ordinaryOrder.id+"::notes"));
+      await grantCount({collections:true});
+      assert.equal((await countRequest("entityType=collection_row",portalCookie)).status,400);
+      const collectionResult = (await (await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).json()).counts;
+      assert.deepEqual(collectionResult,[{key:"collection_row:"+countCollection.id+":ci-count-row:notes",total:1,unread:1}]);
+      assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),beforeCounts,"count reads never update receipts or notes");
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
+      await db.portalMessage.deleteMany({where:{id:{in:createdCountMessages.map(m=>m.id)}}});
+      await db.collection.delete({where:{id:countCollection.id}});
+      await db.supplierOrder.deleteMany({where:{id:{in:[ordinaryOrder.id,jjOrder.id]}}});
+    }
     // The shared preorder API must use the same registered session as the portal.
     // Report reads use only the disposable database; no Shopify mutation is invoked.
     const preorderReport = (cookie) => handle(new Request(origin + "/api/preorder-report", { headers: { host: new URL(origin).host, ...(cookie ? {cookie} : {}) } }));
@@ -919,6 +966,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       const stale = await portalAction(new URLSearchParams({intent:"vb_get_item",itemId:"2147483647"}));
       assert.equal(stale.status,401,"revoked cookie no longer grants access");
       assert.equal((await preorderReport(portalCookie)).status,401,"revoked cookie cannot read preorder API");
+      assert.equal((await countRequest("entityType=supplier_order",portalCookie)).status,401,"revoked cookie cannot read thread counts");
       await db.portalSetting.update({ where: { key: userKey }, data: { value: users } });
       delete process.env.PORTAL_SESSION_SECRET;
     }
