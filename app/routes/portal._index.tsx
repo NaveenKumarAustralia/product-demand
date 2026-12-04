@@ -3988,14 +3988,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
     if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
-    // Blended speed: what's selling NOW counts most. 60% last 7 days,
-    // 40% last 30 days (each divided by the days it was actually on sale).
+    // Speed = the FASTEST daily rate seen across the last 7, 14 and 30 days
+    // (each divided by the days it was actually on sale). So something that
+    // just took off isn't hidden by a slow month, and a slow week doesn't
+    // bury a steady seller. Days left = stock ÷ that speed.
     const untilD = new Date();
     const iso = (d: Date) => d.toISOString().slice(0, 10);
     const back = (n: number) => iso(new Date(untilD.getTime() - n * 86400000));
-    const [stockProducts, r7, r30] = await Promise.all([
+    const [stockProducts, r7, r14, r30] = await Promise.all([
       getAllShopifyProductsWithInventory(session.shop, session.accessToken, false).catch(() => [] as ReorderStockProduct[]),
       getReorderReports(session.shop, session.accessToken, back(7), iso(untilD), false),
+      getReorderReports(session.shop, session.accessToken, back(14), iso(untilD), false),
       getReorderReports(session.shop, session.accessToken, back(30), iso(untilD), false),
     ]);
     const reports = r30;
@@ -4010,7 +4013,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const id = numId(p.id);
       const perDay7 = rateOf(r7, id, 7);
       const perDay30 = rateOf(r30, id, 30);
-      const perDay = 0.6 * perDay7 + 0.4 * perDay30;
+      const perDay = Math.max(perDay7, rateOf(r14, id, 14), perDay30);
       const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
       byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100 };
     }
@@ -38359,8 +38362,8 @@ function FactoryOperationsPanel({
   }, [data]);
   const prio = prioFetcher.data?.byProduct ?? null;
   const prioOf = (o: FactoryOpsOrder) => (o.source !== "collection" && o.productId && prio ? prio[o.productId] ?? null : null);
-  const cuttingOrders = useMemo(() => {
-    const list = [...byStage.on_order];
+  const prioritySort = (input: FactoryOpsOrder[]) => {
+    const list = [...input];
     const rank = (o: FactoryOpsOrder) => {
       const p = prioOf(o);
       if (o.source === "collection") return [2, o.eta ? new Date(o.eta).getTime() : Number.MAX_SAFE_INTEGER] as const;
@@ -38368,8 +38371,9 @@ function FactoryOperationsPanel({
       return [1, -(p?.perDay ?? 0)] as const;
     };
     return list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [byStage, prio]);
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const cuttingOrders = useMemo(() => prioritySort(byStage.on_order), [byStage, prio]);
   const urgency = (o: FactoryOpsOrder) => {
     if (o.source === "collection") return null;
     if (!prio) return prioFetcher.state !== "idle" ? { text: "Checking sales…", color: "#6b7280", bg: "#f3f4f6" } : null;
@@ -38394,9 +38398,9 @@ function FactoryOperationsPanel({
   // Stage → { orders it can work on, capacity per size }.
   const stageView = (st: FactoryStage): { orders: FactoryOpsOrder[]; capacity?: (o: FactoryOpsOrder) => Record<string, number> } => {
     const i = FACTORY_STAGES.indexOf(st);
-    if (i === 0) return { orders: byStage.on_order };
+    if (i === 0) return { orders: cuttingOrders };
     const prev = FACTORY_STAGES[i - 1];
-    return { orders: readyFor(prev), capacity: doneAt(prev) };
+    return { orders: prioritySort(readyFor(prev)), capacity: doneAt(prev) };
   };
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -38424,7 +38428,7 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
           <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
-          <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = 60% last 7 days + 40% last 30 days, so what&rsquo;s selling right now counts most. New-collection items come after, by ETA.</p>
+          <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
           <FactoryOrderTable orders={cuttingOrders} urgency={urgency} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
@@ -38457,6 +38461,7 @@ function FactoryOperationsPanel({
               restockSettings={restockSettings}
               shopDomain={shopDomain}
               emptyText={`Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
+              urgency={urgency}
               cutting={{ stage: st, map: data.stages[st], staff: data.staff.staff, capacity: view.capacity, history: data.stages, mistakes: data.mistakes }}
             />
           </div>
