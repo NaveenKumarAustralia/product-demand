@@ -284,11 +284,16 @@ async function loadFactoryJson<T>(key: string, fallback: T): Promise<T> {
 type FactoryPrioOverride = { move: "top" | "later"; reason: string; by: string; at: string; title?: string };
 const FACTORY_PRIO_OVERRIDES_KEY = "factory-prio-overrides-v1";
 const FACTORY_PRIO_REASONS_KEY = "factory-prio-reasons-v1"; // history, kept even after a pin is removed
+// Koku's own row order per stage tab (drag the number / tick + move), like the
+// Collections sheet. stage → order keys top-to-bottom. New orders not in the
+// list slot in where the AI / rule order would put them.
+const FACTORY_MANUAL_ORDER_KEY = "factory-manual-order-v1";
 type FactoryAiRank = { key: string; reason: string };
 type FactoryOpsData = {
   orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>;
   mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>;
   overrides: Record<string, FactoryPrioOverride>;
+  manualOrder: Record<string, string[]>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
 };
 
@@ -337,6 +342,11 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
   const overridesPromise = loadFactoryJson<Record<string, FactoryPrioOverride>>(FACTORY_PRIO_OVERRIDES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
+  const manualOrderPromise = loadFactoryJson<Record<string, string[]>>(FACTORY_MANUAL_ORDER_KEY, {}).then((v) => {
+    const out: Record<string, string[]> = {};
+    for (const [st, keys] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) if (Array.isArray(keys)) out[st] = keys.filter((k) => typeof k === "string");
+    return out;
+  });
   const aiPlanPromise = loadFactoryJson<{ builtAt?: string; forDate?: string; ai?: boolean; stages?: Record<string, Array<{ key: string; aiRank?: number; aiReason?: string }>> } | null>("factory-plan-v1", null).then((p) => {
     if (!p?.stages) return null;
     const stages: Record<string, FactoryAiRank[]> = {};
@@ -483,7 +493,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, aiPlan: await aiPlanPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, aiPlan: await aiPlanPromise };
 }
 
 type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number; sale: boolean };
@@ -4226,6 +4236,25 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       delete next[orderKey];
     }
     await prisma.portalSetting.upsert({ where: { key: FACTORY_PRIO_OVERRIDES_KEY }, create: { key: FACTORY_PRIO_OVERRIDES_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
+    return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_manual_order") {
+    // Save Koku's own top-to-bottom order for one stage tab (or clear it with
+    // reset=1 so the tab goes back to the AI / rule order).
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const stage = String(form.get("stage") ?? "");
+    if (!(FACTORY_STAGES as readonly string[]).includes(stage)) return Response.json({ ok: false, error: "Unknown stage" }, { status: 400 });
+    let keys: string[] = [];
+    try {
+      const parsed = JSON.parse(String(form.get("keys") ?? "[]"));
+      if (Array.isArray(parsed)) keys = parsed.filter((k): k is string => typeof k === "string" && k.length > 0 && k.length < 200).slice(0, 3000);
+    } catch { /* bad JSON → treat as empty */ }
+    const map = await loadFactoryJson<Record<string, string[]>>(FACTORY_MANUAL_ORDER_KEY, {});
+    const next: Record<string, string[]> = { ...(map && typeof map === "object" && !Array.isArray(map) ? map : {}) };
+    if (form.get("reset") === "1" || !keys.length) delete next[stage];
+    else next[stage] = keys;
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
     return jsonResponse({ ok: true });
   }
 
@@ -8087,6 +8116,8 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (intent === "set_collection_fabric_status" || intent === "set_collection_order_status" || intent === "set_collection_fabric_link" || intent === "set_collection_release_date") return false;
   if (intent === "set_collection_groups") return false;
   if (intent === "set_collection_tile_order") return false;
+  // Factory Operations row order is kept in local state; no reload needed.
+  if (intent === "factory_manual_order") return false;
   // Match-and-lock patches the row locally (per-row) or reloads (bulk); no heavy loader re-run.
   if (intent === "match_shopify_and_lock") return false;
   if (intent === "update_column_widths" || intent === "update_packing_column_widths" || intent === "update_photoshoot_column_widths" || intent === "update_jj_column_widths") return false;
@@ -38391,8 +38422,12 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
 }
 
 function FactoryOrderTable({
-  orders, restockSettings, emptyText, cutting, urgency, pins,
+  orders, restockSettings, emptyText, cutting, urgency, pins, reorder,
 }: {
+  // Number column with drag / tick + move, like the Collections sheet.
+  // save(keys) gets the full new top-to-bottom order; reset() goes back to the
+  // AI / rule order. Left out (Ready tab) → plain numbers, no moving.
+  reorder?: { save: (keys: string[]) => void; reset: () => void; custom: boolean };
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
   shopDomain?: string | null;
@@ -38416,6 +38451,66 @@ function FactoryOrderTable({
     try { const v = Number(localStorage.getItem("restock-sales-window-days")); return [1, 7, 14, 30, 90].includes(v) ? v : 30; } catch { return 30; }
   });
   const changeSalesWindow = (d: number) => { setSalesWindowDays(d); try { localStorage.setItem("restock-sales-window-days", String(d)); } catch { /* ignore */ } };
+  // ── Row moving (same feel as Collections) ──
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [movePos, setMovePos] = useState("");
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const dragFromRef = useRef<number | null>(null);
+  const dragOverRef = useRef<number | null>(null);
+  const keysNow = orders.map((o) => o.key);
+  const moveRowTo = (from: number, to: number) => {
+    if (!reorder || from === to || from < 0 || to < 0 || from >= keysNow.length || to >= keysNow.length) return;
+    const next = [...keysNow];
+    const [k] = next.splice(from, 1);
+    next.splice(to, 0, k);
+    reorder.save(next);
+  };
+  const moveSelected = (target: "top" | "bottom" | number) => {
+    if (!reorder || !selectedKeys.size) return;
+    const picked = keysNow.filter((k) => selectedKeys.has(k));
+    const rest = keysNow.filter((k) => !selectedKeys.has(k));
+    const at = target === "top" ? 0 : target === "bottom" ? rest.length : Math.max(0, Math.min(rest.length, Math.round(target) - 1));
+    reorder.save([...rest.slice(0, at), ...picked, ...rest.slice(at)]);
+  };
+  const commitMovePos = () => {
+    const pos = Number(movePos.trim());
+    if (!Number.isFinite(pos) || pos < 1) return;
+    moveSelected(pos);
+    setMovePos("");
+  };
+  // Pointer events (not HTML5 drag) — same as Collections, works in Safari too.
+  const startRowDrag = (from: number) => {
+    dragFromRef.current = from; dragOverRef.current = from;
+    setDragIdx(from); setDragOverIdx(from);
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.userSelect = "none";
+    const onMove = (e: PointerEvent) => {
+      const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+      const scroller = el?.closest(".portal-table-scroll") as HTMLElement | null;
+      if (scroller) {
+        const r = scroller.getBoundingClientRect();
+        if (e.clientY < r.top + 56) scroller.scrollTop -= 16;
+        else if (e.clientY > r.bottom - 56) scroller.scrollTop += 16;
+      }
+      const attr = (el?.closest("tr[data-fo-row-idx]") as HTMLElement | null)?.getAttribute("data-fo-row-idx");
+      if (attr == null) return;
+      const over = Number(attr);
+      if (dragOverRef.current !== over) { dragOverRef.current = over; setDragOverIdx(over); }
+    };
+    const onUp = () => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.body.style.userSelect = prevUserSelect;
+      const f = dragFromRef.current, o = dragOverRef.current;
+      if (f != null && o != null && f !== o) moveRowTo(f, o);
+      dragFromRef.current = null; dragOverRef.current = null;
+      setDragIdx(null); setDragOverIdx(null);
+    };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+  };
+  const floatBtn: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.16)", color: "#fff", border: "none", borderRadius: 9, padding: "9px 13px", fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
   const printOrder = printKey ? orders.find((o) => o.key === printKey) : undefined;
   const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
@@ -38460,10 +38555,40 @@ function FactoryOrderTable({
         onClose={() => setPrintKey(null)}
       />
     )}
+    {reorder?.custom ? (
+      <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 8px", fontSize: 12.5, color: "#374151", fontWeight: 600 }}>
+        <span>✋ Your own order is on for this tab. New orders slot in where the AI would put them.</span>
+        <button type="button" onClick={() => { reorder.reset(); setSelectedKeys(new Set()); }} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#0f766e" }}>Reset to AI order</button>
+      </div>
+    ) : null}
+    {/* Floating bottom-centre "move to" bar for ticked rows (same as Collections). */}
+    {reorder && selectedKeys.size > 0 ? (
+      <div style={{ position: "fixed", left: "50%", bottom: "max(20px, env(safe-area-inset-bottom, 0px))", transform: "translateX(-50%)", zIndex: 60, display: "flex", alignItems: "center", gap: 10, background: "#1f2937", color: "#fff", borderRadius: 14, padding: "10px 14px", boxShadow: "0 16px 44px rgba(0,0,0,0.42)", maxWidth: "calc(100vw - 24px)", flexWrap: "wrap", justifyContent: "center" }}>
+        <span style={{ fontSize: 14, fontWeight: 800, opacity: 0.92 }}>{selectedKeys.size} selected</span>
+        <div style={{ width: 1, height: 22, background: "rgba(255,255,255,0.2)" }} />
+        <button type="button" onClick={() => moveSelected("top")} style={floatBtn} title="Move selected rows to the top">⤒ Move to top</button>
+        <button type="button" onClick={() => moveSelected("bottom")} style={floatBtn} title="Move selected rows to the bottom">⤓ Move to bottom</button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.1)", borderRadius: 9, padding: "4px 5px 4px 10px" }}>
+          <span style={{ fontSize: 13, fontWeight: 700 }}>Move to position</span>
+          <input
+            type="number"
+            min={1}
+            value={movePos}
+            onChange={(e) => setMovePos(e.currentTarget.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitMovePos(); } }}
+            placeholder="#"
+            style={{ width: 58, padding: "7px 8px", borderRadius: 7, border: "none", fontSize: 14, fontWeight: 700, textAlign: "center", outline: "none" }}
+          />
+          <button type="button" onClick={commitMovePos} disabled={!movePos.trim()} style={{ ...floatBtn, background: movePos.trim() ? "#0d9488" : "rgba(255,255,255,0.12)", cursor: movePos.trim() ? "pointer" : "default" }}>Go</button>
+        </div>
+        <button type="button" onClick={() => setSelectedKeys(new Set())} style={{ ...floatBtn, background: "transparent", opacity: 0.75 }} title="Clear selection">✕</button>
+      </div>
+    ) : null}
     <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 260px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
       <table style={fo.gtable}>
         <thead>
           <tr>
+            <th style={{ ...fo.gth, width: 48, minWidth: 48, textAlign: "center", left: 0, zIndex: 50 }} title={reorder ? "Drag the number to move a row, or tick rows and move them" : undefined}>#</th>
             <th style={{ ...fo.gth, width: 104 }}>Picture</th>
             <th style={{ ...fo.gth, width: 104 }}>Fabric</th>
             <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
@@ -38477,7 +38602,7 @@ function FactoryOrderTable({
           </tr>
         </thead>
         <tbody>
-          {orders.map((o) => {
+          {orders.map((o, rIdx) => {
             const so = statusOpt(o.supplierStatus);
             const po = priorityOpt(o.priority);
             const overdue = factoryIsOverdue(o);
@@ -38496,7 +38621,36 @@ function FactoryOrderTable({
             const hasDropdown = Boolean(o.productId || urgNode || aiNode);
             return (
               <Fragment key={o.key}>
-              <tr>
+              <tr
+                data-fo-row-idx={rIdx}
+                onPointerDown={reorder ? (e) => {
+                  // Only the number cell starts a drag; everything else clicks as normal.
+                  if (e.button !== 0) return;
+                  if (!(e.target as HTMLElement).closest("[data-row-drag-handle]")) return;
+                  if ((e.target as HTMLElement).closest("input")) return;
+                  e.preventDefault();
+                  startRowDrag(rIdx);
+                } : undefined}
+                style={{
+                  ...(dragIdx === rIdx ? { opacity: 0.4 } : {}),
+                  ...(dragOverIdx === rIdx && dragIdx !== rIdx ? { boxShadow: "inset 0 3px 0 #0d9488" } : {}),
+                }}
+              >
+                {reorder ? (
+                  <RowNumberCell
+                    rowNumber={rIdx + 1}
+                    dragHandle
+                    selected={selectedKeys.has(o.key)}
+                    onToggleSelect={() => setSelectedKeys((cur) => { const n = new Set(cur); if (n.has(o.key)) n.delete(o.key); else n.add(o.key); return n; })}
+                    actions={[
+                      { label: "Move to top", onClick: () => moveRowTo(rIdx, 0) },
+                      { label: "Move to bottom", onClick: () => moveRowTo(rIdx, keysNow.length - 1) },
+                      ...(reorder.custom ? [{ label: "Reset to AI order", onClick: () => reorder.reset() }] : []),
+                    ]}
+                  />
+                ) : (
+                  <td style={s.rowNumberCell}>{rIdx + 1}</td>
+                )}
                 <td style={{ ...fo.gtd, padding: 6, ...tint }}>
                   {o.productImageUrl
                     ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
@@ -38510,7 +38664,6 @@ function FactoryOrderTable({
                 </td>
                 <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
-                  {pins ? <FactoryPinControl order={o} override={pins.overrides[o.key]} /> : null}
                   {stamp ? (
                     <div
                       aria-hidden
@@ -38637,41 +38790,6 @@ function FactoryOrderTable({
 
 // The AI order is rebuilt every morning at 6 am Adelaide time. This button
 // rebuilds it right now (e.g. after big changes).
-// ⬆ Top / ⬇ Later with a reason. The reason teaches the morning AI.
-function FactoryPinControl({ order, override }: { order: FactoryOpsOrder; override?: FactoryPrioOverride }) {
-  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
-  const [mode, setMode] = useState<"top" | "later" | null>(null);
-  const [reason, setReason] = useState("");
-  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setMode(null); setReason(""); } }, [fetcher.state, fetcher.data]);
-  const busy = fetcher.state !== "idle";
-  const small: React.CSSProperties = { border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "1px 7px", fontSize: 11.5, fontWeight: 700, cursor: "pointer", color: "#374151" };
-  if (override) {
-    return (
-      <div style={{ marginTop: 4, fontSize: 12, fontWeight: 700, color: override.move === "top" ? "#9d174d" : "#6b7280" }} onClick={(e) => e.stopPropagation()}>
-        {override.move === "top" ? "📌 Pinned to top" : "⬇ Moved later"}{override.reason ? ` — ${override.reason}` : ""}{" "}
-        <button type="button" style={small} disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_prio_override", orderKey: order.key, move: "clear" })}>Undo</button>
-      </div>
-    );
-  }
-  return (
-    <div style={{ marginTop: 4 }} onClick={(e) => e.stopPropagation()}>
-      {mode ? (
-        <div style={{ display: "flex", gap: 4, alignItems: "center", flexWrap: "wrap" }}>
-          <input autoFocus value={reason} onChange={(e) => setReason(e.currentTarget.value)} placeholder={mode === "top" ? "Why first? e.g. wholesale order" : "Why later? e.g. fabric not here"} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "3px 6px", fontSize: 12, minWidth: 180 }}
-            onKeyDown={(e) => { if (e.key === "Enter") submitPortalCell(fetcher, { intent: "factory_prio_override", orderKey: order.key, move: mode, reason, title: order.productTitle }); }} />
-          <button type="button" style={{ ...small, background: "#0d9488", color: "#fff", borderColor: "#0d9488" }} disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_prio_override", orderKey: order.key, move: mode, reason, title: order.productTitle })}>Save</button>
-          <button type="button" style={small} onClick={() => setMode(null)}>×</button>
-        </div>
-      ) : (
-        <div style={{ display: "flex", gap: 4 }}>
-          <button type="button" style={small} title="Put this first, with a reason" onClick={() => setMode("top")}>⬆ Top</button>
-          <button type="button" style={small} title="Push this down, with a reason" onClick={() => setMode("later")}>⬇ Later</button>
-        </div>
-      )}
-    </div>
-  );
-}
-
 // The long "how this tab works" notes, folded into a small dropdown so the
 // table sits right under the title. Closed by default.
 function FactoryHelp({ children }: { children: React.ReactNode }) {
@@ -38732,7 +38850,7 @@ function FactoryStockRows({
   return (
     <>
       <tr>
-        <td style={blank} /><td style={blank} />
+        <td style={blank} /><td style={blank} /><td style={blank} />
         <td style={{ ...blank, verticalAlign: "middle" }}>{stockNote}</td>
         <td style={blank} />
         <td style={label}>Shopify</td>
@@ -38744,7 +38862,7 @@ function FactoryStockRows({
         <td style={blank} /><td style={blank} />
       </tr>
       <tr>
-        <td style={blank} /><td style={blank} />
+        <td style={blank} /><td style={blank} /><td style={blank} />
         <td style={{ ...blank, verticalAlign: "middle" }}>{salesNote}</td>
         <td style={blank} />
         <td style={label}>
@@ -38776,7 +38894,7 @@ function FactoryPlanRebuild() {
   const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
   return (
     <p style={fo.sectionNote}>
-      📋 Every morning at 6 am Adelaide time the AI looks at sales, stock, trends, sale items, new collections and your ⬆/⬇ pins (with your reasons) and sets tomorrow&rsquo;s order for every stage. Heads hand out work from these tabs.{" "}
+      📋 Every morning at 6 am Adelaide time the AI looks at sales, stock, trends, sale items, new collections and sets tomorrow&rsquo;s order for every stage. Heads hand out work from these tabs.{" "}
       <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
         {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
       </button>
@@ -38784,6 +38902,28 @@ function FactoryPlanRebuild() {
       {fetcher.data?.error ? <span style={{ marginLeft: 8, color: "#b91c1c" }}>{fetcher.data.error}</span> : null}
     </p>
   );
+}
+
+// Put a stage's rows in Koku's saved order. Rows he hasn't placed yet (new
+// orders) keep their spot next to the row the auto order puts just above them.
+function applyFactoryManualOrder(auto: FactoryOpsOrder[], saved: string[] | undefined): FactoryOpsOrder[] {
+  if (!saved?.length) return auto;
+  const byKey = new Map(auto.map((o) => [o.key, o]));
+  const placed = saved.filter((k) => byKey.has(k));
+  if (!placed.length) return auto;
+  const placedSet = new Set(placed);
+  // New rows grouped under the placed row that comes before them in the auto order.
+  const after = new Map<string | null, FactoryOpsOrder[]>();
+  let lastPlaced: string | null = null;
+  for (const o of auto) {
+    if (placedSet.has(o.key)) { lastPlaced = o.key; continue; }
+    const list = after.get(lastPlaced) ?? [];
+    list.push(o);
+    after.set(lastPlaced, list);
+  }
+  const out: FactoryOpsOrder[] = [...(after.get(null) ?? [])];
+  for (const k of placed) { out.push(byKey.get(k)!); out.push(...(after.get(k) ?? [])); }
+  return out;
 }
 
 function FactoryOperationsPanel({
@@ -38809,6 +38949,9 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
+  // Koku's own order per stage tab (number column drag / tick + move).
+  const [manualOrder, setManualOrder] = useState<Record<string, string[]>>(() => data?.manualOrder ?? {});
+  useEffect(() => { if (data?.manualOrder) setManualOrder(data.manualOrder); }, [data?.manualOrder]);
   // Cutting order: restock items whose store stock runs out soonest go first
   // (last 30 days of sales); new-collection items after, by their ETA.
   const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null; perDay7?: number; perDay30?: number; sale?: boolean }> }>();
@@ -38832,10 +38975,17 @@ function FactoryOperationsPanel({
       const ai = aiPos.has(o.key) ? aiPos.get(o.key)! : Number.MAX_SAFE_INTEGER;
       return [g, ai, rule[0] * 1e12 + rule[1]];
     };
-    return list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
+    const auto = list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
+    return applyFactoryManualOrder(auto, manualOrder[st]);
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const cuttingOrders = useMemo(() => prioritySort(byStage.on_order, "cutting"), [byStage, prio, data]);
+  const cuttingOrders = useMemo(() => prioritySort(byStage.on_order, "cutting"), [byStage, prio, data, manualOrder]);
+  // Save a stage's new top-to-bottom order (local first, so it moves instantly).
+  const manualFetcher = useFetcher();
+  const saveManualOrder = (st: FactoryStage, keys: string[] | null) => {
+    setManualOrder((cur) => { const n = { ...cur }; if (keys) n[st] = keys; else delete n[st]; return n; });
+    submitPortalCell(manualFetcher, keys ? { intent: "factory_manual_order", stage: st, keys: JSON.stringify(keys) } : { intent: "factory_manual_order", stage: st, reset: "1" });
+  };
   const urgency = (o: FactoryOpsOrder) => {
     if (o.source === "collection") return null;
     if (!prio) return prioFetcher.state !== "idle" ? { text: "Checking sales…", color: "#6b7280", bg: "#f3f4f6" } : null;
@@ -38848,6 +38998,11 @@ function FactoryOperationsPanel({
     const tone = d <= 14 ? { color: "#991b1b", bg: "#fee2e2" } : d <= 45 ? { color: "#92400e", bg: "#fef3c7" } : { color: "#166534", bg: "#dcfce7" };
     return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day${trend}`, ...tone };
   };
+  const reorderFor = (st: FactoryStage) => ({
+    save: (keys: string[]) => saveManualOrder(st, keys),
+    reset: () => saveManualOrder(st, null),
+    custom: Boolean(manualOrder[st]?.length),
+  });
   const pinsFor = (st: FactoryStage) => {
     const reasons = new Map((data?.aiPlan?.ai ? data.aiPlan.stages[st] ?? [] : []).map((x) => [x.key, x.reason]));
     return { overrides: data?.overrides ?? {}, aiReason: (o: FactoryOpsOrder) => reasons.get(o.key) || null };
@@ -38898,8 +39053,9 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
             <FactoryPlanRebuild />
             <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
+            <p style={fo.sectionNote}><strong>Your own order:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen &mdash; same as Collections. Each tab keeps its own order; new orders slot in where the AI would put them. <strong>Reset to AI order</strong> undoes it.</p>
           </FactoryHelp>
-          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
+          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
@@ -38937,6 +39093,7 @@ function FactoryOperationsPanel({
               emptyText={`Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
               urgency={urgency}
               pins={pinsFor(st)}
+              reorder={reorderFor(st)}
               cutting={{ stage: st, map: data.stages[st], staff: data.staff.staff, capacity: view.capacity, history: data.stages, mistakes: data.mistakes }}
             />
           </div>
