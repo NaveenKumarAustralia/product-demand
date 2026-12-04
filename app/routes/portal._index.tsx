@@ -37428,6 +37428,7 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
       return am - bm || a.full_name.localeCompare(b.full_name);
     });
   const [staffId, setStaffId] = useState<string>("");
+  const [search, setSearch] = useState<string>("");
   const [qty, setQty] = useState<string>(String(remaining || ""));
   useEffect(() => { setQty(String(remaining || "")); }, [remaining]);
   useEffect(() => {
@@ -37493,20 +37494,54 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
             <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>No staff found from Aisling. Check the Staff tab.</div>
           ) : (
             <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
-              <label style={{ flex: 2, minWidth: 180, display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#374151" }}>
-                Master
-                <select value={staffId} onChange={(e) => setStaffId(e.currentTarget.value)} style={box}>
-                  <option value="">Choose…</option>
-                  {people.some((m) => /master/i.test(m.position)) && (
-                    <optgroup label="Cutting masters">
-                      {people.filter((m) => /master/i.test(m.position)).map((m) => <option key={m.id} value={m.id}>{m.full_name}</option>)}
-                    </optgroup>
-                  )}
-                  <optgroup label="Other staff">
-                    {people.filter((m) => !/master/i.test(m.position)).map((m) => <option key={m.id} value={m.id}>{m.full_name}{m.position ? ` — ${m.position}` : ""}</option>)}
-                  </optgroup>
-                </select>
-              </label>
+              <div style={{ flexBasis: "100%", display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>Who gets it</div>
+                <input
+                  type="search"
+                  value={search}
+                  autoFocus
+                  placeholder="Search by name…"
+                  onChange={(e) => setSearch(e.currentTarget.value)}
+                  style={box}
+                />
+                {(() => {
+                  const q = search.trim().toLowerCase();
+                  const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
+                  const masters = people.filter((m) => /master/i.test(m.position) && match(m));
+                  const others = people.filter((m) => !/master/i.test(m.position) && match(m));
+                  const pill = (m: FactoryStaffMember) => {
+                    const on = String(m.id) === staffId;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setStaffId(on ? "" : String(m.id))}
+                        title={m.position || ""}
+                        style={{ border: `1px solid ${on ? "#0d9488" : "#cbd5e1"}`, background: on ? "#0d9488" : "#fff", color: on ? "#fff" : "#111827", borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
+                      >
+                        {m.full_name}
+                      </button>
+                    );
+                  };
+                  return (
+                    <div style={{ maxHeight: 200, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+                      {masters.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 4 }}>Cutting masters</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{masters.map(pill)}</div>
+                        </div>
+                      )}
+                      {others.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>Other staff</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{others.map(pill)}</div>
+                        </div>
+                      )}
+                      {!masters.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
+                    </div>
+                  );
+                })()}
+              </div>
               {!wholeOrder && <label style={{ flex: 1, minWidth: 90, display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#374151" }}>
                 Pieces
                 <input type="number" min={1} value={qty} onChange={(e) => setQty(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); }} style={box} />
