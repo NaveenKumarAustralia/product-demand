@@ -37060,6 +37060,8 @@ const FACTORY_TABS = [
   { id: "finishing", label: "Finishing" },
   { id: "checking", label: "Checking" },
   { id: "packing", label: "Packing" },
+  // Staff sits at the far right of the tab bar and opens its own page.
+  { id: "staff", label: "👥 Staff" },
 ] as const;
 type FactoryTabId = typeof FACTORY_TABS[number]["id"];
 
@@ -37123,74 +37125,62 @@ function FactoryStatCard({ label, value, sub, accent }: { label: string; value: 
   );
 }
 
-function FactoryStaffModal({ result, onClose }: { result: FactoryStaffResult; onClose: () => void }) {
+// Staff page inside Factory Operations: two tabs, read from Aisling Equation.
+// Later each person will open their own work-speed view.
+function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
+  const [group, setGroup] = useState<"fixed" | "tailors">("fixed");
   const [showInactive, setShowInactive] = useState(false);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  if (typeof document === "undefined") return null;
-  const list = result.staff
-    .filter((m) => showInactive || (m.status || "Active") === "Active")
-    .sort((a, b) => a.full_name.localeCompare(b.full_name));
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
-  const groups: Array<[string, FactoryStaffMember[]]> = [
-    ["Fixed Staff", list.filter((m) => !isContractor(m))],
-    ["Tailors & Fabricators", list.filter(isContractor)],
-  ];
-  const cell: React.CSSProperties = { padding: "7px 10px", border: "1px solid #e5e7eb", fontSize: 13 };
-  return createPortal(
-    <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={onClose}>
-      <div style={{ background: "#fff", borderRadius: 12, width: 760, maxWidth: "100%", maxHeight: "85vh", display: "flex", flexDirection: "column", boxShadow: "0 24px 60px rgba(0,0,0,0.3)", overflow: "hidden" }} onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "14px 18px", borderBottom: "1px solid #e5e7eb" }}>
-          <div>
-            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>Staff</div>
-            <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>From Aisling Equation · add or change people there</div>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <label style={{ fontSize: 12, color: "#374151", display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-              <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.currentTarget.checked)} /> Show inactive
-            </label>
-            <button type="button" onClick={onClose} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 22, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
-          </div>
-        </div>
-        <div style={{ overflow: "auto", padding: "12px 18px 18px" }}>
-          {result.error ? (
-            <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
-          ) : groups.map(([label, members]) => (
-            <div key={label} style={{ marginBottom: 18 }}>
-              <div style={{ fontWeight: 800, fontSize: 14, color: "#111827", margin: "4px 0 8px" }}>{label} <span style={{ color: "#9ca3af", fontWeight: 700 }}>{members.length}</span></div>
-              {members.length === 0 ? (
-                <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody here yet.</div>
-              ) : (
-                <table style={{ borderCollapse: "collapse", width: "100%" }}>
-                  <thead>
-                    <tr>
-                      {["Name", "Position", "Department", "Type", "Status"].map((h) => (
-                        <th key={h} style={{ ...cell, background: "#eef2f7", fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", textAlign: "left", color: "#374151" }}>{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {members.map((m) => (
-                      <tr key={m.id}>
-                        <td style={{ ...cell, fontWeight: 700 }}>{m.full_name}</td>
-                        <td style={cell}>{m.position || "—"}</td>
-                        <td style={cell}>{m.department || "—"}</td>
-                        <td style={cell}>{m.employee_type || "Fixed Staff"}</td>
-                        <td style={{ ...cell, color: (m.status || "Active") === "Active" ? "#166534" : "#9ca3af", fontWeight: 600 }}>{m.status || "Active"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          ))}
-        </div>
+  const visible = result.staff.filter((m) => showInactive || (m.status || "Active") === "Active");
+  const fixed = visible.filter((m) => !isContractor(m)).sort((a, b) => a.full_name.localeCompare(b.full_name));
+  const tailors = visible.filter(isContractor).sort((a, b) => a.full_name.localeCompare(b.full_name));
+  const members = group === "fixed" ? fixed : tailors;
+  const subTab = (id: "fixed" | "tailors", label: string, count: number) => (
+    <button type="button" onClick={() => setGroup(id)} style={{ border: "1px solid " + (group === id ? "#0d9488" : "#cbd5e1"), background: group === id ? "#0d9488" : "#fff", color: group === id ? "#fff" : "#374151", borderRadius: 8, padding: "7px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>
+      {label} <span style={{ opacity: 0.75, fontSize: 12 }}>{count}</span>
+    </button>
+  );
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+        {subTab("fixed", "Fixed Staff", fixed.length)}
+        {subTab("tailors", "Tailors & Fabricators", tailors.length)}
+        <label style={{ marginLeft: "auto", fontSize: 13, color: "#374151", display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+          <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.currentTarget.checked)} /> Show inactive
+        </label>
       </div>
-    </div>,
-    document.body,
+      <p style={fo.sectionNote}>From Aisling Equation &middot; add or change people there and refresh this page.</p>
+      {result.error ? (
+        <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
+      ) : members.length === 0 ? (
+        <div style={fo.empty}>{group === "fixed" ? "No fixed staff in Aisling yet." : "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators."}</div>
+      ) : (
+        <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 300px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
+          <table style={fo.gtable}>
+            <thead>
+              <tr>
+                <th style={{ ...fo.gth, minWidth: 200 }}>Name</th>
+                <th style={{ ...fo.gth, minWidth: 160 }}>Role / Position</th>
+                <th style={{ ...fo.gth, minWidth: 140 }}>Department</th>
+                <th style={fo.gth}>Type</th>
+                <th style={fo.gth}>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {members.map((m) => (
+                <tr key={m.id}>
+                  <td style={{ ...fo.gtd, fontWeight: 700, fontSize: 15 }}>{m.full_name}</td>
+                  <td style={{ ...fo.gtd, color: m.position ? "#111827" : "#cbd5e1" }}>{m.position || "—"}</td>
+                  <td style={{ ...fo.gtd, color: m.department ? "#111827" : "#cbd5e1" }}>{m.department || "—"}</td>
+                  <td style={fo.gtd}>{m.employee_type || "Fixed Staff"}</td>
+                  <td style={{ ...fo.gtd, color: (m.status || "Active") === "Active" ? "#166534" : "#9ca3af", fontWeight: 700 }}>{m.status || "Active"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -37364,7 +37354,6 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
-  const [staffOpen, setStaffOpen] = useState(false);
 
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -37379,16 +37368,12 @@ function FactoryOperationsPanel({
           if (t.id === "cutting") badge = byStage.on_order.length;
           else if (t.id === "packing") badge = byStage.ready.length + byStage.in_shipment.length;
           return (
-            <button key={t.id} type="button" role="tab" aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(active ? fo.tabBtnActive : {}) }}>
-              {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
+            <button key={t.id} type="button" role="tab" aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "staff" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}) }}>
+              {t.label}{t.id === "staff" && data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{data.staff.staff.length}</span> : null}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
             </button>
           );
         })}
-        <button type="button" onClick={() => setStaffOpen(true)} style={{ ...fo.tabBtn, marginLeft: "auto", color: "#0e7490", fontWeight: 700 }} title="Staff list from Aisling Equation">
-          👥 Staff{data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: "#9ca3af" }}>{data.staff.staff.length}</span> : null}
-        </button>
       </div>
-      {staffOpen && <FactoryStaffModal result={data.staff} onClose={() => setStaffOpen(false)} />}
 
       {tab === "cutting" ? (
         <div>
@@ -37396,6 +37381,8 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." />
         </div>
+      ) : tab === "staff" ? (
+        <FactoryStaffPage result={data.staff} />
       ) : tab === "packing" ? (
         <div>
           <div style={fo.sectionTitle}>Packing — ready &amp; in shipment</div>
