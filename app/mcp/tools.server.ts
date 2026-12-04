@@ -299,7 +299,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_staff_messages",
     title: "Search portal staff messages and replies",
-    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; broader searches omit them for ordinary Admins. One message may have multiple recipient copies. Use next_before_id to continue.",
+    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; Fabric row messages require current Fabric page access. Broader searches omit inaccessible rows. One message may have multiple recipient copies. Use next_before_id to continue.",
     inputSchema: { type: "object", properties: {
       recipient_id: { type: "string", maxLength: 200 },
       title: { type: "string", maxLength: 200 },
@@ -331,19 +331,23 @@ const readTools: ToolDef[] = [
       // Collection Hub checklists and their conversations share the same
       // conservative Super Admin boundary. A broad message search must not
       // bypass it. Re-read the current account rather than trusting token age.
-      const actor = await portalUserDirectory.getUser(ctx.principal.portalUserId);
-      if (!actor || actor.active !== true || actor.isAdmin !== true) {
+      const rows = await prisma.$transaction(async tx => {
+      const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+      const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+      if (!actor?.admin || actor.active !== true) {
         throw new ToolInputError("Staff message access requires an active Admin");
       }
       const hubEntities = ["collection_group", "collection_sheet", "collection_task"];
-      if (!actor.isSuperAdmin && entityType && hubEntities.includes(entityType)) {
-        throw new ToolInputError("Collection Hub messages require an active Super Admin");
+      const excludedEntities = actor.role === "superadmin" ? [] : [...hubEntities];
+      if (!canReadPortalPage(actor, "fabric")) excludedEntities.push("fabric_row");
+      if (entityType && excludedEntities.includes(entityType)) {
+        throw new ToolInputError(entityType === "fabric_row" ? "Fabric messages require current Fabric page access" : "Collection Hub messages require an active Super Admin");
       }
-      const rows = await prisma.portalMessage.findMany({
+      return tx.portalMessage.findMany({
         where: {
           ...(recipientId ? { userId: recipientId } : {}),
           ...(title ? { productTitle: { contains: title, mode: "insensitive" as const } } : {}),
-          ...(entityType ? { entityType } : actor.isSuperAdmin ? {} : { entityType: { notIn: hubEntities } }),
+          ...(entityType ? { entityType } : excludedEntities.length ? { entityType: { notIn: excludedEntities } } : {}),
           ...(orderId !== undefined ? { orderId } : {}),
           ...(entityKey ? { entityKey } : {}),
           ...(field ? { field } : {}),
@@ -359,6 +363,7 @@ const readTools: ToolDef[] = [
           field: true, parentMessageId: true, body: true, readAt: true, createdAt: true, editedAt: true,
         },
       });
+      }, { isolationLevel: "RepeatableRead" });
       const messages = rows.slice(0, limit);
       return { structured: {
         messages,

@@ -700,7 +700,30 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal((await call("cancel_change", { change_id: preview.structuredContent.change_id }, bearer)).structuredContent.status, "cancelled");
     assert.deepEqual(await allMessages(), originals);
     assert.deepEqual(await readSheet(), expectedSheets);
-    const thread = await call("list_staff_messages", { entity_type: "fabric_row", order_id: 0, entity_key: "ci-fabric", field: "notes" }, bearer);
+    const threadArgs = { entity_type: "fabric_row", order_id: 0, entity_key: "ci-fabric", field: "notes" };
+    const usersBeforeThread = (await db.portalSetting.findUniqueOrThrow({where:{key:userKey}})).value;
+    let thread;
+    try {
+      const setThreadGrant = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeThread.map(u=>u.id==="ci-admin"?{...u,role:"admin",pageAccess}:u)}});
+      await setThreadGrant({reorder:true});
+      const denied = await call("list_staff_messages",threadArgs,bearer);
+      assert.equal(denied.isError,true);
+      assert.match(denied.structuredContent.error,/Fabric page access/);
+      for (const filters of [{entity_key:"ci-fabric"},{order_id:0},{field:"notes"},{recipient_id:exactIds[0]}]) {
+        const broad = await call("list_staff_messages",filters,bearer);
+        assert.equal(broad.isError,false);
+        assert.ok(broad.structuredContent.messages.every(m=>m.entityType!=="fabric_row"));
+      }
+      await setThreadGrant({fabric:true});
+      thread = await call("list_staff_messages",threadArgs,bearer);
+      assert.equal(thread.isError,false);
+      await setThreadGrant({});
+      assert.equal((await call("list_staff_messages",threadArgs,bearer)).isError,true,"revocation applies to same bearer");
+      assert.deepEqual(await allMessages(),originals);
+      assert.deepEqual(await readSheet(),expectedSheets);
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeThread}});
+    }
     assert.equal(thread.isError, false);
     assert.deepEqual(thread.structuredContent.messages.map(m => m.id).sort((a,b) => a-b), originals.map(m => m.id));
     assert.deepEqual(await allMessages(), originals, "reading thread must not mark messages read");
