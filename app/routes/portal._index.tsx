@@ -1,5 +1,5 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
-import { authorizeThread } from "../mcp/portal-thread-access.server";
+import { authorizeThread, authorizeReplyParent } from "../mcp/portal-thread-access.server";
 import { canAccessDesignAction } from "../mcp/design-action-access.js";
 import { loadCollectionWorkbook, getCollectionWorkbookImage } from "../mcp/collection-xlsx-media.js";
 import bcrypt from "bcryptjs";
@@ -14,7 +14,7 @@ import prisma from "../db.server";
 import { updateManualRestockQuantity } from "../mcp/manual-restock-quantity.js";
 import { scopedCollectionTaskIndex, matchesCollectionTaskView, CollectionTaskConflictError } from "../mcp/collection-task-mutation-guard.js";
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
-import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessage, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
+import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessageOn, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
 import {
   readAllCollectionTasks, readCollectionTasksForMutation, writeCollectionTaskMutation, openTaskCountsByScope,
   COLLECTION_HUB_NOTE_FIELD, GROUP_NOTE_ENTITY, SHEET_NOTE_ENTITY,
@@ -3890,16 +3890,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (intent === "create_thread_reply") {
     // Reply to a message — pings the parent's author + every other
     // participant in the thread + anyone explicitly @-tagged.
-    const parentMessageId = Number(form.get("parentMessageId"));
+    const rawId = String(form.get("parentMessageId") ?? "");
+    const parentMessageId = Number(rawId);
     const body = String(form.get("body") ?? "").trim();
-    if (!parentMessageId || !body || !currentUser) return null;
-    const { replyIds } = await createReplyMessage({
-      parentMessageId,
-      fromUserId: currentUser.id,
-      fromName: currentUser.name,
-      body,
-    });
-    return jsonResponse({ ok: true, replyIds });
+    const reject = (status: number) => Response.json({ok:false,error:status===400?"Invalid reply":"Forbidden"}, {status,headers:{"Cache-Control":"no-store"}});
+    if (!/^[1-9][0-9]*$/.test(rawId) || !Number.isSafeInteger(parentMessageId) || parentMessageId > 2147483647 || !body) return reject(400);
+    return await prisma.$transaction(async tx => {
+      const actor = await readPortalRequestIdentity(tx, request, sessionKey);
+      if (!actor) return reject(403);
+      const locked = await tx.$queryRaw<{id:number}[]>`SELECT "id" FROM "PortalMessage" WHERE "id" = ${parentMessageId} FOR SHARE`;
+      if (locked.length !== 1) return reject(403);
+      const parent = await tx.portalMessage.findUnique({where:{id:parentMessageId}});
+      if (!parent || !await authorizeReplyParent(tx, actor, parent)) return reject(403);
+      const {replyIds} = await createReplyMessageOn(tx, {parentMessageId,fromUserId:actor.id,fromName:actor.name,body});
+      if (!replyIds.length) throw new Error("Reply parent disappeared");
+      return jsonResponse({ok:true,replyIds});
+    }, {isolationLevel:"Serializable"});
   }
 
   if (intent === "update_thread_original") {

@@ -1035,6 +1035,58 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         if(savedResolved) await db.portalSetting.upsert({where:{key:resolvedKey},create:{key:resolvedKey,value:savedResolved.value},update:{value:savedResolved.value}});
         else await db.portalSetting.deleteMany({where:{key:resolvedKey}});
       }
+      // Staff browser reply: parent authorization, signed sender and atomic recipient copies.
+      const groupKey = "collections-groups-v1";
+      const savedGroups = await db.portalSetting.findUnique({where:{key:groupKey}});
+      const replyIds = [];
+      const reply = (id, body="CI scoped reply") => portalAction(new URLSearchParams({intent:"create_thread_reply",parentMessageId:String(id),body,fromName:"Spoofed",fromUserId:"spoofed"}));
+      try {
+        await db.portalSetting.upsert({where:{key:groupKey},create:{key:groupKey,value:{groups:[{id:"ci-reply-group",name:"CI group",collectionIds:[countCollection.id]}]}},update:{value:{groups:[{id:"ci-reply-group",name:"CI group",collectionIds:[countCollection.id]}]}}});
+        const sheetParent = await db.portalMessage.create({data:{orderId:countCollection.id,entityType:"collection_sheet",entityKey:null,field:"hub_note",userId:"ci-admin",userName:"Synthetic Admin",body:"CI sheet parent"}});
+        const groupParent = await db.portalMessage.create({data:{orderId:0,entityType:"collection_group",entityKey:"ci-reply-group",field:"hub_note",userId:"ci-admin",userName:"Synthetic Admin",body:"CI group parent"}});
+        const absentGroup = await db.portalMessage.create({data:{orderId:0,entityType:"collection_group",entityKey:"ci-missing-group",field:"hub_note",userId:"ci-admin",userName:"Synthetic Admin",body:"CI missing group"}});
+        createdCountMessages.push(sheetParent,groupParent,absentGroup);
+        await grantCount({restock:true});
+        const beforeReplies = await db.portalMessage.findMany({orderBy:{id:"asc"}});
+        assert.equal((await reply("1e2")).status,400);
+        assert.equal((await reply(createdCountMessages[0].id," ")).status,400);
+        for (const parent of [createdCountMessages[1],createdCountMessages[2],createdCountMessages[5],createdCountMessages[8],sheetParent,groupParent]) assert.equal((await reply(parent.id)).status,403);
+        assert.equal((await reply(2147483647)).status,403);
+        assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),beforeReplies,"denied reply preserves messages");
+        const expectReply = async parent => {
+          const response = await reply(parent.id);
+          assert.equal(response.status,200);
+          const data = await response.json();
+          assert.ok(data.ok && data.replyIds.length>0);
+          replyIds.push(...data.replyIds);
+          const rows = await db.portalMessage.findMany({where:{id:{in:data.replyIds}}});
+          assert.equal(rows.length,data.replyIds.length);
+          assert.ok(rows.every(m=>m.parentMessageId===parent.id && m.entityType===parent.entityType && m.orderId===parent.orderId && m.entityKey===parent.entityKey && m.field===parent.field && m.fromName==="Synthetic Admin" && m.body==="CI scoped reply" && m.logicalMessageId));
+          assert.equal(new Set(rows.map(m=>m.logicalMessageId)).size,1);
+          assert.equal((await reply(rows[0].id)).status,403,"nested replies are not a supported UI action");
+        };
+        await expectReply(createdCountMessages[0]);
+        await grantCount({"jj-restock":true});
+        await expectReply(createdCountMessages[1]);
+        await grantCount({samples:true});
+        await expectReply(createdCountMessages[5]);
+        await grantCount({fabric:true});
+        await expectReply(createdCountMessages[8]);
+        assert.equal((await reply(createdCountMessages[9].id)).status,403);
+        await grantCount({collections:true});
+        await expectReply(createdCountMessages[2]);
+        await expectReply(sheetParent);
+        assert.equal((await reply(createdCountMessages[3].id)).status,403);
+        assert.equal((await reply(groupParent.id)).status,403);
+        await grantCount({collections:true,"jj-new-products":true});
+        await expectReply(groupParent);
+        assert.equal((await reply(absentGroup.id)).status,403);
+        assert.deepEqual(await db.portalMessage.findMany({where:{id:{notIn:replyIds}},orderBy:{id:"asc"}}),beforeReplies,"only new reply rows are added");
+      } finally {
+        await db.portalMessage.deleteMany({where:{id:{in:replyIds}}});
+        if(savedGroups) await db.portalSetting.upsert({where:{key:groupKey},create:{key:groupKey,value:savedGroups.value},update:{value:savedGroups.value}});
+        else await db.portalSetting.deleteMany({where:{key:groupKey}});
+      }
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
       await db.portalMessage.deleteMany({where:{id:{in:createdCountMessages.map(m=>m.id)}}});

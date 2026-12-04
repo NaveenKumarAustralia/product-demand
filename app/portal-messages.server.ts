@@ -3,7 +3,7 @@ import { logicalCopyIdentity } from "./mcp/logical-message-identity.js";
 import { sampleUnreadMentionFilter } from "./mcp/sample-note-notification-filter.js";
 import prisma from "./db.server";
 import { resolveReplyRecipientsOn } from "./mcp/staff-reply-store.js";
-import type { PortalMessage } from "@prisma/client";
+import type { PortalMessage, Prisma } from "@prisma/client";
 
 export const PORTAL_USERS_KEY = "supplier-portal-users-v1";
 
@@ -262,20 +262,20 @@ export async function resolveReplyRecipients({
     normalizePortalMessageUsers,taggedUsersFromText) as {parent:PortalMessage; recipientsByUserId:Map<string,PortalMessageUser>} | null;
 }
 
-export async function createReplyMessage({
+type ReplyInput = { parentMessageId: number; fromUserId: string; fromName: string; body: string; expectedRecipientIds?: string[] };
+
+export async function createReplyMessage(input: ReplyInput): Promise<{ replyIds: number[] }> {
+  return prisma.$transaction(tx => createReplyMessageOn(tx, input));
+}
+
+export async function createReplyMessageOn(tx: Prisma.TransactionClient, {
   parentMessageId,
   fromUserId,
   fromName,
   body,
   expectedRecipientIds,
-}: {
-  parentMessageId: number;
-  fromUserId: string;
-  fromName: string;
-  body: string;
-  expectedRecipientIds?: string[];
-}): Promise<{ replyIds: number[] }> {
-  const resolved = await resolveReplyRecipients({ parentMessageId, fromUserId, body });
+}: ReplyInput): Promise<{ replyIds: number[] }> {
+  const resolved = await resolveReplyRecipientsOn(tx, {parentMessageId,fromUserId,body}, normalizePortalMessageUsers, taggedUsersFromText) as {parent:PortalMessage; recipientsByUserId:Map<string,PortalMessageUser>} | null;
   if (!resolved) return { replyIds: [] };
   const { parent, recipientsByUserId } = resolved;
   if (expectedRecipientIds && JSON.stringify([...recipientsByUserId.keys()].sort()) !== JSON.stringify(expectedRecipientIds)) {
@@ -289,7 +289,7 @@ export async function createReplyMessage({
   // it doesn't show in their own bell. This is what makes
   // "replying to yourself" actually save the reply text.
   if (!recipientsByUserId.size) {
-    const created = await prisma.portalMessage.create({
+    const created = await tx.portalMessage.create({
       data: {
         userId: fromUserId,
         userName: fromName,
@@ -327,7 +327,7 @@ export async function createReplyMessage({
     body: body.trim(),
     createdAt,
   }));
-  const created = await prisma.$transaction(rows.map((data) => prisma.portalMessage.create({ data, select: { id: true } })));
+  const created = await Promise.all(rows.map((data) => tx.portalMessage.create({ data, select: { id: true } })));
   return { replyIds: created.map((r) => r.id) };
 }
 
