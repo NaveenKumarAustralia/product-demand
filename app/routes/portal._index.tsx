@@ -3804,6 +3804,28 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_cut_assign_all") {
+    // Give the whole order (every size's remaining pieces) to one master.
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    const name = String(form.get("name") ?? "").trim();
+    const staffId = Number(form.get("staffId")) || 0;
+    let sizes: Record<string, number> = {};
+    try { sizes = JSON.parse(String(form.get("sizes") ?? "{}")); } catch { sizes = {}; }
+    if (!orderKey || !name) return Response.json({ ok: false, error: "Pick a master" }, { status: 400 });
+    const map = await loadFactoryCutting();
+    const at = new Date().toISOString();
+    const byOrder = { ...(map[orderKey] ?? {}) };
+    for (const [size, raw] of Object.entries(sizes)) {
+      const qty = Math.floor(Number(raw));
+      if (!size || !(qty > 0)) continue;
+      byOrder[size] = [...(byOrder[size] ?? []), { id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at, by: currentUser.name }];
+    }
+    map[orderKey] = byOrder;
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_CUTTING_KEY }, create: { key: FACTORY_CUTTING_KEY, value: map }, update: { value: map } });
+    return jsonResponse({ ok: true });
+  }
+
   if (intent === "factory_cut_assign" || intent === "factory_cut_remove") {
     // Factory Operations → Cutting: record / undo a hand-over of N pieces of
     // one size to a master. Super Admin only, like the page itself.
@@ -37222,12 +37244,21 @@ function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
   );
 }
 
-function FactoryCutModal({ order, size, entries, staff, onClose }: {
-  order: FactoryOpsOrder; size: string; entries: FactoryCutEntry[]; staff: FactoryStaffMember[]; onClose: () => void;
+function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
+  // size "" = the whole order (Total cell): every size's remaining pieces at once.
+  order: FactoryOpsOrder; size: string; entries: FactoryCutEntry[]; allEntries: Record<string, FactoryCutEntry[]>; staff: FactoryStaffMember[]; onClose: () => void;
 }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
-  const ordered = order.bySize[size] ?? 0;
-  const given = entries.reduce((sum, e) => sum + e.qty, 0);
+  const wholeOrder = !size;
+  const leftBySize: Record<string, number> = {};
+  for (const [sz, q] of Object.entries(order.bySize)) {
+    const g = (allEntries[sz] ?? []).reduce((sum, e) => sum + e.qty, 0);
+    if (q - g > 0) leftBySize[sz] = q - g;
+  }
+  const ordered = wholeOrder ? order.total : (order.bySize[size] ?? 0);
+  const given = wholeOrder
+    ? Object.values(allEntries).flat().reduce((sum, e) => sum + e.qty, 0)
+    : entries.reduce((sum, e) => sum + e.qty, 0);
   const remaining = Math.max(0, ordered - given);
   // Masters first (position mentions "master"), then the rest of the fixed staff.
   const people = staff
@@ -37247,8 +37278,15 @@ function FactoryCutModal({ order, size, entries, staff, onClose }: {
   const busy = fetcher.state !== "idle";
   const chosen = people.find((m) => String(m.id) === staffId);
   const save = () => {
+    if (!chosen) return;
+    if (wholeOrder) {
+      if (!Object.keys(leftBySize).length) return;
+      submitPortalCell(fetcher, { intent: "factory_cut_assign_all", orderKey: order.key, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(leftBySize) });
+      setStaffId("");
+      return;
+    }
     const n = Math.floor(Number(qty));
-    if (!chosen || !(n > 0)) return;
+    if (!(n > 0)) return;
     submitPortalCell(fetcher, { intent: "factory_cut_assign", orderKey: order.key, size, staffId: chosen.id, name: chosen.full_name, qty: n });
     setStaffId("");
   };
@@ -37259,7 +37297,7 @@ function FactoryCutModal({ order, size, entries, staff, onClose }: {
       <div style={{ background: "#fff", borderRadius: 12, width: 480, maxWidth: "100%", maxHeight: "85vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "14px 18px", borderBottom: "1px solid #e5e7eb" }}>
           <div>
-            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>✂ Give for cutting · {size}</div>
+            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>✂ Give for cutting · {wholeOrder ? "whole order" : size}</div>
             <div style={{ fontSize: 13, color: "#6b7280", marginTop: 2 }}>{order.productTitle}</div>
           </div>
           <button type="button" onClick={onClose} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 22, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
@@ -37273,15 +37311,20 @@ function FactoryCutModal({ order, size, entries, staff, onClose }: {
               </div>
             ))}
           </div>
-          {entries.length > 0 && (
+          {wholeOrder && Object.keys(leftBySize).length > 0 && (
+            <div style={{ fontSize: 13, color: "#374151" }}>
+              Will give: {Object.entries(leftBySize).map(([sz, n]) => <span key={sz} style={{ display: "inline-block", margin: "2px 6px 2px 0", padding: "2px 8px", borderRadius: 999, background: "#f1f5f9", fontWeight: 700 }}>{sz} · {n}</span>)}
+            </div>
+          )}
+          {(wholeOrder ? Object.values(allEntries).flat().length : entries.length) > 0 && (
             <div>
               <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 6 }}>Already given</div>
-              {entries.map((e) => (
+              {(wholeOrder ? Object.entries(allEntries).flatMap(([sz, list]) => list.map((e) => ({ ...e, sz }))) : entries.map((e) => ({ ...e, sz: size }))).map((e) => (
                 <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderTop: "1px solid #f1f5f9", fontSize: 14 }}>
-                  <span style={{ fontWeight: 700, flex: 1 }}>{e.name}</span>
+                  <span style={{ fontWeight: 700, flex: 1 }}>{e.name}{wholeOrder ? <span style={{ marginLeft: 6, fontSize: 12, color: "#6b7280" }}>({e.sz})</span> : null}</span>
                   <span style={{ fontWeight: 800 }}>{e.qty} pcs</span>
                   <span style={{ fontSize: 12, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
-                  <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", orderKey: order.key, size, id: e.id })} title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
+                  <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", orderKey: order.key, size: e.sz, id: e.id })} title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
                 </div>
               ))}
             </div>
@@ -37294,15 +37337,22 @@ function FactoryCutModal({ order, size, entries, staff, onClose }: {
                 Master
                 <select value={staffId} onChange={(e) => setStaffId(e.currentTarget.value)} style={box}>
                   <option value="">Choose…</option>
-                  {people.map((m) => <option key={m.id} value={m.id}>{m.full_name}{m.position ? ` — ${m.position}` : ""}</option>)}
+                  {people.some((m) => /master/i.test(m.position)) && (
+                    <optgroup label="Cutting masters">
+                      {people.filter((m) => /master/i.test(m.position)).map((m) => <option key={m.id} value={m.id}>{m.full_name}</option>)}
+                    </optgroup>
+                  )}
+                  <optgroup label="Other staff">
+                    {people.filter((m) => !/master/i.test(m.position)).map((m) => <option key={m.id} value={m.id}>{m.full_name}{m.position ? ` — ${m.position}` : ""}</option>)}
+                  </optgroup>
                 </select>
               </label>
-              <label style={{ flex: 1, minWidth: 90, display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#374151" }}>
+              {!wholeOrder && <label style={{ flex: 1, minWidth: 90, display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#374151" }}>
                 Pieces
                 <input type="number" min={1} value={qty} onChange={(e) => setQty(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); }} style={box} />
-              </label>
-              <button type="button" disabled={busy || !chosen || !(Number(qty) > 0)} onClick={save} style={{ background: chosen && Number(qty) > 0 ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 700, cursor: chosen ? "pointer" : "default" }}>
-                {busy ? "Saving…" : "Give"}
+              </label>}
+              <button type="button" disabled={busy || !chosen || (wholeOrder ? !Object.keys(leftBySize).length : !(Number(qty) > 0))} onClick={save} style={{ background: chosen && (wholeOrder ? Object.keys(leftBySize).length > 0 : Number(qty) > 0) ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 700, cursor: chosen ? "pointer" : "default" }}>
+                {busy ? "Saving…" : wholeOrder ? "Give all" : "Give"}
               </button>
             </div>
           )}
@@ -37352,6 +37402,7 @@ function FactoryOrderTable({
           order={o}
           size={cutTarget.size}
           entries={cutting.map[o.key]?.[cutTarget.size] ?? []}
+          allEntries={cutting.map[o.key] ?? {}}
           staff={cutting.staff}
           onClose={() => setCutTarget(null)}
         />
@@ -37447,20 +37498,26 @@ function FactoryOrderTable({
                   if (!cutting || !qty) return <td key={k} style={qtyStyle}>{qty ? qty : ""}</td>;
                   const given = cutting.map[o.key]?.[k] ?? [];
                   const givenQty = given.reduce((sum, e) => sum + e.qty, 0);
+                  const done = givenQty >= qty;
                   return (
-                    <td key={k} style={{ ...qtyStyle, verticalAlign: "top", padding: "6px 6px" }}>
+                    <td
+                      key={k}
+                      onClick={() => setCutTarget({ key: o.key, size: k })}
+                      title={given.length ? given.map((e) => `${e.name}: ${e.qty} pcs · ${new Date(e.at).toLocaleString()}`).join("\n") + "\nClick to give more / change" : "Click to give this size to a master for cutting"}
+                      style={{ ...qtyStyle, verticalAlign: "top", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
+                    >
                       <div>{qty}</div>
-                      {given.map((e) => (
-                        <div key={e.id} title={`${e.name} · ${e.qty} pcs · ${new Date(e.at).toLocaleString()} (by ${e.by})`} style={{ marginTop: 3, fontSize: 11, fontWeight: 700, color: "#0f766e", background: "#ccfbf1", borderRadius: 4, padding: "1px 4px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 90 }}>
-                          {e.name.split(" ")[0]} · {e.qty}
+                      {given.length ? (
+                        <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
+                          {given.map((e) => (
+                            <span key={e.id} style={{ fontSize: 10.5, fontWeight: 700, color: "#0f766e", background: "#ccfbf1", borderRadius: 999, padding: "0 6px", whiteSpace: "nowrap", maxWidth: 64, overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {e.name.split(" ")[0]} {e.qty}
+                            </span>
+                          ))}
                         </div>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => setCutTarget({ key: o.key, size: k })}
-                        title="Give pieces of this size to a master for cutting"
-                        style={{ marginTop: 4, width: "100%", border: `1px solid ${givenQty >= qty ? "#86efac" : "#0d9488"}`, background: givenQty >= qty ? "#f0fdf4" : "#fff", color: givenQty >= qty ? "#166534" : "#0d9488", borderRadius: 5, padding: "2px 4px", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
-                      >{givenQty >= qty ? "✓ Given" : "✂ Give"}</button>
+                      ) : (
+                        <div style={{ marginTop: 2, fontSize: 11, color: "#cbd5e1" }}>✂</div>
+                      )}
                     </td>
                   );
                 })}
@@ -37468,6 +37525,14 @@ function FactoryOrderTable({
                 <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc", height: 1, verticalAlign: "top" }}>
                   <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 64, alignItems: "center", gap: 6 }}>
                     <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>{o.total}</div>
+                    {cutting ? (
+                      <button
+                        type="button"
+                        onClick={() => setCutTarget({ key: o.key, size: "" })}
+                        style={{ width: "100%", background: "#fff", color: "#0d9488", border: "1px solid #0d9488", borderRadius: 6, padding: "4px 6px", fontSize: 11, fontWeight: 700, cursor: "pointer", lineHeight: 1.2 }}
+                        title="Give the whole order to one master for cutting"
+                      >✂ Give all</button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => setPrintKey(o.key)}
@@ -37543,7 +37608,7 @@ function FactoryOperationsPanel({
         <div>
           <div style={fo.sectionTitle}>Cutting — waiting to be cut</div>
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
-          <p style={fo.sectionNote}>Click <strong>✂ Give</strong> under a size to record how many pieces went to which master for cutting.</p>
+          <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
           <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ map: data.cutting, staff: data.staff.staff }} />
         </div>
       ) : tab === "staff" ? (
