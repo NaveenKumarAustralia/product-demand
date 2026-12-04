@@ -224,15 +224,19 @@ type FactoryStaffMember = {
 type FactoryStaffResult = { staff: FactoryStaffMember[]; error: string | null };
 // Cutting hand-overs: for each order (FactoryOpsOrder.key) and size, who got
 // how many pieces to cut and when. One settings map, no schema change.
-type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string };
+// returnedAt: the whole batch came back ("jama"). A batch only counts as
+// returned when ALL its pieces are back, so it's one tick per batch.
+type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string };
+type FactoryStage = "cutting" | "stitching";
+const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = { cutting: "factory-cutting-v1", stitching: "factory-stitching-v1" };
+const factoryStageOf = (v: unknown): FactoryStage => (v === "stitching" ? "stitching" : "cutting");
 type FactoryCutMap = Record<string, Record<string, FactoryCutEntry[]>>;
-const FACTORY_CUTTING_KEY = "factory-cutting-v1";
-async function loadFactoryCutting(): Promise<FactoryCutMap> {
-  const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_CUTTING_KEY }, select: { value: true } }).catch(() => null);
+async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<FactoryCutMap> {
+  const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS[stage] }, select: { value: true } }).catch(() => null);
   const v = row?.value;
   return v && typeof v === "object" && !Array.isArray(v) ? (v as FactoryCutMap) : {};
 }
-type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; cutting: FactoryCutMap };
+type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; cutting: FactoryCutMap; stitching: FactoryCutMap };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
 async function fetchAislingStaff(): Promise<FactoryStaffResult> {
@@ -277,7 +281,8 @@ function factoryNormalizeSize(raw: string): string {
 
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
-  const cuttingPromise = loadFactoryCutting();
+  const cuttingPromise = loadFactoryCutting("cutting");
+  const stitchingPromise = loadFactoryCutting("stitching");
   const rows = await prisma.supplierOrder.findMany({
     where: { status: "open" },
     select: {
@@ -408,7 +413,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, cutting: await cuttingPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, cutting: await cuttingPromise, stitching: await stitchingPromise };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -3944,7 +3949,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let sizes: Record<string, number> = {};
     try { sizes = JSON.parse(String(form.get("sizes") ?? "{}")); } catch { sizes = {}; }
     if (!orderKey || !name) return Response.json({ ok: false, error: "Pick a master" }, { status: 400 });
-    const map = await loadFactoryCutting();
+    const stage = factoryStageOf(form.get("stage"));
+    const map = await loadFactoryCutting(stage);
     const at = new Date().toISOString();
     const byOrder = { ...(map[orderKey] ?? {}) };
     for (const [size, raw] of Object.entries(sizes)) {
@@ -3953,18 +3959,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       byOrder[size] = [...(byOrder[size] ?? []), { id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at, by: currentUser.name }];
     }
     map[orderKey] = byOrder;
-    await prisma.portalSetting.upsert({ where: { key: FACTORY_CUTTING_KEY }, create: { key: FACTORY_CUTTING_KEY, value: map }, update: { value: map } });
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     return jsonResponse({ ok: true });
   }
 
-  if (intent === "factory_cut_assign" || intent === "factory_cut_remove") {
+  if (intent === "factory_cut_assign" || intent === "factory_cut_remove" || intent === "factory_cut_return") {
     // Factory Operations → Cutting: record / undo a hand-over of N pieces of
     // one size to a master. Super Admin only, like the page itself.
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
     const size = String(form.get("size") ?? "").trim();
     if (!orderKey || !size) return Response.json({ ok: false, error: "Missing order or size" }, { status: 400 });
-    const map = await loadFactoryCutting();
+    const stage = factoryStageOf(form.get("stage"));
+    const map = await loadFactoryCutting(stage);
     const list = [...(map[orderKey]?.[size] ?? [])];
     if (intent === "factory_cut_assign") {
       const qty = Math.floor(Number(form.get("qty")));
@@ -3972,6 +3979,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const staffId = Number(form.get("staffId")) || 0;
       if (!name || !Number.isFinite(qty) || qty <= 0) return Response.json({ ok: false, error: "Pick a master and a quantity" }, { status: 400 });
       list.push({ id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at: new Date().toISOString(), by: currentUser.name });
+    } else if (intent === "factory_cut_return") {
+      // Tick / un-tick "jama": the whole batch is back.
+      const id = String(form.get("id") ?? "");
+      const i = list.findIndex((e) => e.id === id);
+      if (i >= 0) {
+        list[i] = list[i].returnedAt
+          ? { ...list[i], returnedAt: undefined, returnedBy: undefined }
+          : { ...list[i], returnedAt: new Date().toISOString(), returnedBy: currentUser.name };
+      }
     } else {
       const id = String(form.get("id") ?? "");
       const i = list.findIndex((e) => e.id === id);
@@ -3980,7 +3996,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     map[orderKey] = { ...(map[orderKey] ?? {}), [size]: list };
     if (!list.length) delete map[orderKey][size];
     if (!Object.keys(map[orderKey]).length) delete map[orderKey];
-    await prisma.portalSetting.upsert({ where: { key: FACTORY_CUTTING_KEY }, create: { key: FACTORY_CUTTING_KEY, value: map }, update: { value: map } });
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     return jsonResponse({ ok: true });
   }
 
@@ -37276,7 +37292,7 @@ function usaAdminProductUrl(productId: string, shopDomain: string | null): strin
 // coming in Phase 2" state with the in-production count for context. No writes.
 const FACTORY_TABS = [
   { id: "cutting", label: "Cutting" },
-  { id: "tailoring", label: "Tailoring" },
+  { id: "stitching", label: "Stitching" },
   { id: "finishing", label: "Finishing" },
   { id: "checking", label: "Checking" },
   { id: "packing", label: "Packing" },
@@ -37404,29 +37420,40 @@ function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
   );
 }
 
-function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
+function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, allEntries, staff, onClose }: {
   // size "" = the whole order (Total cell): every size's remaining pieces at once.
+  // stage: cutting gives ordered pieces to masters; stitching gives pieces that
+  // came back from cutting (jama) to tailors / fabricators.
+  stage?: FactoryStage;
+  capacity: Record<string, number>;
   order: FactoryOpsOrder; size: string; entries: FactoryCutEntry[]; allEntries: Record<string, FactoryCutEntry[]>; staff: FactoryStaffMember[]; onClose: () => void;
 }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const stitching = stage === "stitching";
+  // The batch-came-back tick: "Cutting Done" / "Stitching Done".
+  const doneLabel = stitching ? "Stitching Done" : "Cutting Done";
   const wholeOrder = !size;
   const leftBySize: Record<string, number> = {};
-  for (const [sz, q] of Object.entries(order.bySize)) {
+  for (const [sz, q] of Object.entries(capacity)) {
     const g = (allEntries[sz] ?? []).reduce((sum, e) => sum + e.qty, 0);
     if (q - g > 0) leftBySize[sz] = q - g;
   }
-  const ordered = wholeOrder ? order.total : (order.bySize[size] ?? 0);
+  const ordered = wholeOrder ? Object.values(capacity).reduce((a, b) => a + b, 0) : (capacity[size] ?? 0);
   const given = wholeOrder
     ? Object.values(allEntries).flat().reduce((sum, e) => sum + e.qty, 0)
     : entries.reduce((sum, e) => sum + e.qty, 0);
   const remaining = Math.max(0, ordered - given);
-  // Masters first (position mentions "master"), then the rest of the fixed staff.
+  // Cutting: fixed staff, masters first. Stitching: tailors first, then fabricators.
+  const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
   const people = staff
-    .filter((m) => (m.status || "Active") === "Active" && !["Tailor", "Fabricator"].includes(m.employee_type))
+    .filter((m) => (m.status || "Active") === "Active" && (stitching ? isContractor(m) : !isContractor(m)))
     .sort((a, b) => {
-      const am = /master/i.test(a.position) ? 0 : 1, bm = /master/i.test(b.position) ? 0 : 1;
-      return am - bm || a.full_name.localeCompare(b.full_name);
+      const rank = (m: FactoryStaffMember) => (stitching ? (m.employee_type === "Tailor" ? 0 : 1) : (/master/i.test(m.position) ? 0 : 1));
+      return rank(a) - rank(b) || a.full_name.localeCompare(b.full_name);
     });
+  const primaryLabel = stitching ? "Tailors" : "Cutting masters";
+  const otherLabel = stitching ? "Fabricators" : "Other staff";
+  const isPrimary = (m: FactoryStaffMember) => (stitching ? m.employee_type === "Tailor" : /master/i.test(m.position));
   const [staffId, setStaffId] = useState<string>("");
   const [search, setSearch] = useState<string>("");
   const [qty, setQty] = useState<string>(String(remaining || ""));
@@ -37442,13 +37469,13 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
     if (!chosen) return;
     if (wholeOrder) {
       if (!Object.keys(leftBySize).length) return;
-      submitPortalCell(fetcher, { intent: "factory_cut_assign_all", orderKey: order.key, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(leftBySize) });
+      submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(leftBySize) });
       setStaffId("");
       return;
     }
     const n = Math.floor(Number(qty));
     if (!(n > 0)) return;
-    submitPortalCell(fetcher, { intent: "factory_cut_assign", orderKey: order.key, size, staffId: chosen.id, name: chosen.full_name, qty: n });
+    submitPortalCell(fetcher, { intent: "factory_cut_assign", stage, orderKey: order.key, size, staffId: chosen.id, name: chosen.full_name, qty: n });
     setStaffId("");
   };
   if (typeof document === "undefined") return null;
@@ -37458,14 +37485,14 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
       <div style={{ background: "#fff", borderRadius: 12, width: 480, maxWidth: "100%", maxHeight: "85vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "14px 18px", borderBottom: "1px solid #e5e7eb" }}>
           <div>
-            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>✂ Give for cutting · {wholeOrder ? "whole order" : size}</div>
+            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>{stitching ? "🧵 Give for stitching" : "✂ Give for cutting"} · {wholeOrder ? "whole order" : size}</div>
             <div style={{ fontSize: 13, color: "#6b7280", marginTop: 2 }}>{order.productTitle}</div>
           </div>
           <button type="button" onClick={onClose} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 22, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
         </div>
         <div style={{ padding: "14px 18px", display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", gap: 10 }}>
-            {[["Ordered", ordered, "#111827"], ["Given", given, "#0f766e"], ["Left", remaining, remaining ? "#b45309" : "#166534"]].map(([label, n, color]) => (
+            {[[stitching ? "Cutting done" : "Ordered", ordered, "#111827"], ["Given", given, "#0f766e"], ["Left", remaining, remaining ? "#b45309" : "#166534"]].map(([label, n, color]) => (
               <div key={String(label)} style={{ flex: 1, textAlign: "center", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 4px" }}>
                 <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase" }}>{label}</div>
                 <div style={{ fontSize: 22, fontWeight: 800, color: String(color) }}>{n}</div>
@@ -37485,13 +37512,20 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
                   <span style={{ fontWeight: 700, flex: 1 }}>{e.name}{wholeOrder ? <span style={{ marginLeft: 6, fontSize: 12, color: "#6b7280" }}>({e.sz})</span> : null}</span>
                   <span style={{ fontWeight: 800 }}>{e.qty} pcs</span>
                   <span style={{ fontSize: 12, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
-                  <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", orderKey: order.key, size: e.sz, id: e.id })} title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id })}
+                    title={e.returnedAt ? `${doneLabel} ${new Date(e.returnedAt).toLocaleString()} by ${e.returnedBy ?? ""} — click to undo` : "All pieces of this batch came back"}
+                    style={{ border: `1px solid ${e.returnedAt ? "#86efac" : "#0d9488"}`, background: e.returnedAt ? "#dcfce7" : "#fff", color: e.returnedAt ? "#166534" : "#0d9488", borderRadius: 6, padding: "2px 8px", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
+                  >{e.returnedAt ? `✓ ${doneLabel} ${new Date(e.returnedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : doneLabel}</button>
+                  <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
                 </div>
               ))}
             </div>
           )}
           {people.length === 0 ? (
-            <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>No staff found from Aisling. Check the Staff tab.</div>
+            <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
           ) : (
             <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
               <div style={{ flexBasis: "100%", display: "flex", flexDirection: "column", gap: 6 }}>
@@ -37507,8 +37541,8 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
                 {(() => {
                   const q = search.trim().toLowerCase();
                   const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
-                  const masters = people.filter((m) => /master/i.test(m.position) && match(m));
-                  const others = people.filter((m) => !/master/i.test(m.position) && match(m));
+                  const masters = people.filter((m) => isPrimary(m) && match(m));
+                  const others = people.filter((m) => !isPrimary(m) && match(m));
                   const pill = (m: FactoryStaffMember) => {
                     const on = String(m.id) === staffId;
                     return (
@@ -37527,13 +37561,13 @@ function FactoryCutModal({ order, size, entries, allEntries, staff, onClose }: {
                     <div style={{ maxHeight: 200, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
                       {masters.length > 0 && (
                         <div>
-                          <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 4 }}>Cutting masters</div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 4 }}>{primaryLabel}</div>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{masters.map(pill)}</div>
                         </div>
                       )}
                       {others.length > 0 && (
                         <div>
-                          <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>Other staff</div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>{otherLabel}</div>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{others.map(pill)}</div>
                         </div>
                       )}
@@ -37566,8 +37600,9 @@ function FactoryOrderTable({
   restockSettings: RestockSettings;
   shopDomain?: string | null;
   emptyText: string;
-  // Only on the Cutting tab: show who each size went to + the Give button.
-  cutting?: { map: FactoryCutMap; staff: FactoryStaffMember[] };
+  // Only on the Cutting / Stitching tabs: who each size went to + the Give popup.
+  // capacity = how many pieces of that size can be given at this stage.
+  cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number> };
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
@@ -37594,6 +37629,8 @@ function FactoryOrderTable({
       const o = orders.find((x) => x.key === cutTarget.key);
       return o ? (
         <FactoryCutModal
+          stage={cutting.stage ?? "cutting"}
+          capacity={cutting.capacity ? cutting.capacity(o) : o.bySize}
           order={o}
           size={cutTarget.size}
           entries={cutting.map[o.key]?.[cutTarget.size] ?? []}
@@ -37689,7 +37726,7 @@ function FactoryOrderTable({
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.skus.length ? "#111827" : "#cbd5e1" }}>{o.skus.length ? o.skus.join("\n") : "—"}</td>
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.barcodes.length ? "#111827" : "#cbd5e1" }}>{o.barcodes.length ? o.barcodes.join("\n") : "—"}</td>
                 {sizeCols.map((k) => {
-                  const qty = o.bySize[k] ?? 0;
+                  const qty = cutting?.capacity ? (cutting.capacity(o)[k] ?? 0) : (o.bySize[k] ?? 0);
                   if (!cutting || !qty) return <td key={k} style={qtyStyle}>{qty ? qty : ""}</td>;
                   const given = cutting.map[o.key]?.[k] ?? [];
                   const givenQty = given.reduce((sum, e) => sum + e.qty, 0);
@@ -37698,20 +37735,20 @@ function FactoryOrderTable({
                     <td
                       key={k}
                       onClick={() => setCutTarget({ key: o.key, size: k })}
-                      title={given.length ? given.map((e) => `${e.name}: ${e.qty} pcs · ${new Date(e.at).toLocaleString()}`).join("\n") + "\nClick to give more / change" : "Click to give this size to a master for cutting"}
+                      title={given.length ? given.map((e) => `${e.name}: ${e.qty} pcs · ${new Date(e.at).toLocaleString()}${e.returnedAt ? ` · done ${new Date(e.returnedAt).toLocaleString()}` : ""}`).join("\n") + "\nClick to give more, mark done or change" : (cutting.stage === "stitching" ? "Click to give this size to a tailor" : "Click to give this size to a master for cutting")}
                       style={{ ...qtyStyle, verticalAlign: "top", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
                     >
                       <div>{qty}</div>
                       {given.length ? (
                         <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
                           {given.map((e) => (
-                            <span key={e.id} style={{ fontSize: 10.5, fontWeight: 700, color: "#0f766e", background: "#ccfbf1", borderRadius: 999, padding: "0 6px", whiteSpace: "nowrap", maxWidth: 64, overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {e.name.split(" ")[0]} {e.qty}
+                            <span key={e.id} style={{ fontSize: 10.5, fontWeight: 700, color: e.returnedAt ? "#166534" : "#0f766e", background: e.returnedAt ? "#bbf7d0" : "#ccfbf1", borderRadius: 999, padding: "0 6px", whiteSpace: "nowrap", maxWidth: 70, overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {e.returnedAt ? "✓ " : ""}{e.name.split(" ")[0]} {e.qty}
                             </span>
                           ))}
                         </div>
                       ) : (
-                        <div style={{ marginTop: 2, fontSize: 11, color: "#cbd5e1" }}>✂</div>
+                        <div style={{ marginTop: 2, fontSize: 11, color: "#cbd5e1" }}>{cutting.stage === "stitching" ? "🧵" : "✂"}</div>
                       )}
                     </td>
                   );
@@ -37725,8 +37762,8 @@ function FactoryOrderTable({
                         type="button"
                         onClick={() => setCutTarget({ key: o.key, size: "" })}
                         style={{ width: "100%", background: "#fff", color: "#0d9488", border: "1px solid #0d9488", borderRadius: 6, padding: "4px 6px", fontSize: 11, fontWeight: 700, cursor: "pointer", lineHeight: 1.2 }}
-                        title="Give the whole order to one master for cutting"
-                      >✂ Give all</button>
+                        title={cutting.stage === "stitching" ? "Give everything that's ready to one tailor" : "Give the whole order to one master for cutting"}
+                      >{cutting.stage === "stitching" ? "🧵 Give all" : "✂ Give all"}</button>
                     ) : null}
                     <button
                       type="button"
@@ -37778,6 +37815,16 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
+  // Pieces marked Cutting Done, per order and size → what Stitching can give out.
+  const cutCapacity = (o: FactoryOpsOrder): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const [sz, list] of Object.entries(data?.cutting[o.key] ?? {})) {
+      const n = list.filter((e) => e.returnedAt).reduce((sum, e) => sum + e.qty, 0);
+      if (n > 0) out[sz] = n;
+    }
+    return out;
+  };
+  const stitchReady = (data?.orders ?? []).filter((o) => Object.keys(cutCapacity(o)).length > 0);
 
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -37790,6 +37837,7 @@ function FactoryOperationsPanel({
           const active = t.id === tab;
           let badge = 0;
           if (t.id === "cutting") badge = byStage.on_order.length;
+          else if (t.id === "stitching") badge = stitchReady.length;
           else if (t.id === "packing") badge = byStage.ready.length + byStage.in_shipment.length;
           return (
             <button key={t.id} type="button" role="tab" aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "staff" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}) }}>
@@ -37804,7 +37852,20 @@ function FactoryOperationsPanel({
           <div style={fo.sectionTitle}>Cutting — waiting to be cut</div>
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
-          <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ map: data.cutting, staff: data.staff.staff }} />
+          <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically.</p>
+          <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.cutting, staff: data.staff.staff }} />
+        </div>
+      ) : tab === "stitching" ? (
+        <div>
+          <div style={fo.sectionTitle}>Stitching — cut pieces ready for tailors</div>
+          <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>Cutting Done</strong>. Click a size to give pieces to a tailor or fabricator, or <strong>🧵 Give all</strong> under Total.</p>
+          <FactoryOrderTable
+            orders={stitchReady}
+            restockSettings={restockSettings}
+            shopDomain={shopDomain}
+            emptyText="Nothing has come back from cutting yet. Mark a cutting batch as Cutting Done and it shows up here."
+            cutting={{ stage: "stitching", map: data.stitching, staff: data.staff.staff, capacity: cutCapacity }}
+          />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage result={data.staff} />
