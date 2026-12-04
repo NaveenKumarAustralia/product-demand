@@ -1,10 +1,11 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
+import { authorizeThread } from "../mcp/portal-thread-access.server";
 import { canAccessDesignAction } from "../mcp/design-action-access.js";
 import { loadCollectionWorkbook, getCollectionWorkbookImage } from "../mcp/collection-xlsx-media.js";
 import bcrypt from "bcryptjs";
 import { publicPortalUser } from "../mcp/portal-user-public";
 import { loadPortalForCurrentUser } from "../mcp/portal-loader-gate";
-import { hasProvisionedPortalStaff, normalizePortalAuthUsers, readPortalRequestIdentity, issueLockedPortalLogin, readPortalSessionToken, revokeRegisteredPortalSession, portalSessionCookie, addLockedPortalStaffAccount, replaceLockedPortalStaffAccount, removeLockedPortalStaffAccount, isSameOriginPortalMutation, isPortalSessionKeyConfigured } from "../mcp/portal-session.server.mjs";
+import { hasProvisionedPortalStaff, normalizePortalAuthUsers, readPortalRequestIdentity, issueLockedPortalLogin, readPortalSessionToken, revokeRegisteredPortalSession, portalSessionCookie, addLockedPortalStaffAccount, replaceLockedPortalStaffAccount, removeLockedPortalStaffAccount, isSameOriginPortalMutation, isPortalSessionKeyConfigured, parsePortalThreadQuery } from "../mcp/portal-session.server.mjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -3861,20 +3862,29 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "toggle_thread_resolved") {
-    // Mark a whole thread "handled" (or un-handle it). Stored in one settings
-    // map keyed by the thread string — no schema change, no per-thread rows.
-    const threadKey = String(form.get("threadKey") ?? "").trim();
-    if (!threadKey || !currentUser) return null;
+    const parsed = parsePortalThreadQuery(new URLSearchParams({thread: String(form.get("threadKey") ?? "")}));
+    if (!parsed) return Response.json({ok:false,error:"Invalid thread"}, {status:400,headers:{"Cache-Control":"no-store"}});
     const KEY = "portal-threads-resolved-v1";
-    const setting = await prisma.portalSetting.findUnique({ where: { key: KEY }, select: { value: true } });
-    const map: Record<string, { by: string; at: string }> =
-      (setting?.value && typeof setting.value === "object" && !Array.isArray(setting.value))
+    return await prisma.$transaction(async tx => {
+      // Serialize changes to the shared JSON map, including the first insert.
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${KEY}))`;
+      const actor = await readPortalRequestIdentity(tx, request, sessionKey);
+      if (!actor || !await authorizeThread(tx, actor, parsed.where)) {
+        return Response.json({ok:false,error:"Forbidden"}, {status:403,headers:{"Cache-Control":"no-store"}});
+      }
+      const setting = await tx.portalSetting.findUnique({where:{key:KEY},select:{value:true}});
+      if (setting && (!setting.value || typeof setting.value !== "object" || Array.isArray(setting.value))) {
+        return Response.json({ok:false,error:"Invalid resolution state"}, {status:409,headers:{"Cache-Control":"no-store"}});
+      }
+      const map: Record<string, { by: string; at: string }> = setting
         ? { ...(setting.value as Record<string, { by: string; at: string }>) } : {};
-    let resolved: boolean;
-    if (map[threadKey]) { delete map[threadKey]; resolved = false; }
-    else { map[threadKey] = { by: currentUser.name, at: new Date().toISOString() }; resolved = true; }
-    await prisma.portalSetting.upsert({ where: { key: KEY }, create: { key: KEY, value: map }, update: { value: map } });
-    return jsonResponse({ ok: true, resolved, resolvedBy: currentUser.name });
+      const threadKey = parsed.thread;
+      let resolved: boolean;
+      if (Object.prototype.hasOwnProperty.call(map, threadKey)) { delete map[threadKey]; resolved = false; }
+      else { map[threadKey] = { by: actor.name, at: new Date().toISOString() }; resolved = true; }
+      await tx.portalSetting.upsert({where:{key:KEY},create:{key:KEY,value:map},update:{value:map}});
+      return jsonResponse({ok:true,resolved,resolvedBy:actor.name});
+    });
   }
 
   if (intent === "create_thread_reply") {

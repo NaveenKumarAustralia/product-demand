@@ -1,51 +1,13 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { parsePortalThreadQuery, readPortalRequestIdentity, isSameOriginPortalMutation, canReadPortalPage, canReadPortalCollectionKind, canReadPortalSupplierOrderParent, canReadPortalSampleNoteParent } from "../mcp/portal-session.server.mjs";
+import { parsePortalThreadQuery, readPortalRequestIdentity, isSameOriginPortalMutation } from "../mcp/portal-session.server.mjs";
 import { logicalThreadGroupKey } from "../mcp/logical-message-identity.js";
 import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
-import { validFabricMessageSheets } from "../mcp/fabric-message-rows.js";
+import { authorizeThread } from "../mcp/portal-thread-access.server";
 import { NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server";
 
 // Threads a user has marked "handled". Single settings row: { [threadKey]: {by, at} }.
 export const THREADS_RESOLVED_KEY = "portal-threads-resolved-v1";
-
-// Gate actual cell access before legacy note/receipt behavior.
-// Transactional authorization and legacy-note materialization migration still required before deployment.
-async function authorizeThread(identity: NonNullable<Awaited<ReturnType<typeof readPortalRequestIdentity>>>, where: {entityType:string;orderId:number;entityKey:string|null;field:string}) {
-  const {entityType, orderId, entityKey, field} = where;
-  if (entityType === "supplier_order") {
-    if (entityKey !== null) return false;
-    return field === "sample_notes"
-      ? canReadPortalSampleNoteParent(prisma, identity, orderId, entityType, field, entityKey)
-      : canReadPortalSupplierOrderParent(prisma, identity, orderId, field);
-  }
-  if (entityType === "collection_row") {
-    if (orderId <= 0 || !entityKey || !["factoryNotes","notes","loadingNotes"].includes(field) ||
-        (!canReadPortalPage(identity, "collections") && !canReadPortalPage(identity, "jj-new-products"))) return false;
-    const parent = await prisma.collection.findUnique({where:{id:orderId},select:{kind:true,rows:true}});
-    return !!parent && canReadPortalCollectionKind(identity,parent.kind) &&
-      Array.isArray(parent.rows) && parent.rows.filter(row => row && typeof row === "object" && !Array.isArray(row) && row.__rowKey === entityKey).length === 1;
-  }
-  if (entityType === "fabric_row") {
-    if (orderId !== 0 || !entityKey || field !== "notes" || !canReadPortalPage(identity, "fabric")) return false;
-    const setting = await prisma.portalSetting.findUnique({where:{key:"production-portal-fabric-manual-sheets-v1"},select:{value:true}});
-    if (!validFabricMessageSheets(setting?.value)) return false;
-    let count = 0, visible = false;
-    for (const sheet of setting!.value as unknown as {name:string;headers:string[];rows:unknown[][]}[]) {
-      const i = sheet.headers.findIndex(h => typeof h === "string" && h.trim() === "__rowKey");
-      if (i < 0) continue;
-      const hidden = ["new fabric on order","fabric on order"].includes(sheet.name.trim().toLowerCase().replace(/\s+/g," "));
-      for (const row of sheet.rows) {
-        if (typeof row[i] === "string" && (row[i] as string).trim() === entityKey) {
-          count++;
-          if (!hidden) visible = true;
-        }
-      }
-    }
-    return count === 1 && visible;
-  }
-  return false;
-}
 
 // Returns the full thread for a cell — top-level mention + every
 // reply — ordered chronologically. The thread side panel calls this
@@ -73,7 +35,7 @@ async function readThread(request: Request, markRead: boolean) {
   const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
   if (!identity) return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "Cache-Control": "private, no-store" } });
   const { thread, where } = parsed;
-  if (!await authorizeThread(identity, where)) return Response.json({ error: "Forbidden" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  if (!await authorizeThread(prisma, identity, where)) return Response.json({ error: "Forbidden" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
   const { entityType, orderId: entityId, entityKey, field } = where;
   const currentUserId = identity.id;
   // Older collection notes that were never synced (e.g. no @-tag) have no

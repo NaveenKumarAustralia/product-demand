@@ -1010,6 +1010,31 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.deepEqual(receiptAfter.filter(m=>m.id!==ownId),receiptBefore.filter(m=>m.id!==ownId),"other recipients and cells must remain unchanged");
       assert.equal((await receipt(ordinaryThread,portalCookie,origin)).status,200);
       assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),receiptAfter,"retry must preserve original receipt timestamp");
+      // Resolution writes share the exact cell policy; serialize different threads
+      // even when the map does not yet exist. Disposable schema only.
+      const resolvedKey = "portal-threads-resolved-v1";
+      const savedResolved = await db.portalSetting.findUnique({where:{key:resolvedKey}});
+      const resolveThread = key => portalAction(new URLSearchParams({intent:"toggle_thread_resolved",threadKey:key}));
+      try {
+        await db.portalSetting.deleteMany({where:{key:resolvedKey}});
+        assert.equal((await resolveThread(jjThread)).status,403);
+        assert.equal((await resolveThread("supplier_order:bad::notes")).status,400);
+        assert.equal((await resolveThread("supplier_order:"+ordinaryOrder.id+"::costPrice")).status,403);
+        assert.equal(await db.portalSetting.findUnique({where:{key:resolvedKey}}),null);
+        await grantCount({restock:true,"jj-restock":true});
+        const concurrent = await Promise.all([resolveThread(ordinaryThread),resolveThread(jjThread)]);
+        assert.deepEqual(concurrent.map(r=>r.status),[200,200]);
+        const both = (await db.portalSetting.findUniqueOrThrow({where:{key:resolvedKey}})).value;
+        assert.ok(both[ordinaryThread] && both[jjThread],"concurrent updates preserve both threads");
+        assert.equal(both[ordinaryThread].by,"Synthetic Admin");
+        assert.equal((await resolveThread(ordinaryThread)).status,200);
+        const remaining = (await db.portalSetting.findUniqueOrThrow({where:{key:resolvedKey}})).value;
+        assert.deepEqual(remaining,{[jjThread]:both[jjThread]});
+        assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),receiptAfter,"resolution does not change messages or receipts");
+      } finally {
+        if(savedResolved) await db.portalSetting.upsert({where:{key:resolvedKey},create:{key:resolvedKey,value:savedResolved.value},update:{value:savedResolved.value}});
+        else await db.portalSetting.deleteMany({where:{key:resolvedKey}});
+      }
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
       await db.portalMessage.deleteMany({where:{id:{in:createdCountMessages.map(m=>m.id)}}});
