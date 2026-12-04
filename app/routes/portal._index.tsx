@@ -2152,6 +2152,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (intent === "mcp_append_fabric_order") {
       return Response.json(await appendFabricOrderFromMcp(gid, name, Number(form.get("meters")), String(form.get("expected")), "ChatGPT"));
     }
+    if (intent === "mcp_find_fabric_note_rows") return Response.json(await findFabricNoteRows(name));
+    if (intent === "mcp_set_fabric_note") {
+      return Response.json(await setFabricNoteFromMcp(gid, Number(form.get("rowIndex")), name, String(form.get("expected") ?? ""), String(form.get("text") ?? ""), "ChatGPT"));
+    }
   }
   const orderId = Number(form.get("orderId"));
   const usersSetting = await prisma.portalSetting.findUnique({
@@ -11051,6 +11055,55 @@ async function appendFabricOrderFromMcp(gid: string, name: string, meters: numbe
     sheet.rows.push(row);
     await saveManualFabricSheets(sheets);
     return { sheet_id: gid, sheet: sheet.name, fabric: name, meters };
+  });
+}
+
+// Notes cell on the Fabric In Stock page (one row per fabric on a sheet).
+function fabricNoteColumns(sheet: FabricStockSheet) {
+  if (isHiddenFabricSheet(sheet.name)) return null;
+  const name = sheet.headers.findIndex((h) => /^name$/i.test(h.trim()));
+  const notes = sheet.headers.findIndex((h) => /^notes?$/i.test(h.trim()));
+  const type = sheet.headers.findIndex((h) => /^fabric\s*type$/i.test(h.trim()));
+  return name >= 0 && notes >= 0 ? { name, notes, type } : null;
+}
+
+async function findFabricNoteRows(name: string) {
+  const wanted = normalizeFabricName(name);
+  if (!wanted) return [];
+  const sheets = await loadManualFabricSheetsForAction();
+  return sheets.flatMap((sheet) => {
+    const columns = fabricNoteColumns(sheet);
+    if (!columns) return [];
+    return sheet.rows.flatMap((row, rowIndex) => normalizeFabricName(row[columns.name] ?? "") === wanted
+      ? [{
+        sheet_id: sheet.gid,
+        sheet: sheet.name,
+        sheet_kind: sheet.kind,
+        row_index: rowIndex,
+        name: row[columns.name] ?? "",
+        fabric_type: columns.type >= 0 ? row[columns.type] ?? "" : "",
+        notes: row[columns.notes] ?? "",
+      }]
+      : []);
+  });
+}
+
+async function setFabricNoteFromMcp(gid: string, rowIndex: number, name: string, expectedNotes: string, text: string, actor: string) {
+  return withFabricSheetsLock(async () => {
+    const sheets = await loadManualFabricSheetsForAction();
+    const sheet = sheets.find((item) => item.gid === gid);
+    const columns = sheet && fabricNoteColumns(sheet);
+    const row = sheet && columns ? sheet.rows[rowIndex] : undefined;
+    if (!sheet || !columns || !row
+      || normalizeFabricName(row[columns.name] ?? "") !== normalizeFabricName(name)
+      || (row[columns.notes] ?? "") !== expectedNotes) {
+      throw new Error("The fabric's notes changed since the preview. Preview the note again.");
+    }
+    await backupFabricSheets(sheets, actor, "autosave");
+    while (row.length <= columns.notes) row.push("");
+    row[columns.notes] = text;
+    await saveManualFabricSheets(sheets);
+    return { sheet_id: gid, sheet: sheet.name, row_index: rowIndex, fabric: row[columns.name], notes: text };
   });
 }
 

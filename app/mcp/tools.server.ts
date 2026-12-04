@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import prisma from "../db.server";
 import { createReplyMessage, resolveReplyRecipients, normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
-import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
+import { appendFabricOrderFromMcp, findFabricNoteRows, setFabricNoteFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
 import {
   appendNote,
   compactForModel,
@@ -225,7 +225,7 @@ async function audit(entry: {
 
 // ─── Pending changes ────────────────────────────────────────────────────────
 
-type ChangeKind = "create_order" | "amend_quantities" | "update_order" | "add_note" | "replace_note" | "delete_order" | "staff_reply" | "create_fabric_order";
+type ChangeKind = "create_order" | "amend_quantities" | "update_order" | "add_note" | "replace_note" | "delete_order" | "staff_reply" | "create_fabric_order" | "add_fabric_note";
 
 async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: unknown, before: unknown, summary: string, entityId: string | null, preview: unknown): Promise<ToolResult> {
   const id = `chg_${randomUUID()}`;
@@ -1088,6 +1088,44 @@ const previewTools: ToolDef[] = [
       return stagePendingChange(ctx, "add_note", { orderId: id, field, text: next }, { [field]: current ?? null }, summary, String(id), { order_id: id, field, before: current ?? null, after: next });
     },
   },
+  {
+    name: "preview_add_fabric_note",
+    title: "Preview note on a fabric",
+    description: `Prepares a note added to a fabric's Notes cell on the Fabric In Stock page (e.g. a reminder to staff about that fabric). Existing text is kept; the note is appended with a dated [ChatGPT] tag. If the fabric name is on more than one row, the tool lists the rows; call again with sheet_id and row_index. ${PREVIEW_NOTE}`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        fabric: { type: "string", minLength: 1, maxLength: 200, description: "Fabric name as on the Fabric In Stock page, e.g. Flight of Fancy" },
+        note: { type: "string", minLength: 1, maxLength: 2000 },
+        sheet_id: { type: "string", description: "Only when the name is on several rows" },
+        row_index: { type: "integer", minimum: 0, description: "Only when the name is on several rows" },
+      },
+      required: ["fabric", "note"],
+      additionalProperties: false,
+    },
+    scope: "portal:write",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    handler: async (args, ctx) => {
+      const fabric = str(args.fabric, "fabric", { required: true, max: 200 })!;
+      const note = str(args.note, "note", { required: true, max: 2000 })!;
+      const sheetId = str(args.sheet_id, "sheet_id", { max: 100 });
+      const rowIndex = int(args.row_index, "row_index", { min: 0 });
+      let rows = await findFabricNoteRows(fabric);
+      if (!rows.length) throw new ToolInputError(`No fabric named "${fabric}" with a Notes column on the Fabric In Stock page`);
+      if (sheetId) rows = rows.filter((r) => r.sheet_id === sheetId);
+      if (rowIndex !== undefined && rowIndex !== null) rows = rows.filter((r) => r.row_index === rowIndex);
+      if (!rows.length) throw new ToolInputError(`"${fabric}" is not on that sheet/row`);
+      if (rows.length > 1) {
+        const list = rows.map((r) => `sheet_id ${r.sheet_id} row_index ${r.row_index} (${r.sheet}${r.fabric_type ? `, ${r.fabric_type}` : ""})`).join("; ");
+        throw new ToolInputError(`"${fabric}" is on ${rows.length} rows: ${list}. Ask Koku which one, then call again with sheet_id and row_index.`);
+      }
+      const row = rows[0];
+      const next = appendNote(row.notes, note);
+      const where = `${row.sheet}${row.fabric_type ? `, ${row.fabric_type}` : ""}`;
+      const summary = `Add to Notes of fabric ${row.name} (${where}) on the Fabric In Stock page: "${note}"`;
+      return stagePendingChange(ctx, "add_fabric_note", { sheetId: row.sheet_id, rowIndex: row.row_index, name: row.name, text: next }, { notes: row.notes }, summary, row.sheet_id, { fabric: row.name, sheet: row.sheet, fabric_type: row.fabric_type, before: row.notes || null, after: next });
+    },
+  },
 ];
 
 // ─── Confirm (write step 2) ─────────────────────────────────────────────────
@@ -1210,6 +1248,11 @@ const confirmTools: ToolDef[] = [
         }
         else if (change.kind === "update_order") result = await executeUpdate(payload as never, before as never);
         else if ((change.kind === "add_note" || change.kind === "replace_note")) result = await executeNote(payload as never, before as never);
+        else if (change.kind === "add_fabric_note") {
+          const { sheetId, rowIndex, name, text } = payload as { sheetId: string; rowIndex: number; name: string; text: string };
+          const after = await setFabricNoteFromMcp(sheetId, rowIndex, name, String(before.notes ?? ""), text);
+          result = { entityId: sheetId, after };
+        }
         else throw new Error(`Unknown change kind ${change.kind}`);
         await prisma.mcpPendingChange.update({ where: { id }, data: { status: "done", executedAt: new Date(), result: result as never } });
         await audit({ ctx, tool: "confirm_change", outcome: "applied", kind: change.kind, changeId: id, entityType: "SupplierOrder", entityId: result.entityId, input: payload, before, after: result.after });

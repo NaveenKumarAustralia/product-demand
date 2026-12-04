@@ -28,7 +28,8 @@ Write (always two steps): `preview_create_production_order`,
 `preview_amend_order_quantities`, `preview_update_order`, `preview_add_order_note`,
 `preview_replace_order_note`, `preview_staff_thread_reply` (reply in an existing
 thread), `preview_send_staff_message` (start a NEW message to named staff, posted
-on an order so it rings their bell) → Koku approves → `confirm_change`.
+on an order so it rings their bell), `preview_add_fabric_note` (append to a fabric's
+Notes cell on the Fabric In Stock page) → Koku approves → `confirm_change`.
 `cancel_change` discards a preview.
 
 `preview_send_staff_message` resolves each recipient with `list_staff_users`

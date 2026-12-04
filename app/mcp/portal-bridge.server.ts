@@ -134,3 +134,15 @@ export async function readFabricOrderSheetSnapshot(gid: string, name: string): P
 export async function appendFabricOrderFromMcp(gid: string, name: string, meters: number, expected: string) {
   return callFabricOrderAction("mcp_append_fabric_order", { gid, name, meters: String(meters), expected });
 }
+
+export type FabricNoteRow = { sheet_id: string; sheet: string; sheet_kind: string; row_index: number; name: string; fabric_type: string; notes: string };
+
+/** Rows on the Fabric In Stock page whose Name matches, with their Notes cell. */
+export async function findFabricNoteRows(name: string): Promise<FabricNoteRow[]> {
+  return callFabricOrderAction("mcp_find_fabric_note_rows", { name });
+}
+
+/** Replace one fabric row's Notes cell; fails if the cell no longer equals `expected`. */
+export async function setFabricNoteFromMcp(gid: string, rowIndex: number, name: string, expected: string, text: string) {
+  return callFabricOrderAction("mcp_set_fabric_note", { gid, name, rowIndex: String(rowIndex), expected, text });
+}
