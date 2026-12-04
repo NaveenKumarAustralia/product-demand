@@ -214,7 +214,32 @@ type FactoryOpsOrder = {
   bySize: Record<string, number>;
   total: number;
 };
-type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string };
+// Staff come from Aisling Equation (the single place they're edited) through
+// its read-only /api/feed/staff, using the same shared key Aisling already
+// sends us (AISLING_API_KEY here = PRODUCTION_PORTAL_KEY there).
+type FactoryStaffMember = {
+  id: number; full_name: string; position: string; department: string;
+  employee_type: string; status: string;
+};
+type FactoryStaffResult = { staff: FactoryStaffMember[]; error: string | null };
+type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult };
+
+const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
+async function fetchAislingStaff(): Promise<FactoryStaffResult> {
+  const key = process.env.AISLING_API_KEY || "";
+  if (!key) return { staff: [], error: "Not connected to Aisling (AISLING_API_KEY is not set)." };
+  try {
+    const r = await fetch(`${AISLING_BASE_URL}/api/feed/staff`, {
+      headers: { "x-portal-key": key, accept: "application/json" },
+      signal: AbortSignal.timeout(8000),
+    });
+    const body = (await r.json().catch(() => ({}))) as { staff?: FactoryStaffMember[]; error?: string };
+    if (!r.ok) return { staff: [], error: `Aisling said: ${body.error || r.statusText}` };
+    return { staff: Array.isArray(body.staff) ? body.staff : [], error: null };
+  } catch (e) {
+    return { staff: [], error: `Couldn't reach Aisling (${e instanceof Error ? e.message : String(e)}).` };
+  }
+}
 
 // Collection size columns → the size label used on restock orders.
 const FACTORY_COLLECTION_SIZE_COLS: Array<[string, string]> = [
@@ -241,6 +266,7 @@ function factoryNormalizeSize(raw: string): string {
 }
 
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
+  const staffPromise = fetchAislingStaff();
   const rows = await prisma.supplierOrder.findMany({
     where: { status: "open" },
     select: {
@@ -371,7 +397,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString() };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -37097,6 +37123,77 @@ function FactoryStatCard({ label, value, sub, accent }: { label: string; value: 
   );
 }
 
+function FactoryStaffModal({ result, onClose }: { result: FactoryStaffResult; onClose: () => void }) {
+  const [showInactive, setShowInactive] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  if (typeof document === "undefined") return null;
+  const list = result.staff
+    .filter((m) => showInactive || (m.status || "Active") === "Active")
+    .sort((a, b) => a.full_name.localeCompare(b.full_name));
+  const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
+  const groups: Array<[string, FactoryStaffMember[]]> = [
+    ["Fixed Staff", list.filter((m) => !isContractor(m))],
+    ["Tailors & Fabricators", list.filter(isContractor)],
+  ];
+  const cell: React.CSSProperties = { padding: "7px 10px", border: "1px solid #e5e7eb", fontSize: 13 };
+  return createPortal(
+    <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={onClose}>
+      <div style={{ background: "#fff", borderRadius: 12, width: 760, maxWidth: "100%", maxHeight: "85vh", display: "flex", flexDirection: "column", boxShadow: "0 24px 60px rgba(0,0,0,0.3)", overflow: "hidden" }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "14px 18px", borderBottom: "1px solid #e5e7eb" }}>
+          <div>
+            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>Staff</div>
+            <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>From Aisling Equation · add or change people there</div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <label style={{ fontSize: 12, color: "#374151", display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.currentTarget.checked)} /> Show inactive
+            </label>
+            <button type="button" onClick={onClose} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 22, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
+          </div>
+        </div>
+        <div style={{ overflow: "auto", padding: "12px 18px 18px" }}>
+          {result.error ? (
+            <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
+          ) : groups.map(([label, members]) => (
+            <div key={label} style={{ marginBottom: 18 }}>
+              <div style={{ fontWeight: 800, fontSize: 14, color: "#111827", margin: "4px 0 8px" }}>{label} <span style={{ color: "#9ca3af", fontWeight: 700 }}>{members.length}</span></div>
+              {members.length === 0 ? (
+                <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody here yet.</div>
+              ) : (
+                <table style={{ borderCollapse: "collapse", width: "100%" }}>
+                  <thead>
+                    <tr>
+                      {["Name", "Position", "Department", "Type", "Status"].map((h) => (
+                        <th key={h} style={{ ...cell, background: "#eef2f7", fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", textAlign: "left", color: "#374151" }}>{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {members.map((m) => (
+                      <tr key={m.id}>
+                        <td style={{ ...cell, fontWeight: 700 }}>{m.full_name}</td>
+                        <td style={cell}>{m.position || "—"}</td>
+                        <td style={cell}>{m.department || "—"}</td>
+                        <td style={cell}>{m.employee_type || "Fixed Staff"}</td>
+                        <td style={{ ...cell, color: (m.status || "Active") === "Active" ? "#166534" : "#9ca3af", fontWeight: 600 }}>{m.status || "Active"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function FactoryOrderTable({
   orders, restockSettings, emptyText,
 }: {
@@ -37267,6 +37364,7 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
+  const [staffOpen, setStaffOpen] = useState(false);
 
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
@@ -37286,7 +37384,11 @@ function FactoryOperationsPanel({
             </button>
           );
         })}
+        <button type="button" onClick={() => setStaffOpen(true)} style={{ ...fo.tabBtn, marginLeft: "auto", color: "#0e7490", fontWeight: 700 }} title="Staff list from Aisling Equation">
+          👥 Staff{data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: "#9ca3af" }}>{data.staff.staff.length}</span> : null}
+        </button>
       </div>
+      {staffOpen && <FactoryStaffModal result={data.staff} onClose={() => setStaffOpen(false)} />}
 
       {tab === "cutting" ? (
         <div>
