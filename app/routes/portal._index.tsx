@@ -28878,9 +28878,33 @@ function CombinedFabricStockPanel({
   const pinAssignments = useMemo(() => computeFabricPinAssignments(productInfo), [productInfo]);
   // Pending on-order products per fabric (reserved meters + item list), fetched
   // once — powers the "N on order" click-through badge on each row.
-  const pendingFetcher = useFetcher<{ ok?: boolean; byKey?: Record<string, FabricPendingInfo> }>();
-  useEffect(() => { pendingFetcher.load("/api/reorder-fabric?pending=1"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
-  const pendingByKey = pendingFetcher.data?.byKey ?? {};
+  const [pendingStatus, setPendingStatus] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [pendingByKey, setPendingByKey] = useState<Record<string, FabricPendingInfo>>({});
+  const [pendingRetry, setPendingRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setPendingStatus("loading");
+    setPendingByKey({});
+    fetch("/api/reorder-fabric?pending=1", { signal: controller.signal, cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Fabric reservations unavailable");
+        const data = await response.json();
+        if (data?.ok !== true || !data.byKey || typeof data.byKey !== "object" || Array.isArray(data.byKey)) {
+          throw new Error("Invalid fabric reservations response");
+        }
+        if (!controller.signal.aborted) {
+          setPendingByKey(data.byKey);
+          setPendingStatus("ready");
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPendingByKey({});
+          setPendingStatus("unavailable");
+        }
+      });
+    return () => controller.abort();
+  }, [pendingRetry]);
 
   const totalInStock = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.inStock?.value), 0);
   const totalOnOrder = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.onOrder?.value), 0);
@@ -28892,6 +28916,13 @@ function CombinedFabricStockPanel({
 
   return (
     <div style={s.fabricPage}>
+      {pendingStatus === "loading" && <div role="status" style={{ padding: "8px 12px", fontSize: 13 }}>Checking fabric reservations…</div>}
+      {pendingStatus === "unavailable" && (
+        <div role="alert" style={{ padding: "8px 12px", fontSize: 13, color: "#92400e", background: "#fffbeb" }}>
+          Fabric reservations are unavailable. Missing reservation badges do not mean zero reserved metres. Verify before committing fabric.{" "}
+          <button type="button" onClick={() => { setPendingStatus("loading"); setPendingRetry((n) => n + 1); }}>Retry</button>
+        </div>
+      )}
       <div style={s.fabricToolbar}>
         <div style={s.fabricToolbarLeft}>
           <label style={s.filterLabel}>
@@ -37409,7 +37440,8 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
   const [countrySales, setCountrySales] = useState<Record<string, { loading?: boolean; rows?: Array<{ variant: string; country: string; units: number }>; countries?: string[] }>>({});
   // Fabric-in-stock / on-order for the product's fabric, fetched on expand.
   type FabricCand = { key: string; name: string; fabricType: string; inStock: number; onOrder: number; reserved?: number; available?: number };
-  const [fabricInfo, setFabricInfo] = useState<Record<string, { loading?: boolean; candidates?: FabricCand[]; all?: FabricCand[]; chosenKey?: string; pinned?: boolean }>>({});
+  const [fabricInfo, setFabricInfo] = useState<Record<string, { loading?: boolean; unavailable?: boolean; candidates?: FabricCand[]; all?: FabricCand[]; chosenKey?: string; pinned?: boolean }>>({});
+  const fabricReadVersion = useRef<Record<string, number>>({});
   // Per-product search text for the manual "pick a fabric from stock" box.
   const [fabricSearch, setFabricSearch] = useState<Record<string, string>>({});
   // "Sold/day" explainer popover: which product + where to anchor it.
@@ -37702,14 +37734,26 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
   // much in stock vs on order, and — when the print exists in several fabric
   // types — the candidates to pick from). Pick is remembered server-side.
   const loadFabric = (id: string, title: string) => {
-    setFabricInfo((cur) => (cur[id]?.all || cur[id]?.loading ? cur : { ...cur, [id]: { loading: true } }));
-    // Dedicated resource route (returns raw JSON) — a POST to the /portal action
-    // via fetch() would re-render HTML instead of returning JSON.
-    fetch(`/api/reorder-fabric?title=${encodeURIComponent(title)}`)
-      .then((r) => r.json())
-      .then((d: { candidates?: FabricCand[]; all?: FabricCand[]; chosenKey?: string; pinned?: boolean }) =>
-        setFabricInfo((cur) => ({ ...cur, [id]: { candidates: Array.isArray(d?.candidates) ? d.candidates : [], all: Array.isArray(d?.all) ? d.all : [], chosenKey: d?.chosenKey ?? "", pinned: Boolean(d?.pinned) } })))
-      .catch(() => setFabricInfo((cur) => ({ ...cur, [id]: { candidates: [], all: [], chosenKey: "" } })));
+    const version = (fabricReadVersion.current[id] ?? 0) + 1;
+    fabricReadVersion.current[id] = version;
+    setFabricInfo((cur) => ({ ...cur, [id]: { loading: true } }));
+    // A failed response is not an empty fabric list.
+    fetch(`/api/reorder-fabric?title=${encodeURIComponent(title)}`, { cache: "no-store" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Fabric availability unavailable");
+        const d = await response.json();
+        if (d?.ok !== true || !Array.isArray(d.candidates) || !Array.isArray(d.all)) {
+          throw new Error("Invalid fabric availability response");
+        }
+        if (fabricReadVersion.current[id] === version) {
+          setFabricInfo((cur) => ({ ...cur, [id]: { candidates: d.candidates, all: d.all, chosenKey: d.chosenKey ?? "", pinned: Boolean(d.pinned) } }));
+        }
+      })
+      .catch(() => {
+        if (fabricReadVersion.current[id] === version) {
+          setFabricInfo((cur) => ({ ...cur, [id]: { unavailable: true } }));
+        }
+      });
   };
   const pickFabric = (id: string, title: string, fabricKey: string) => {
     // Optimistically reflect the choice, then persist + refetch exact amounts.
@@ -38031,6 +38075,12 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
                             const fi = fabricInfo[p.id];
                             const wrap = { marginTop: 12, paddingTop: 10, borderTop: "1px dashed #cbd5e1" } as const;
                             if (!fi || fi.loading) return <div style={{ ...wrap, fontSize: 12, color: "#94a3b8" }}>Checking fabric…</div>;
+                            if (fi.unavailable) return (
+                              <div role="alert" style={{ ...wrap, fontSize: 12, color: "#92400e" }}>
+                                Fabric availability is unavailable. Verify stock and reservations before placing a reorder.{" "}
+                                <button type="button" onClick={() => loadFabric(p.id, p.title)}>Retry</button>
+                              </div>
+                            );
                             const cands = fi.candidates ?? [];
                             const all = fi.all ?? [];
                             const chosen = (all.find((c) => c.key === fi.chosenKey) ?? cands.find((c) => c.key === fi.chosenKey)) ?? null;
