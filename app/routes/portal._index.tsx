@@ -947,7 +947,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const inUse = new Set<string>();
       const usedByOrders = await prisma.supplierOrder.findMany({ where: { supplierStatus: { in: candidates } }, select: { supplierStatus: true } }).catch(() => null);
       if (usedByOrders === null) candidates.forEach((c) => inUse.add(c));
-      else usedByOrders.forEach((o) => inUse.add(o.supplierStatus));
+      else usedByOrders.forEach((o: { supplierStatus: string }) => inUse.add(o.supplierStatus));
       const cols = await prisma.collection.findMany({ select: { rows: true } }).catch(() => null);
       if (cols === null) candidates.forEach((c) => inUse.add(c));
       else for (const c of cols) {
