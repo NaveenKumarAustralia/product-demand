@@ -934,47 +934,45 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (e) {
     console.warn("[factory stage chips] skipped:", e);
   }
-  // One-time merge of look-alike STATUS chips into one list:
-  //  · "Packed / Ready to Leave" → folded into "Ready" (no order uses it).
-  //  · Collections "Arrived" → "Arrived in AU": rows on Arrived move to
-  //    Arrived in AU (same meaning) and the old chip goes.
+  // One-time tidy of look-alike STATUS chips. Never changes any order's or
+  // row's status: a chip is only taken off the shared list when NOTHING uses
+  // it (no restock order, no collection row). "Packed / Ready to Leave" is
+  // folded into "Ready" that way; "Arrived" stays while rows still use it
+  // (Koku moves those to "Arrived in AU" by hand).
   try {
-    const MERGE_FLAG = "status-chips-merged-v1";
+    const MERGE_FLAG = "status-chips-merged-v2";
     const done = await prisma.portalSetting.findUnique({ where: { key: MERGE_FLAG }, select: { key: true } });
     if (!done) {
-      const DROP = new Set(["packed_ready_to_leave", "arrived"]);
-      const restockUsingDropped = await prisma.supplierOrder.count({ where: { supplierStatus: { in: [...DROP] } } }).catch(() => 0);
-      const hasArrivedInAu = restockSettings.statusOptions.some((o) => o.value === "arrived_in_au");
-      let movedRows = 0;
-      if (restockUsingDropped === 0 && hasArrivedInAu) {
-        const cols = await prisma.collection.findMany({ select: { id: true, rows: true } });
-        for (const c of cols) {
-          if (!Array.isArray(c.rows)) continue;
-          let changed = false;
-          const nextRows = (c.rows as Array<Record<string, unknown>>).map((r) => {
-            if (r && typeof r === "object") {
-              if (r.status === "arrived") { changed = true; movedRows += 1; return { ...r, status: "arrived_in_au" }; }
-              if (r.status === "packed_ready_to_leave") { changed = true; movedRows += 1; return { ...r, status: "ready" }; }
-            }
-            return r;
-          });
-          if (changed) await prisma.collection.update({ where: { id: c.id }, data: { rows: nextRows as unknown as object } });
+      const candidates = ["packed_ready_to_leave", "arrived"];
+      const inUse = new Set<string>();
+      const usedByOrders = await prisma.supplierOrder.findMany({ where: { supplierStatus: { in: candidates } }, select: { supplierStatus: true } }).catch(() => null);
+      if (usedByOrders === null) candidates.forEach((c) => inUse.add(c));
+      else usedByOrders.forEach((o) => inUse.add(o.supplierStatus));
+      const cols = await prisma.collection.findMany({ select: { rows: true } }).catch(() => null);
+      if (cols === null) candidates.forEach((c) => inUse.add(c));
+      else for (const c of cols) {
+        if (!Array.isArray(c.rows)) continue;
+        for (const r of c.rows as Array<Record<string, unknown>>) {
+          const st = r && typeof r === "object" ? String(r.status ?? "") : "";
+          if (candidates.includes(st)) inUse.add(st);
         }
-        const unified = restockSettings.statusOptions.filter((o) => !DROP.has(o.value));
+      }
+      const drop = new Set(candidates.filter((c) => !inUse.has(c)));
+      if (drop.size) {
         const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
         const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+        const unified = restockSettings.statusOptions.filter((o) => !drop.has(o.value));
         const rNext = { ...rBase, statusOptions: unified };
         await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: rNext as object }, update: { value: rNext as object } });
         restockSettings.statusOptions = unified;
         const cRaw = (await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value;
         const cBase = cRaw && typeof cRaw === "object" && !Array.isArray(cRaw) ? (cRaw as Record<string, unknown>) : {};
-        const cNext = { ...cBase, statusOptions: unified };
+        const cList = normalizeCollectionSettings(cRaw).statusOptions.filter((o) => !drop.has(o.value));
+        const cNext = { ...cBase, statusOptions: cList };
         await prisma.portalSetting.upsert({ where: { key: COLLECTION_SETTINGS_KEY }, create: { key: COLLECTION_SETTINGS_KEY, value: cNext as object }, update: { value: cNext as object } });
-        collectionSettings.statusOptions = unified.map((o) => ({ ...o }));
-        await prisma.portalSetting.upsert({ where: { key: MERGE_FLAG }, create: { key: MERGE_FLAG, value: { at: new Date().toISOString(), movedRows } }, update: { value: { at: new Date().toISOString(), movedRows } } });
-      } else {
-        console.warn(`[status chip merge] skipped: restock orders on dropped chips=${restockUsingDropped}, arrived_in_au chip present=${hasArrivedInAu}`);
+        collectionSettings.statusOptions = cList;
       }
+      await prisma.portalSetting.upsert({ where: { key: MERGE_FLAG }, create: { key: MERGE_FLAG, value: { at: new Date().toISOString(), dropped: [...drop], keptInUse: [...inUse] } }, update: { value: { at: new Date().toISOString(), dropped: [...drop], keptInUse: [...inUse] } } });
     }
   } catch (e) {
     console.warn("[status chip merge] skipped:", e);
