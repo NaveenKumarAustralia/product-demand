@@ -1039,7 +1039,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       const groupKey = "collections-groups-v1";
       const savedGroups = await db.portalSetting.findUnique({where:{key:groupKey}});
       const replyIds = [];
-      const reply = (id, body="CI scoped reply") => portalAction(new URLSearchParams({intent:"create_thread_reply",parentMessageId:String(id),body,fromName:"Spoofed",fromUserId:"spoofed"}));
+      // Fetcher submissions use React Router single-fetch (.data), not a document POST.
+      const reply = (id, body="CI scoped reply") => handle(new Request(origin + "/portal.data", {method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",cookie:portalCookie,origin,host:new URL(origin).host},body:new URLSearchParams({intent:"create_thread_reply",parentMessageId:String(id),body,fromName:"Spoofed",fromUserId:"spoofed"})}));
       try {
         await db.portalSetting.upsert({where:{key:groupKey},create:{key:groupKey,value:{groups:[{id:"ci-reply-group",name:"CI group",collectionIds:[countCollection.id]}]}},update:{value:{groups:[{id:"ci-reply-group",name:"CI group",collectionIds:[countCollection.id]}]}}});
         const sheetParent = await db.portalMessage.create({data:{orderId:countCollection.id,entityType:"collection_sheet",entityKey:null,field:"hub_note",userId:"ci-admin",userName:"Synthetic Admin",body:"CI sheet parent"}});
@@ -1056,11 +1057,13 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         const expectReply = async parent => {
           const response = await reply(parent.id);
           assert.equal(response.status,200);
-          const data = await response.json();
-          assert.ok(data.ok && data.replyIds.length>0);
-          replyIds.push(...data.replyIds);
-          const rows = await db.portalMessage.findMany({where:{id:{in:data.replyIds}}});
-          assert.equal(rows.length,data.replyIds.length);
+          // Single-fetch uses a streamed transport rather than a plain JSON body.
+          // Independently verify committed rows, not just the returned success status.
+          const responseBody = await response.text();
+          assert.match(responseBody,/replyIds/,"fetcher result contains reply IDs");
+          const rows = await db.portalMessage.findMany({where:{parentMessageId:parent.id,id:{notIn:beforeReplies.map(m=>m.id)}},orderBy:{id:"asc"}});
+          assert.ok(rows.length>0,"authorized reply persists at least one row");
+          replyIds.push(...rows.map(m=>m.id));
           assert.ok(rows.every(m=>m.parentMessageId===parent.id && m.entityType===parent.entityType && m.orderId===parent.orderId && m.entityKey===parent.entityKey && m.field===parent.field && m.fromName==="Synthetic Admin" && m.body==="CI scoped reply" && m.logicalMessageId));
           assert.equal(new Set(rows.map(m=>m.logicalMessageId)).size,1);
           assert.equal((await reply(rows[0].id)).status,403,"nested replies are not a supported UI action");
