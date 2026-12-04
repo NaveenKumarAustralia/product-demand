@@ -934,6 +934,51 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (e) {
     console.warn("[factory stage chips] skipped:", e);
   }
+  // One-time merge of look-alike STATUS chips into one list:
+  //  · "Packed / Ready to Leave" → folded into "Ready" (no order uses it).
+  //  · Collections "Arrived" → "Arrived in AU": rows on Arrived move to
+  //    Arrived in AU (same meaning) and the old chip goes.
+  try {
+    const MERGE_FLAG = "status-chips-merged-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: MERGE_FLAG }, select: { key: true } });
+    if (!done) {
+      const DROP = new Set(["packed_ready_to_leave", "arrived"]);
+      const restockUsingDropped = await prisma.supplierOrder.count({ where: { supplierStatus: { in: [...DROP] } } }).catch(() => 0);
+      const hasArrivedInAu = restockSettings.statusOptions.some((o) => o.value === "arrived_in_au");
+      let movedRows = 0;
+      if (restockUsingDropped === 0 && hasArrivedInAu) {
+        const cols = await prisma.collection.findMany({ select: { id: true, rows: true } });
+        for (const c of cols) {
+          if (!Array.isArray(c.rows)) continue;
+          let changed = false;
+          const nextRows = (c.rows as Array<Record<string, unknown>>).map((r) => {
+            if (r && typeof r === "object") {
+              if (r.status === "arrived") { changed = true; movedRows += 1; return { ...r, status: "arrived_in_au" }; }
+              if (r.status === "packed_ready_to_leave") { changed = true; movedRows += 1; return { ...r, status: "ready" }; }
+            }
+            return r;
+          });
+          if (changed) await prisma.collection.update({ where: { id: c.id }, data: { rows: nextRows as unknown as object } });
+        }
+        const unified = restockSettings.statusOptions.filter((o) => !DROP.has(o.value));
+        const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
+        const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+        const rNext = { ...rBase, statusOptions: unified };
+        await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: rNext as object }, update: { value: rNext as object } });
+        restockSettings.statusOptions = unified;
+        const cRaw = (await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value;
+        const cBase = cRaw && typeof cRaw === "object" && !Array.isArray(cRaw) ? (cRaw as Record<string, unknown>) : {};
+        const cNext = { ...cBase, statusOptions: unified };
+        await prisma.portalSetting.upsert({ where: { key: COLLECTION_SETTINGS_KEY }, create: { key: COLLECTION_SETTINGS_KEY, value: cNext as object }, update: { value: cNext as object } });
+        collectionSettings.statusOptions = unified.map((o) => ({ ...o }));
+        await prisma.portalSetting.upsert({ where: { key: MERGE_FLAG }, create: { key: MERGE_FLAG, value: { at: new Date().toISOString(), movedRows } }, update: { value: { at: new Date().toISOString(), movedRows } } });
+      } else {
+        console.warn(`[status chip merge] skipped: restock orders on dropped chips=${restockUsingDropped}, arrived_in_au chip present=${hasArrivedInAu}`);
+      }
+    }
+  } catch (e) {
+    console.warn("[status chip merge] skipped:", e);
+  }
   // If the stage chips were added before the rename, "On Ironing" becomes
   // "On Ironing & Folding" (label only, same chip) on both pages.
   if (restockSettings.statusOptions.some((o) => o.value === "on_ironing" && o.label === "On Ironing")) {
