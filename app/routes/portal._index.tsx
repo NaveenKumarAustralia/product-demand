@@ -257,6 +257,8 @@ async function loadFactoryMistakes(): Promise<FactoryMistake[]> {
 type FactoryWorkLog = { id: string; staffId: number; name: string; date: string; task: string; hours: number; note?: string; at: string; by: string };
 const FACTORY_LOG_KEY = "factory-worklog-v1";
 const FACTORY_TASKS_KEY = "factory-task-list-v1";
+// Personal phone links (/daily/<token>) so staff log their own day.
+const FACTORY_LINKS_KEY = "factory-staff-links-v1";
 const FACTORY_DEFAULT_TASKS = [
   "Fabric shifting / stacking", "Fabric checking", "Layering", "Cutting", "Stitching", "Alteration / repair",
   "Thread cutting", "Kaj / Button", "Ironing & Folding", "Checking", "Packing", "Sampling",
@@ -267,7 +269,7 @@ async function loadFactoryJson<T>(key: string, fallback: T): Promise<T> {
   const row = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);
   return (row?.value ?? fallback) as T;
 }
-type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[] };
+type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
 async function fetchAislingStaff(): Promise<FactoryStaffResult> {
@@ -313,6 +315,12 @@ function factoryNormalizeSize(raw: string): string {
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
+  // staffId → token (only the newest link per person).
+  const linksPromise = loadFactoryJson<Record<string, { staffId: number }>>(FACTORY_LINKS_KEY, {}).then((v) => {
+    const out: Record<string, string> = {};
+    for (const [token, l] of Object.entries(v && typeof v === "object" ? v : {})) if (l?.staffId) out[String(l.staffId)] = token;
+    return out;
+  });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
   const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
   const stagesPromise = Promise.all(FACTORY_STAGES.map((st) => loadFactoryCutting(st)))
@@ -447,7 +455,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -3971,6 +3979,20 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       orderId, entityType, entityKey, field,
       fromName: currentUser.name, productTitle: scopeName, body, createdAt,
     } })));
+    return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_link_make") {
+    // Make (or replace) one person's phone link. Replacing kills the old link.
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const staffId = Number(form.get("staffId")) || 0;
+    const name = String(form.get("name") ?? "").trim();
+    if (!staffId || !name) return Response.json({ ok: false, error: "Missing person" }, { status: 400 });
+    const links = await loadFactoryJson<Record<string, { staffId: number; name: string; createdAt: string }>>(FACTORY_LINKS_KEY, {});
+    const next = Object.fromEntries(Object.entries(links && typeof links === "object" ? links : {}).filter(([, l]) => l?.staffId !== staffId));
+    const token = crypto.randomUUID().replace(/-/g, "") + Math.random().toString(36).slice(2, 8);
+    next[token] = { staffId, name, createdAt: new Date().toISOString() };
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_LINKS_KEY }, create: { key: FACTORY_LINKS_KEY, value: next }, update: { value: next } });
     return jsonResponse({ ok: true });
   }
 
@@ -37544,7 +37566,7 @@ function FactoryDailyWork({ member, month, logs, tasks }: { member: FactoryStaff
               </div>
               {list.map((l) => (
                 <div key={l.id} style={{ display: "flex", gap: 10, alignItems: "center", fontSize: 14, padding: "2px 0" }}>
-                  <span style={{ fontWeight: 700, minWidth: 50 }}>{l.hours} hrs</span>
+                  <span style={{ fontWeight: 700, minWidth: 50 }}>{l.hours ? `${l.hours} hrs` : "—"}</span>
                   <span style={{ flex: 1 }}>{l.task}{l.note ? <span style={{ color: "#6b7280" }}> — {l.note}</span> : null}</span>
                   <span style={{ fontSize: 11, color: "#9ca3af" }}>by {l.by}</span>
                   <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_log_remove", id: l.id })} title="Remove" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
@@ -37575,9 +37597,38 @@ function FactoryTaskListEditor({ tasks, onClose }: { tasks: string[]; onClose: (
   );
 }
 
-function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, onBack }: {
+function FactoryPhoneLink({ member, token }: { member: FactoryStaffMember; token?: string }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [copied, setCopied] = useState(false);
+  const url = token && typeof window !== "undefined" ? `${window.location.origin}/daily/${token}` : "";
+  const make = () => {
+    if (token && !window.confirm("Make a new link? The old link will stop working.")) return;
+    submitPortalCell(fetcher, { intent: "factory_link_make", staffId: member.id, name: member.full_name });
+  };
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", textDecoration: "none" };
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", border: "1px solid #e5e7eb", borderRadius: 10, padding: "8px 12px", background: "#f0fdfa", marginBottom: 14 }}>
+      <span style={{ fontSize: 13, fontWeight: 800, color: "#0f766e" }}>📱 Phone link</span>
+      {token ? (
+        <>
+          <span style={{ fontSize: 12, color: "#374151", fontFamily: "monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 280 }}>{url}</span>
+          <button type="button" style={btn} onClick={() => { navigator.clipboard?.writeText(url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {}); }}>{copied ? "Copied ✓" : "Copy"}</button>
+          <a style={btn} href={`https://wa.me/?text=${encodeURIComponent(`${member.full_name}, aaj ka kaam yahan likhiye: ${url}`)}`} target="_blank" rel="noreferrer">WhatsApp</a>
+          <button type="button" style={{ ...btn, borderColor: "#cbd5e1", color: "#6b7280" }} onClick={make} disabled={fetcher.state !== "idle"}>New link</button>
+        </>
+      ) : (
+        <>
+          <span style={{ fontSize: 13, color: "#374151" }}>{member.full_name} can pick today&rsquo;s work on their phone (and speak a note).</span>
+          <button type="button" style={btn} onClick={make} disabled={fetcher.state !== "idle"}>{fetcher.state !== "idle" ? "Making…" : "Make link"}</button>
+        </>
+      )}
+    </div>
+  );
+}
+
+function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, linkToken, onBack }: {
   member: FactoryStaffMember; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[];
-  logs: FactoryWorkLog[]; tasks: string[]; onBack: () => void;
+  logs: FactoryWorkLog[]; tasks: string[]; linkToken?: string; onBack: () => void;
 }) {
   const work = factoryWorkFor(member, stages, orders);
   const myMistakes = mistakes.filter((x) => (x.staffId ? x.staffId === member.id : x.name === member.full_name)).sort((a, b) => b.at.localeCompare(a.at));
@@ -37620,6 +37671,7 @@ function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, on
         {tile("Days worked", String(activeDays))}
         {tile("Mistakes", misPcs ? `${misPcs} pcs${done ? ` · ${((misPcs / done) * 100).toFixed(1)}%` : ""}` : "0", misPcs ? "#b91c1c" : "#111827")}
       </div>
+      <FactoryPhoneLink member={member} token={linkToken} />
       <FactoryDailyWork member={member} month={month} logs={logs} tasks={tasks} />
       <div style={fo.sectionTitle}>Pieces work in {monthLabel(month)}</div>
       {rows.length === 0 ? (
@@ -37679,14 +37731,14 @@ function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, on
   );
 }
 
-function FactoryStaffPage({ result, stages, mistakes, orders, logs, tasks }: { result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[] }) {
+function FactoryStaffPage({ result, stages, mistakes, orders, logs, tasks, links }: { result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> }) {
   const [editTasks, setEditTasks] = useState(false);
   const [group, setGroup] = useState<"fixed" | "tailors">("fixed");
   const [showInactive, setShowInactive] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
   const thisMonth = new Date().toISOString().slice(0, 7);
   const opened = openId != null ? result.staff.find((m) => m.id === openId) : undefined;
-  if (opened) return <FactoryPersonReport member={opened} stages={stages} mistakes={mistakes} orders={orders} logs={logs} tasks={tasks} onBack={() => setOpenId(null)} />;
+  if (opened) return <FactoryPersonReport member={opened} stages={stages} mistakes={mistakes} orders={orders} logs={logs} tasks={tasks} linkToken={links[String(opened.id)]} onBack={() => setOpenId(null)} />;
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
   const visible = result.staff.filter((m) => showInactive || (m.status || "Active") === "Active");
   const fixed = visible.filter((m) => !isContractor(m)).sort((a, b) => a.full_name.localeCompare(b.full_name));
@@ -38291,7 +38343,7 @@ function FactoryOperationsPanel({
           <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
-        <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} />
+        <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
