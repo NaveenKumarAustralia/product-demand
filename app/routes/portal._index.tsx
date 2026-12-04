@@ -862,6 +862,34 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const customCells = normalizeTableCustomCells(customCellsSetting?.value);
   const rowHeights = normalizeTableRowHeights(rowHeightsSetting?.value);
   const restockSettings = normalizeRestockSettings(restockSettingsSetting?.value);
+  // One-time: give Collections the same STATUS chips as Existing Products
+  // Restock. Missing chips are added (same label + colours, in the restock
+  // order); chips Collections already has are kept, and no row's status is
+  // touched. Runs once, so a chip removed later on purpose stays removed.
+  try {
+    const SYNC_FLAG = "collection-status-chips-synced-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: SYNC_FLAG }, select: { key: true } });
+    if (!done) {
+      const have = new Set(collectionSettings.statusOptions.map((o) => o.value));
+      const merged: CollectionChipOption[] = [];
+      for (const r of restockSettings.statusOptions) {
+        const existing = collectionSettings.statusOptions.find((o) => o.value === r.value);
+        merged.push(existing ?? { value: r.value, label: r.label, bg: r.bg, color: r.color });
+      }
+      for (const o of collectionSettings.statusOptions) if (!merged.some((m) => m.value === o.value)) merged.push(o);
+      const added = restockSettings.statusOptions.filter((r) => !have.has(r.value)).length;
+      if (added > 0) {
+        const raw = settingsMap.get(COLLECTION_SETTINGS_KEY);
+        const base = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+        const next = { ...base, statusOptions: merged };
+        await prisma.portalSetting.upsert({ where: { key: COLLECTION_SETTINGS_KEY }, create: { key: COLLECTION_SETTINGS_KEY, value: next as object }, update: { value: next as object } });
+        collectionSettings.statusOptions = merged;
+      }
+      await prisma.portalSetting.upsert({ where: { key: SYNC_FLAG }, create: { key: SYNC_FLAG, value: { at: new Date().toISOString(), added } }, update: { value: { at: new Date().toISOString(), added } } });
+    }
+  } catch (e) {
+    console.warn("[collection status chip sync] skipped:", e);
+  }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
   const productInfo = normalizeProductInfo(await productInfoValuePromise);
