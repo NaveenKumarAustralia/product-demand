@@ -38487,6 +38487,13 @@ function FactoryOrderTable({
             const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
             const tint = stamp ? { background: stamp.rowBg } : null;
             const isStockOpen = stockOpen.has(o.key);
+            // "Stock lasts N days" badge + tonight's AI reason now live in the
+            // arrow dropdown (Product column), not under the title.
+            const urg = urgency?.(o) ?? null;
+            const aiWhy = pins ? pins.aiReason(o) : null;
+            const urgNode = urg ? <div style={{ display: "inline-block", fontSize: 12, fontWeight: 800, color: urg.color, background: urg.bg, borderRadius: 999, padding: "2px 8px" }}>{urg.text}</div> : null;
+            const aiNode = aiWhy ? <div style={{ fontSize: 12, color: "#4338ca", fontWeight: 600 }}>🤖 {aiWhy}</div> : null;
+            const hasDropdown = Boolean(o.productId || urgNode || aiNode);
             return (
               <Fragment key={o.key}>
               <tr>
@@ -38503,8 +38510,6 @@ function FactoryOrderTable({
                 </td>
                 <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
-                  {(() => { const u = urgency?.(o); return u ? <div style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: u.color, background: u.bg, borderRadius: 999, padding: "2px 8px" }}>{u.text}</div> : null; })()}
-                  {pins ? (() => { const r = pins.aiReason(o); return r ? <div style={{ marginTop: 3, fontSize: 12, color: "#4338ca", fontWeight: 600 }}>🤖 {r}</div> : null; })() : null}
                   {pins ? <FactoryPinControl order={o} override={pins.overrides[o.key]} /> : null}
                   {stamp ? (
                     <div
@@ -38541,7 +38546,7 @@ function FactoryOrderTable({
                   ) : null}
                   {/* Shopify stock / sold dropdown — just the arrow in the bottom-right
                       corner, same as the Existing Products Restock SKU cell. */}
-                  {o.productId ? (
+                  {hasDropdown ? (
                     <button
                       type="button"
                       onClick={() => toggleStock(o.key)}
@@ -38618,7 +38623,7 @@ function FactoryOrderTable({
                 </td>
               </tr>
               {isStockOpen ? (
-                <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} />
+                <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} stockNote={urgNode} salesNote={aiNode} />
               ) : null}
               </Fragment>
             );
@@ -38682,12 +38687,16 @@ function FactoryHelp({ children }: { children: React.ReactNode }) {
 // the chosen window — same two rows as the Existing Products Restock page's
 // SKU-cell dropdown. Mounted only while open, so it fetches on open.
 function FactoryStockRows({
-  order, sizeCols, salesWindowDays, onSalesWindowChange,
+  order, sizeCols, salesWindowDays, onSalesWindowChange, stockNote, salesNote,
 }: {
   order: FactoryOpsOrder;
   sizeCols: string[];
   salesWindowDays: number;
   onSalesWindowChange: (days: number) => void;
+  // Shown in the Product column: "stock lasts N days" badge on the Shopify
+  // row, the AI's reason on the Sold row.
+  stockNote?: React.ReactNode;
+  salesNote?: React.ReactNode;
 }) {
   const inventoryFetcher = useFetcher<{ variantsBySize?: Record<string, number>; total?: number }>();
   const salesFetcher = useFetcher<{ ok?: boolean; soldBySize?: Record<string, number>; total?: number }>();
@@ -38723,7 +38732,9 @@ function FactoryStockRows({
   return (
     <>
       <tr>
-        <td style={blank} /><td style={blank} /><td style={blank} /><td style={blank} />
+        <td style={blank} /><td style={blank} />
+        <td style={{ ...blank, verticalAlign: "middle" }}>{stockNote}</td>
+        <td style={blank} />
         <td style={label}>Shopify</td>
         {sizeCols.map((k) => (
           <td key={k} style={cell}>{stockLoading ? "…" : stockData ? (stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0) : "—"}</td>
@@ -38733,7 +38744,9 @@ function FactoryStockRows({
         <td style={blank} /><td style={blank} />
       </tr>
       <tr>
-        <td style={blank} /><td style={blank} /><td style={blank} /><td style={blank} />
+        <td style={blank} /><td style={blank} />
+        <td style={{ ...blank, verticalAlign: "middle" }}>{salesNote}</td>
+        <td style={blank} />
         <td style={label}>
           <select
             value={salesWindowDays}
@@ -38752,7 +38765,7 @@ function FactoryStockRows({
           <td key={k} style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (soldData[normalizeVariantSizeLabel(k)] ?? 0)}</td>
         ))}
         <td style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</td>
-        <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
+        <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed || !productId ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
         <td style={blank} /><td style={blank} />
       </tr>
     </>
