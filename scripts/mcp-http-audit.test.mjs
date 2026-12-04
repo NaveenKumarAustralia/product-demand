@@ -901,9 +901,30 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       createdCountMessages.push(await db.portalMessage.create({data:{...f,userId:"ci-admin",userName:"Synthetic Admin",body:"CI count fixture"}}));
     }
     const beforeCounts = await db.portalMessage.findMany({orderBy:{id:"asc"}});
+    const drawer = (key, cookie, markRead = false) => handle(new Request(origin + "/api/portal-thread?thread=" + encodeURIComponent(key) + (markRead ? "&markRead=1" : ""), {headers:{host:new URL(origin).host,...(cookie ? {cookie} : {})}}));
+    const ordinaryThread = "supplier_order:"+ordinaryOrder.id+"::notes";
+    const jjThread = "supplier_order:"+jjOrder.id+"::notes";
+    const sampleThread = "supplier_order:"+sampleCountParent.id+"::sample_notes";
+    const collectionThread = "collection_row:"+countCollection.id+":ci-count-row:notes";
+    const fabricThread = "fabric_row:0:ci-other-fabric:notes";
+    assert.equal((await drawer(ordinaryThread,undefined,true)).status,401);
+    assert.equal((await drawer(ordinaryThread,"portal_user_id=ci-admin",true)).status,401);
+    assert.equal((await drawer(ordinaryThread,portalCookie,true)).status,403);
+    const expectDrawer = async (key, status) => {
+      const response = await drawer(key,portalCookie,status !== 200);
+      assert.equal(response.status,status,key);
+      assert.match(response.headers.get("cache-control") ?? "",/no-store/);
+      const payload = await response.json();
+      if(status===200) assert.ok(payload.messages.some(m=>m.body==="CI count fixture"),key);
+      else assert.ok(!JSON.stringify(payload).includes("CI count fixture"),key);
+    };
     const grantCount = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:loginUsers.map(u=>u.id==="ci-admin"?{...u,pageAccess}:u)}});
     try {
       await grantCount({restock:true});
+      await expectDrawer(ordinaryThread,200);
+      await expectDrawer(jjThread,403);
+      await expectDrawer(sampleThread,403);
+      await expectDrawer(collectionThread,403);
       const ordinaryCounts = await countRequest("entityType=supplier_order",portalCookie);
       assert.equal(ordinaryCounts.status,200);
       assert.match(ordinaryCounts.headers.get("cache-control") ?? "",/no-store/);
@@ -913,18 +934,26 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal((await countRequest("entityType=supplier_order&entityId=bad",portalCookie)).status,400);
       assert.equal((await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).status,403);
       await grantCount({"jj-restock":true});
+      await expectDrawer(jjThread,200);
+      await expectDrawer(ordinaryThread,403);
       const jjResult = (await (await countRequest("entityType=supplier_order",portalCookie)).json()).counts;
       assert.ok(jjResult.some(c=>c.key==="supplier_order:"+jjOrder.id+"::notes"));
       assert.ok(!jjResult.some(c=>c.key==="supplier_order:"+ordinaryOrder.id+"::notes"));
       assert.ok(!jjResult.some(c=>c.key.endsWith(":sample_notes")));
       assert.ok(!ordinaryResult.some(c=>c.key.endsWith(":sample_notes")));
       await grantCount({samples:true});
+      await expectDrawer(sampleThread,200);
+      await expectDrawer(ordinaryThread,403);
+      await expectDrawer("supplier_order:"+sampleCountParent.id+":invalid-cell:sample_notes",403);
       const sampleResult = await countRequest("entityType=supplier_order",portalCookie);
       assert.equal(sampleResult.status,200);
       assert.deepEqual((await sampleResult.json()).counts,[{key:"supplier_order:"+sampleCountParent.id+"::sample_notes",total:1,unread:1}]);
       assert.equal((await countRequest("entityType=fabric_row",portalCookie)).status,403);
       await grantCount({fabric:true});
       const fabricResult = await countRequest("entityType=fabric_row",portalCookie);
+      await expectDrawer(fabricThread,200);
+      await expectDrawer("fabric_row:0:ci-count-missing-fabric:notes",403);
+      await expectDrawer("fabric_row:0:ci-other-fabric:costPrice",403);
       assert.equal(fabricResult.status,200);
       const fabricCounts = (await fabricResult.json()).counts;
       assert.ok(fabricCounts.some(c=>c.key==="fabric_row:0:ci-other-fabric:notes" && c.total===1 && c.unread===1));
@@ -938,6 +967,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         const hidden = {gid:"ci-count-hidden",name:"Fabric on order",headers:["Name","Fabric Type","Notes","__rowKey"],rows:[["Hidden","Cotton","","ci-count-missing-fabric"]]};
         await db.portalSetting.update({where:{key:fabricKey},data:{value:[...savedFabric,duplicate,hidden]}});
         const narrowed = await countRequest("entityType=fabric_row",portalCookie);
+        await expectDrawer(fabricThread,403);
+        await expectDrawer("fabric_row:0:ci-count-missing-fabric:notes",403);
         assert.equal(narrowed.status,200);
         const narrowedCounts = (await narrowed.json()).counts;
         assert.ok(!narrowedCounts.some(c=>c.key.includes("ci-other-fabric") || c.key.includes("ci-count-missing-fabric")));
@@ -946,6 +977,10 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       }
       assert.deepEqual(await readSheet(),savedFabric,"fabric count reads preserve the saved sheet");
       await grantCount({collections:true});
+      await expectDrawer(collectionThread,200);
+      await expectDrawer("collection_row:"+countCollection.id+":ci-missing-row:notes",403);
+      await expectDrawer("collection_row:"+countCollection.id+":ci-count-row:costPrice",403);
+      await expectDrawer(fabricThread,403);
       assert.equal((await countRequest("entityType=collection_row",portalCookie)).status,400);
       const collectionResult = (await (await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).json()).counts;
       assert.deepEqual(collectionResult,[{key:"collection_row:"+countCollection.id+":ci-count-row:notes",total:1,unread:1}]);
