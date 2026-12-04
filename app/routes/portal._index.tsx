@@ -38408,6 +38408,14 @@ function FactoryOrderTable({
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
+  // Rows whose Shopify stock / sold dropdown is open (arrow in the Product cell).
+  const [stockOpen, setStockOpen] = useState<Set<string>>(new Set());
+  const toggleStock = (key: string) => setStockOpen((cur) => { const n = new Set(cur); if (n.has(key)) n.delete(key); else n.add(key); return n; });
+  // Same "Sold Nd" window as the Existing Products Restock page (shared setting).
+  const [salesWindowDays, setSalesWindowDays] = useState<number>(() => {
+    try { const v = Number(localStorage.getItem("restock-sales-window-days")); return [1, 7, 14, 30, 90].includes(v) ? v : 30; } catch { return 30; }
+  });
+  const changeSalesWindow = (d: number) => { setSalesWindowDays(d); try { localStorage.setItem("restock-sales-window-days", String(d)); } catch { /* ignore */ } };
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
   const printOrder = printKey ? orders.find((o) => o.key === printKey) : undefined;
   const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
@@ -38478,8 +38486,10 @@ function FactoryOrderTable({
             // stamp sits centred across those three.
             const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
             const tint = stamp ? { background: stamp.rowBg } : null;
+            const isStockOpen = stockOpen.has(o.key);
             return (
-              <tr key={o.key}>
+              <Fragment key={o.key}>
+              <tr>
                 <td style={{ ...fo.gtd, padding: 6, ...tint }}>
                   {o.productImageUrl
                     ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
@@ -38528,6 +38538,19 @@ function FactoryOrderTable({
                     <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
                       Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
                     </a>
+                  ) : null}
+                  {/* Shopify stock / sold dropdown — just the arrow in the bottom-right
+                      corner, same as the Existing Products Restock SKU cell. */}
+                  {o.productId ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleStock(o.key)}
+                      style={{ position: "absolute", bottom: 2, right: 4, background: "none", border: "none", padding: 0, fontSize: 12, lineHeight: 1, fontWeight: 700, color: restockSettings.inventoryArrowColor || "#0e7490", cursor: "pointer", zIndex: 4 }}
+                      aria-label={isStockOpen ? "Hide Shopify stock and sales" : "Show Shopify stock and sales"}
+                      title={isStockOpen ? "Hide Shopify stock and sales" : "Show Shopify stock and sales"}
+                    >
+                      {isStockOpen ? "▲" : "▼"}
+                    </button>
                   ) : null}
                 </td>
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.skus.length ? "#111827" : "#cbd5e1" }}>{o.skus.length ? o.skus.join("\n") : "—"}</td>
@@ -38594,6 +38617,10 @@ function FactoryOrderTable({
                   {factoryFmtDate(o.eta)}{overdue ? " ⚠" : ""}
                 </td>
               </tr>
+              {isStockOpen ? (
+                <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} />
+              ) : null}
+              </Fragment>
             );
           })}
         </tbody>
@@ -38637,6 +38664,98 @@ function FactoryPinControl({ order, override }: { order: FactoryOpsOrder; overri
         </div>
       )}
     </div>
+  );
+}
+
+// The long "how this tab works" notes, folded into a small dropdown so the
+// table sits right under the title. Closed by default.
+function FactoryHelp({ children }: { children: React.ReactNode }) {
+  return (
+    <details style={{ margin: "0 0 12px", maxWidth: 720 }}>
+      <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 700, color: "#0f766e", userSelect: "none", padding: "2px 0" }}>ℹ️ How this page works</summary>
+      <div style={{ paddingTop: 10 }}>{children}</div>
+    </details>
+  );
+}
+
+// Under a Factory Operations row: Shopify stock left per size + units sold in
+// the chosen window — same two rows as the Existing Products Restock page's
+// SKU-cell dropdown. Mounted only while open, so it fetches on open.
+function FactoryStockRows({
+  order, sizeCols, salesWindowDays, onSalesWindowChange,
+}: {
+  order: FactoryOpsOrder;
+  sizeCols: string[];
+  salesWindowDays: number;
+  onSalesWindowChange: (days: number) => void;
+}) {
+  const inventoryFetcher = useFetcher<{ variantsBySize?: Record<string, number>; total?: number }>();
+  const salesFetcher = useFetcher<{ ok?: boolean; soldBySize?: Record<string, number>; total?: number }>();
+  const productId = order.productId || "";
+  useEffect(() => {
+    if (productId && inventoryFetcher.state === "idle" && !inventoryFetcher.data) {
+      inventoryFetcher.load(`/api/product-inventory?productId=${encodeURIComponent(productId)}`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [productId]);
+  useEffect(() => {
+    if (!productId) return;
+    salesFetcher.submit(
+      { intent: "product_sales", productId, productTitle: order.productTitle ?? "", days: String(salesWindowDays) },
+      { method: "post" },
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [productId, salesWindowDays]);
+  const stockData = inventoryFetcher.data?.variantsBySize ?? null;
+  const stockLoading = inventoryFetcher.state !== "idle" && !stockData;
+  const stockByNorm = new Map<string, number>();
+  for (const [title, qty] of Object.entries(stockData ?? {})) {
+    const k = normalizeVariantSizeLabel(title);
+    stockByNorm.set(k, (stockByNorm.get(k) ?? 0) + qty);
+  }
+  const soldData = salesFetcher.data?.soldBySize ?? null;
+  const salesLoading = salesFetcher.state !== "idle" && !soldData;
+  const salesFailed = Boolean(salesFetcher.data && salesFetcher.data.ok === false);
+  const cell: React.CSSProperties = { ...fo.gtd, background: "#f8fafc", textAlign: "center", fontSize: 13, fontWeight: 900, color: "#374151" };
+  const blank: React.CSSProperties = { ...fo.gtd, background: "#f8fafc" };
+  const label: React.CSSProperties = { ...fo.gtd, background: "#f8fafc", fontSize: 13, fontWeight: 900, color: "#374151", whiteSpace: "nowrap" };
+  const sold = "#b45309";
+  return (
+    <>
+      <tr>
+        <td style={blank} /><td style={blank} /><td style={blank} /><td style={blank} />
+        <td style={label}>Shopify</td>
+        {sizeCols.map((k) => (
+          <td key={k} style={cell}>{stockLoading ? "…" : stockData ? (stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0) : "—"}</td>
+        ))}
+        <td style={cell}>{stockLoading ? "…" : stockData ? (inventoryFetcher.data?.total ?? 0) : "—"}</td>
+        <td style={{ ...label, fontWeight: 800 }}>{stockLoading ? "Loading…" : "Available"}</td>
+        <td style={blank} /><td style={blank} />
+      </tr>
+      <tr>
+        <td style={blank} /><td style={blank} /><td style={blank} /><td style={blank} />
+        <td style={label}>
+          <select
+            value={salesWindowDays}
+            onChange={(e) => onSalesWindowChange(Number(e.target.value))}
+            title="How many were sold in the last N days (from the sales dashboard)"
+            style={{ width: "100%", boxSizing: "border-box", fontSize: 10, fontWeight: 800, border: "1px solid #e2e8f0", borderRadius: 5, padding: "2px 3px", background: "#fff", color: "#92400e", cursor: "pointer" }}
+          >
+            <option value={1}>Sold 1d</option>
+            <option value={7}>Sold 7d</option>
+            <option value={14}>Sold 14d</option>
+            <option value={30}>Sold 30d</option>
+            <option value={90}>Sold 90d</option>
+          </select>
+        </td>
+        {sizeCols.map((k) => (
+          <td key={k} style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (soldData[normalizeVariantSizeLabel(k)] ?? 0)}</td>
+        ))}
+        <td style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</td>
+        <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
+        <td style={blank} /><td style={blank} />
+      </tr>
+    </>
   );
 }
 
@@ -38760,11 +38879,13 @@ function FactoryOperationsPanel({
       {tab === "cutting" ? (
         <div>
           <div style={fo.sectionTitle}>Cutting — waiting to be cut</div>
-          <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
-          <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
-          <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
-          <FactoryPlanRebuild />
-          <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
+          <FactoryHelp>
+            <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
+            <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
+            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
+            <FactoryPlanRebuild />
+            <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
+          </FactoryHelp>
           <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
@@ -38772,7 +38893,9 @@ function FactoryOperationsPanel({
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
-          <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Next they go into a shipment; once the shipment is loaded on Shopify they drop off this page.</p>
+          <FactoryHelp>
+            <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Next they go into a shipment; once the shipment is loaded on Shopify they drop off this page.</p>
+          </FactoryHelp>
           <FactoryOrderTable
             orders={readyFor("packing")}
             restockSettings={restockSettings}
@@ -38790,8 +38913,10 @@ function FactoryOperationsPanel({
         return (
           <div>
             <div style={fo.sectionTitle}>{meta.label} — pieces ready from {FACTORY_STAGE_META[prev].label.toLowerCase()}</div>
-            <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
-            <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
+            <FactoryHelp>
+              <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
+              <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
+            </FactoryHelp>
             <FactoryOrderTable
               orders={view.orders}
               restockSettings={restockSettings}
