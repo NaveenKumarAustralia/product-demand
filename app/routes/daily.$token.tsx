@@ -16,7 +16,11 @@ const DEFAULT_TASKS = [
   "Machine maintenance", "Cleaning", "Supervision", "Other",
 ];
 
-type Link = { staffId: number; name: string; createdAt: string; canEditTasks?: boolean };
+type Link = { staffId: number; name: string; createdAt: string; canEditTasks?: boolean; stage?: string };
+const PLAN_KEY = "factory-plan-v1";
+const STAGES: Array<[string, string]> = [["cutting", "Cutting"], ["stitching", "Stitching"], ["finishing", "Finishing"], ["checking", "Checking"], ["ironing", "Ironing & Folding"], ["packing", "Packing"]];
+type PlanItem = { key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null; collection: boolean; eta: string | null };
+type Plan = { builtAt: string; forDate: string; stages: Record<string, PlanItem[]> };
 type Log = { id: string; staffId: number; name: string; date: string; task: string; hours: number; note?: string; at: string; by: string };
 
 async function getJson<T>(key: string, fallback: T): Promise<T> {
@@ -35,9 +39,14 @@ export async function loader({ params }: LoaderFunctionArgs) {
   const link = await resolve(params.token);
   if (!link) throw new Response("This link is not valid any more. Ask your head for a new one.", { status: 404 });
   const today = indiaToday();
-  const [logs, tasks] = await Promise.all([getJson<Log[]>(LOG_KEY, []), getJson<string[]>(TASKS_KEY, DEFAULT_TASKS)]);
+  const [logs, tasks, plan] = await Promise.all([getJson<Log[]>(LOG_KEY, []), getJson<string[]>(TASKS_KEY, DEFAULT_TASKS), getJson<Plan | null>(PLAN_KEY, null)]);
+  // Only the top of each stage's list goes to the phone.
+  const slim = plan && plan.stages ? {
+    builtAt: plan.builtAt, forDate: plan.forDate,
+    stages: Object.fromEntries(Object.entries(plan.stages).map(([k, v]) => [k, (Array.isArray(v) ? v : []).slice(0, 20)])),
+  } : null;
   const mine = (Array.isArray(logs) ? logs : []).filter((l) => l.staffId === link.staffId && l.date === today);
-  return { name: link.name, today, entries: mine, tasks: Array.isArray(tasks) && tasks.length ? tasks : DEFAULT_TASKS, canEditTasks: !!link.canEditTasks };
+  return { name: link.name, today, entries: mine, tasks: Array.isArray(tasks) && tasks.length ? tasks : DEFAULT_TASKS, canEditTasks: !!link.canEditTasks, plan: slim, myStage: link.stage && STAGES.some(([k]) => k === link.stage) ? link.stage : "cutting" };
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
@@ -92,7 +101,8 @@ export function meta() {
 const HOURS = [0.5, 1, 2, 3, 4, 6, 8];
 
 export default function DailyWorkPage() {
-  const { name, today, entries, tasks, canEditTasks } = useLoaderData<typeof loader>();
+  const { name, today, entries, tasks, canEditTasks, plan, myStage } = useLoaderData<typeof loader>();
+  const [stage, setStage] = useState<string>(myStage);
   const taskFetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const [newTask, setNewTask] = useState("");
   useEffect(() => { if (taskFetcher.state === "idle" && taskFetcher.data?.ok) setNewTask(""); }, [taskFetcher.state, taskFetcher.data]);
@@ -134,6 +144,41 @@ export default function DailyWorkPage() {
         <div style={{ marginBottom: 12 }}>
           <div style={{ fontSize: 22, fontWeight: 800 }}>नमस्ते, {name}</div>
           <div style={{ fontSize: 15, color: "#475569" }}>{dateLabel} · आज का काम</div>
+        </div>
+
+        <div style={card}>
+          <div style={{ fontSize: 16, fontWeight: 800, marginBottom: 4 }}>📋 आज की list — पहले ये करें</div>
+          <div style={{ fontSize: 12, color: "#64748b", marginBottom: 8 }}>
+            {plan ? `रात को बनी: ${new Date(plan.builtAt).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })} · ऊपर वाला सबसे ज़रूरी` : "List अभी बनी नहीं है।"}
+          </div>
+          <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 6, marginBottom: 6 }}>
+            {STAGES.map(([k, label]) => (
+              <button key={k} type="button" onClick={() => setStage(k)}
+                style={{ flex: "0 0 auto", border: `1px solid ${k === stage ? "#0d9488" : "#cbd5e1"}`, background: k === stage ? "#0d9488" : "#fff", color: k === stage ? "#fff" : "#334155", borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700 }}>
+                {label} {plan?.stages?.[k]?.length ? `(${plan.stages[k].length})` : ""}
+              </button>
+            ))}
+          </div>
+          {!plan || !(plan.stages?.[stage] ?? []).length ? (
+            <div style={{ color: "#64748b", fontSize: 14 }}>इस stage में अभी कुछ नहीं है।</div>
+          ) : (plan.stages[stage] as PlanItem[]).map((it, i) => (
+            <div key={it.key} style={{ display: "flex", gap: 10, padding: "8px 0", borderTop: "1px solid #f1f5f9", alignItems: "flex-start" }}>
+              <div style={{ fontWeight: 800, color: "#94a3b8", minWidth: 18, paddingTop: 2 }}>{i + 1}</div>
+              {it.imageUrl ? <img src={it.imageUrl} alt="" style={{ width: 46, height: 60, objectFit: "cover", borderRadius: 6, flex: "0 0 auto" }} /> : null}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontWeight: 800, fontSize: 15 }}>{it.title}</div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
+                  {Object.entries(it.sizes).map(([sz, n]) => <span key={sz} style={{ background: "#f1f5f9", borderRadius: 6, padding: "1px 6px", fontSize: 12.5, fontWeight: 700 }}>{sz}: {n}</span>)}
+                  <span style={{ fontSize: 12.5, fontWeight: 800, color: "#0f766e", padding: "1px 4px" }}>= {it.total}</span>
+                </div>
+                {it.collection ? (
+                  <div style={{ fontSize: 12, color: "#7c3aed", fontWeight: 700, marginTop: 3 }}>New collection{it.eta ? ` · ETA ${new Date(it.eta).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}` : ""}</div>
+                ) : it.daysLeft != null ? (
+                  <div style={{ fontSize: 12, fontWeight: 800, marginTop: 3, color: it.daysLeft <= 14 ? "#b91c1c" : it.daysLeft <= 45 ? "#92400e" : "#166534" }}>Stock {Math.round(it.daysLeft)} दिन में खत्म · {it.perDay}/day</div>
+                ) : null}
+              </div>
+            </div>
+          ))}
         </div>
 
         <div style={card}>

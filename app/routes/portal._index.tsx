@@ -458,7 +458,111 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise };
 }
 
+type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number };
+// How many days each product's store stock lasts. Speed = the FASTEST daily
+// rate seen across the last 7, 14 and 30 days (each divided by the days it was
+// actually on sale): something that just took off isn't hidden by a slow
+// month, and a slow week doesn't bury a steady seller. Uses the same cached
+// stock + sales reports as the Restock planner.
+async function computeFactoryPriority(): Promise<{ byProduct: Record<string, FactoryPrio>; salesAvailable: boolean } | null> {
+  const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+  if (!session?.shop || !session.accessToken) return null;
+  const untilD = new Date();
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const back = (n: number) => iso(new Date(untilD.getTime() - n * 86400000));
+  const [stockProducts, r7, r14, r30] = await Promise.all([
+    getAllShopifyProductsWithInventory(session.shop, session.accessToken, false).catch(() => [] as ReorderStockProduct[]),
+    getReorderReports(session.shop, session.accessToken, back(7), iso(untilD), false),
+    getReorderReports(session.shop, session.accessToken, back(14), iso(untilD), false),
+    getReorderReports(session.shop, session.accessToken, back(30), iso(untilD), false),
+  ]);
+  const numId = (id: string) => id.replace(/[^0-9]/g, "");
+  const rateOf = (r: typeof r30, id: string, win: number) => {
+    const sold = Math.max(0, Number(r.soldByProduct?.[id] ?? 0) || 0);
+    const days = Math.max(1, Math.min(win, Number(r.sellingDaysByProd?.[id] ?? win) || win));
+    return sold / days;
+  };
+  const byProduct: Record<string, FactoryPrio> = {};
+  for (const p of stockProducts) {
+    const id = numId(p.id);
+    const perDay7 = rateOf(r7, id, 7);
+    const perDay30 = rateOf(r30, id, 30);
+    const perDay = Math.max(perDay7, rateOf(r14, id, 14), perDay30);
+    const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
+    byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100 };
+  }
+  return { byProduct, salesAvailable: r30.soldByProduct !== null };
+}
+
+// Tonight's list for tomorrow: per stage, what's waiting there, most urgent
+// first (same order as the Factory Operations tabs). Saved as one setting so
+// the staff phone page can show it without touching Shopify.
+const FACTORY_PLAN_KEY = "factory-plan-v1";
+type FactoryPlanItem = { key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null; collection: boolean; eta: string | null };
+type FactoryPlan = { builtAt: string; forDate: string; stages: Record<FactoryStage, FactoryPlanItem[]> };
+const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
+async function buildFactoryPlan(): Promise<FactoryPlan> {
+  const [data, prioRes] = await Promise.all([buildFactoryOpsData(), computeFactoryPriority().catch(() => null)]);
+  const prio = prioRes?.byProduct ?? {};
+  const doneAt = (st: FactoryStage, key: string) => {
+    const out: Record<string, number> = {};
+    for (const [sz, list] of Object.entries(data.stages[st][key] ?? {})) {
+      const n = list.filter((e) => e.returnedAt).reduce((a, e) => a + e.qty, 0);
+      if (n > 0) out[sz] = n;
+    }
+    return out;
+  };
+  const givenAt = (st: FactoryStage, key: string, sz: string) => (data.stages[st][key]?.[sz] ?? []).reduce((a, e) => a + e.qty, 0);
+  const stages = {} as Record<FactoryStage, FactoryPlanItem[]>;
+  FACTORY_STAGES.forEach((st, i) => {
+    const items: FactoryPlanItem[] = [];
+    for (const o of data.orders) {
+      if (o.supplierStatus === "cancelled") continue;
+      if (i === 0 && o.supplierStatus !== "on_order") continue;
+      const cap = i === 0 ? o.bySize : doneAt(FACTORY_STAGES[i - 1], o.key);
+      const sizes: Record<string, number> = {};
+      for (const [sz, q] of Object.entries(cap)) {
+        const left = q - givenAt(st, o.key, sz);
+        if (left > 0) sizes[sz] = left;
+      }
+      const total = Object.values(sizes).reduce((a, b) => a + b, 0);
+      if (!total) continue;
+      const p = o.source !== "collection" && o.productId ? prio[o.productId] : undefined;
+      items.push({ key: o.key, title: o.productTitle, imageUrl: o.productImageUrl, sizes, total, daysLeft: p?.days ?? null, perDay: p?.perDay ?? null, collection: o.source === "collection", eta: o.eta });
+    }
+    const rank = (x: FactoryPlanItem): [number, number] => x.collection ? [2, x.eta ? new Date(x.eta).getTime() : Number.MAX_SAFE_INTEGER] : x.daysLeft != null ? [0, x.daysLeft] : [1, -(x.perDay ?? 0)];
+    items.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
+    stages[st] = items;
+  });
+  const hourIst = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
+  const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: hourIst >= 18 ? indiaDate(1) : indiaDate(0), stages };
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: plan as unknown as object }, update: { value: plan as unknown as object } });
+  return plan;
+}
+// Build the list every night (~9–10 pm India time) so it's ready before the
+// morning shift. Started lazily from the loader; one timer per server.
+function ensureFactoryPlanScheduler() {
+  const g = globalThis as unknown as { __factoryPlanTimer?: boolean };
+  if (g.__factoryPlanTimer) return;
+  if (process.env.PORTAL_BACKGROUND_JOBS === "off" || (process.env.RAILWAY_ENVIRONMENT_NAME && process.env.RAILWAY_ENVIRONMENT_NAME !== "production")) return;
+  g.__factoryPlanTimer = true;
+  const tick = async () => {
+    try {
+      const hourIst = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
+      const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_PLAN_KEY }, select: { value: true } }).catch(() => null);
+      const forDate = (row?.value as { forDate?: string } | null)?.forDate;
+      const want = hourIst >= 21 ? indiaDate(1) : indiaDate(0);
+      if ((hourIst >= 21 || !forDate || forDate < indiaDate(0)) && forDate !== want) await buildFactoryPlan();
+    } catch (e) {
+      console.warn("[factory-plan] build failed", e);
+    }
+  };
+  setTimeout(tick, 60_000);
+  setInterval(tick, 30 * 60 * 1000);
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  ensureFactoryPlanScheduler();
   const url = new URL(request.url);
   // TEMP diagnostic: add ?perf=1 to the URL to get a timing/size breakdown of
   // the loader (shown in a small on-page box). Remove once the slow page is fixed.
@@ -3983,41 +4087,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_priority") {
-    // How many days each product's store stock lasts at the last-30-days sale
-    // rate. Uses the same cached stock + sales reports as the Restock planner.
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
-    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
-    if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
-    // Speed = the FASTEST daily rate seen across the last 7, 14 and 30 days
-    // (each divided by the days it was actually on sale). So something that
-    // just took off isn't hidden by a slow month, and a slow week doesn't
-    // bury a steady seller. Days left = stock ÷ that speed.
-    const untilD = new Date();
-    const iso = (d: Date) => d.toISOString().slice(0, 10);
-    const back = (n: number) => iso(new Date(untilD.getTime() - n * 86400000));
-    const [stockProducts, r7, r14, r30] = await Promise.all([
-      getAllShopifyProductsWithInventory(session.shop, session.accessToken, false).catch(() => [] as ReorderStockProduct[]),
-      getReorderReports(session.shop, session.accessToken, back(7), iso(untilD), false),
-      getReorderReports(session.shop, session.accessToken, back(14), iso(untilD), false),
-      getReorderReports(session.shop, session.accessToken, back(30), iso(untilD), false),
-    ]);
-    const reports = r30;
-    const numId = (id: string) => id.replace(/[^0-9]/g, "");
-    const rateOf = (r: typeof r30, id: string, win: number) => {
-      const sold = Math.max(0, Number(r.soldByProduct?.[id] ?? 0) || 0);
-      const days = Math.max(1, Math.min(win, Number(r.sellingDaysByProd?.[id] ?? win) || win));
-      return sold / days;
-    };
-    const byProduct: Record<string, { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number }> = {};
-    for (const p of stockProducts) {
-      const id = numId(p.id);
-      const perDay7 = rateOf(r7, id, 7);
-      const perDay30 = rateOf(r30, id, 30);
-      const perDay = Math.max(perDay7, rateOf(r14, id, 14), perDay30);
-      const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
-      byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100 };
-    }
-    return jsonResponse({ ok: true, byProduct, salesAvailable: reports.soldByProduct !== null });
+    const r = await computeFactoryPriority();
+    if (!r) return jsonResponse({ ok: false, error: "no_session" });
+    return jsonResponse({ ok: true, byProduct: r.byProduct, salesAvailable: r.salesAvailable });
+  }
+
+  if (intent === "factory_plan_rebuild") {
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const plan = await buildFactoryPlan();
+    return jsonResponse({ ok: true, builtAt: plan.builtAt, forDate: plan.forDate });
   }
 
   if (intent === "factory_link_make") {
@@ -4026,7 +4105,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const staffId = Number(form.get("staffId")) || 0;
     const name = String(form.get("name") ?? "").trim();
     if (!staffId || !name) return Response.json({ ok: false, error: "Missing person" }, { status: 400 });
-    const links = await loadFactoryJson<Record<string, { staffId: number; name: string; createdAt: string; canEditTasks?: boolean }>>(FACTORY_LINKS_KEY, {});
+    const links = await loadFactoryJson<Record<string, { staffId: number; name: string; createdAt: string; canEditTasks?: boolean; stage?: FactoryStage }>>(FACTORY_LINKS_KEY, {});
     if (form.get("toggleTasks") === "1") {
       // Flip "can add to the work list" on this person's current link.
       const entry = Object.entries(links ?? {}).find(([, l]) => l?.staffId === staffId);
@@ -4038,7 +4117,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const prevCan = Object.values(links ?? {}).find((l) => l?.staffId === staffId)?.canEditTasks;
     const next = Object.fromEntries(Object.entries(links && typeof links === "object" ? links : {}).filter(([, l]) => l?.staffId !== staffId));
     const token = crypto.randomUUID().replace(/-/g, "") + Math.random().toString(36).slice(2, 8);
-    next[token] = { staffId, name, createdAt: new Date().toISOString(), ...(prevCan ? { canEditTasks: true } : {}) };
+    const stageHint = factoryStageOf(form.get("stage"));
+    next[token] = { staffId, name, createdAt: new Date().toISOString(), stage: stageHint, ...(prevCan ? { canEditTasks: true } : {}) };
     await prisma.portalSetting.upsert({ where: { key: FACTORY_LINKS_KEY }, create: { key: FACTORY_LINKS_KEY, value: next }, update: { value: next } });
     return jsonResponse({ ok: true });
   }
@@ -37652,7 +37732,11 @@ function FactoryPhoneLink({ member, token: raw }: { member: FactoryStaffMember; 
   const url = token && typeof window !== "undefined" ? `${window.location.origin}/daily/${token}` : "";
   const make = () => {
     if (token && !window.confirm("Make a new link? The old link will stop working.")) return;
-    submitPortalCell(fetcher, { intent: "factory_link_make", staffId: member.id, name: member.full_name });
+    // Which stage's list this person sees first on their phone.
+    const d = `${member.department} ${member.position}`.toLowerCase();
+    const stage: FactoryStage = ["Tailor", "Fabricator"].includes(member.employee_type) ? "stitching"
+      : /cut|layer/.test(d) ? "cutting" : /finish|thread|kaj|button/.test(d) ? "finishing" : /check/.test(d) ? "checking" : /iron|fold/.test(d) ? "ironing" : /pack/.test(d) ? "packing" : "cutting";
+    submitPortalCell(fetcher, { intent: "factory_link_make", staffId: member.id, name: member.full_name, stage });
   };
   const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", textDecoration: "none" };
   return (
@@ -38330,6 +38414,22 @@ function FactoryOrderTable({
   );
 }
 
+// Staff phone links show "today's list"; it's rebuilt every night ~9 pm India
+// time. This button rebuilds it right now (e.g. after big changes).
+function FactoryPlanRebuild() {
+  const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
+  return (
+    <p style={fo.sectionNote}>
+      📋 Staff phones show <strong>today&rsquo;s list</strong> for their stage, rebuilt every night around 9 pm India time.{" "}
+      <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+        {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
+      </button>
+      {fetcher.data?.ok && fetcher.data.builtAt ? <span style={{ marginLeft: 8, color: "#166534", fontWeight: 700 }}>Done ✓</span> : null}
+      {fetcher.data?.error ? <span style={{ marginLeft: 8, color: "#b91c1c" }}>{fetcher.data.error}</span> : null}
+    </p>
+  );
+}
+
 function FactoryOperationsPanel({
   data, restockSettings, shopDomain,
 }: {
@@ -38428,6 +38528,7 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
           <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
+          <FactoryPlanRebuild />
           <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
           <FactoryOrderTable orders={cuttingOrders} urgency={urgency} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
