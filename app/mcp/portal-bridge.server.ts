@@ -11,7 +11,7 @@
  */
 import prisma from "../db.server";
 import { costingRangeError } from "./costing-range.js";
-import { internalMcpRequests } from "./internal-request.server";
+import { internalMcpRequests, internalMcpFabricReads } from "./internal-request.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
 import { PORTAL_USER_COOKIE } from "../preorder/preorder-portal-auth.server";
 import { action as portalAction } from "../routes/portal._index";
@@ -81,12 +81,17 @@ export async function callPortalIntent(intent: string, fields: Record<string, st
 }
 
 /** Read the fabric planner (same data the portal's fabric picker uses). */
-export async function readFabric(params: { title?: string; pending?: boolean }): Promise<unknown> {
+export async function readFabric(params: { title?: string; pending?: boolean }, portalUserId: string): Promise<unknown> {
   const url = new URL("http://portal.internal/api/reorder-fabric");
   if (params.title) url.searchParams.set("title", params.title);
   if (params.pending) url.searchParams.set("pending", "1");
-  const res = await reorderFabricLoader({ request: new Request(url), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
-  return res instanceof Response ? res.json() : res;
+  const request = new Request(url);
+  internalMcpFabricReads.set(request, portalUserId);
+  const res = await reorderFabricLoader({ request, params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
+  if (!(res instanceof Response) || !res.ok) throw new Error(res instanceof Response && (res.status === 401 || res.status === 403) ? "Fabric read unavailable for the current account or page grant" : "Fabric availability unavailable; retry before committing fabric");
+  const data = await res.json();
+  if (data?.ok !== true) throw new Error("Fabric availability unavailable; retry before committing fabric");
+  return data;
 }
 
 /** Costing report (price vs Aisling's variable cost) for shipments dated from..to. */

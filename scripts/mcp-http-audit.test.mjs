@@ -1103,6 +1103,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal((await fabricPicker(query,"supplier_portal_user=ci-admin; portal_user_id=ci-admin")).status,401);
       assert.equal((await fabricPicker(query,portalCookie)).status,403);
     }
+    const fabricMcp = (product_title) => call("get_fabric_availability", product_title ? {product_title} : {}, bearer);
+    assert.equal((await fabricMcp("CI Synthetic")).isError,true,"OAuth admin without reorder grant denied");
+    assert.equal((await fabricMcp()).isError,true,"OAuth admin without fabric grant denied");
+    const forged = await handle(new Request(origin + "/api/reorder-fabric?pending=1&portalUserId=ci-admin", {headers:{"x-portal-user-id":"ci-admin",authorization:"Bearer "+bearer}}));
+    assert.equal(forged.status,401,"public request cannot impersonate internal bridge");
     const fabricBeforePicker = await readSheet();
     const ordersBeforePicker = await db.supplierOrder.findMany({orderBy:{id:"asc"}});
     try {
@@ -1112,12 +1117,16 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.match(picker.headers.get("cache-control") ?? "", /no-store/);
       assert.equal((await picker.json()).ok,true);
       assert.equal((await fabricPicker("pending=1",portalCookie)).status,403);
+      assert.equal((await fabricMcp("CI Synthetic")).isError,false);
+      assert.equal((await fabricMcp()).isError,true);
       await grantCount({fabric:true});
       const pending = await fabricPicker("pending=1",portalCookie);
       assert.equal(pending.status,200);
       assert.match(pending.headers.get("cache-control") ?? "", /no-store/);
       assert.equal((await pending.json()).ok,true);
       assert.equal((await fabricPicker("title=CI%20Synthetic",portalCookie)).status,403);
+      assert.equal((await fabricMcp()).isError,false);
+      assert.equal((await fabricMcp("CI Synthetic")).isError,true,"removed reorder grant applies immediately");
       assert.deepEqual(await readSheet(),fabricBeforePicker);
       assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"}}),ordersBeforePicker);
     } finally {
@@ -1153,6 +1162,12 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(successfulPending.status,200);
       const goodPending = await successfulPending.json();
       assert.equal(goodPending.byKey["ci stock::audit print"].reserved,20);
+      const mcpPicker = await fabricMcp("CI Dress Audit Print");
+      assert.equal(mcpPicker.isError,false);
+      assert.equal(mcpPicker.structuredContent.all.find(f=>f.key==="ci stock::audit print").available,80);
+      const mcpPending = await fabricMcp();
+      assert.equal(mcpPending.isError,false);
+      assert.equal(mcpPending.structuredContent.byKey["ci stock::audit print"].reserved,20);
       // Deliberately malformed JSONB in the disposable schema triggers the
       // actual PostgreSQL jsonb_array_elements error, rather than a mock.
       await db.portalSetting.update({where:{key:pricingInfoKey},data:{value:{categories:{invalid:true}}}});
@@ -1166,6 +1181,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         assert.equal(failure.ok,false);
         assert.match(failure.error,/Retry before committing fabric/);
         for (const key of ["all","candidates","byKey","consumption"]) assert.equal(key in failure,false);
+      }
+      for (const title of ["CI Dress Audit Print",undefined]) {
+        const failure = await fabricMcp(title);
+        assert.equal(failure.isError,true);
+        for (const key of ["all","candidates","byKey","consumption"]) assert.equal(key in failure.structuredContent,false);
       }
       assert.deepEqual(await db.portalSetting.findMany({orderBy:{key:"asc"}}),beforeFailure);
       assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"}}),beforeFailureOrders);

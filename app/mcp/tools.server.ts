@@ -783,9 +783,9 @@ const readTools: ToolDef[] = [
     inputSchema: { type: "object", properties: { product_title: { type: "string" } }, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const title = str(args.product_title, "product_title", { max: 200 });
-      const res = await readFabric(title ? { title } : { pending: true });
+      const res = await readFabric(title ? { title } : { pending: true }, ctx.principal.portalUserId);
       return { structured: compactForModel(res) };
     },
   },

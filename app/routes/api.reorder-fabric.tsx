@@ -1,6 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { readPortalRequestIdentity, canReadPortalPage } from "../mcp/portal-session.server.mjs";
+import { readPortalRequestIdentity, canReadPortalPage, normalizePortalAuthUsers } from "../mcp/portal-session.server.mjs";
+import { internalMcpFabricReads } from "../mcp/internal-request.server";
 
 const privateJson = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "private, no-store" } });
 
@@ -131,7 +132,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // of the per-title candidate picker.
   const pendingMode = url.searchParams.get("pending") === "1";
   // Both modes expose private inventory data; pending mode also exposes order titles and quantities.
-  const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
+  const mcpUserId = internalMcpFabricReads.get(request);
+  // The OAuth route authenticates the principal; re-read current staff access
+  // here so a removed page grant cannot be replaced by the synthetic service user.
+  const identity = mcpUserId !== undefined
+    ? await prisma.portalSetting.findUnique({ where: { key: "supplier-portal-users-v1" }, select: { value: true } })
+        .then(setting => normalizePortalAuthUsers(setting?.value).find(user => user.id === mcpUserId && user.active && user.admin && user.passwordHash && user.id !== "mcp-chatgpt") ?? null)
+        .catch(() => null)
+    : await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
   if (!identity) return privateJson({ ok: false, error: "Unauthorized" }, 401);
   if (!canReadPortalPage(identity, pendingMode ? "fabric" : "reorder")) return privateJson({ ok: false, error: "Forbidden" }, 403);
   if (!title && !pendingMode) return privateJson({ ok: false, candidates: [], all: [] });
