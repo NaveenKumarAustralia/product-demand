@@ -242,7 +242,18 @@ async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<Fact
   const v = row?.value;
   return v && typeof v === "object" && !Array.isArray(v) ? (v as FactoryCutMap) : {};
 }
-type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap> };
+// Mistakes caught inside the factory (Cutting → Packing): who is responsible,
+// how many pieces, what kind. Kept separately so they survive the order moving on.
+type FactoryMistake = {
+  id: string; orderKey: string; productTitle: string; size: string; qty: number; kind: string; note?: string;
+  caughtAt: FactoryStage; staffId: number; name: string; respStage: FactoryStage; at: string; by: string;
+};
+const FACTORY_MISTAKES_KEY = "factory-mistakes-v1";
+async function loadFactoryMistakes(): Promise<FactoryMistake[]> {
+  const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_MISTAKES_KEY }, select: { value: true } }).catch(() => null);
+  return Array.isArray(row?.value) ? (row!.value as unknown as FactoryMistake[]) : [];
+}
+type FactoryOpsData = { orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[] };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
 async function fetchAislingStaff(): Promise<FactoryStaffResult> {
@@ -287,6 +298,7 @@ function factoryNormalizeSize(raw: string): string {
 
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
+  const mistakesPromise = loadFactoryMistakes();
   const stagesPromise = Promise.all(FACTORY_STAGES.map((st) => loadFactoryCutting(st)))
     .then((maps) => Object.fromEntries(FACTORY_STAGES.map((st, i) => [st, maps[i]])) as Record<FactoryStage, FactoryCutMap>);
   const rows = await prisma.supplierOrder.findMany({
@@ -419,7 +431,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise };
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -3943,6 +3955,35 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       orderId, entityType, entityKey, field,
       fromName: currentUser.name, productTitle: scopeName, body, createdAt,
     } })));
+    return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_mistake_add" || intent === "factory_mistake_remove") {
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const list = await loadFactoryMistakes();
+    if (intent === "factory_mistake_add") {
+      const qty = Math.floor(Number(form.get("qty")));
+      const name = String(form.get("name") ?? "").trim();
+      const kind = String(form.get("kind") ?? "").trim();
+      const orderKey = String(form.get("orderKey") ?? "").trim();
+      const size = String(form.get("size") ?? "").trim();
+      if (!orderKey || !size || !name || !kind || !(qty > 0)) return Response.json({ ok: false, error: "Pick who, what kind and how many pieces" }, { status: 400 });
+      list.push({
+        id: `mis_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+        orderKey, size, qty, kind, name,
+        productTitle: String(form.get("productTitle") ?? ""),
+        note: String(form.get("note") ?? "").trim() || undefined,
+        caughtAt: factoryStageOf(form.get("caughtAt")),
+        staffId: Number(form.get("staffId")) || 0,
+        respStage: factoryStageOf(form.get("respStage")),
+        at: new Date().toISOString(), by: currentUser.name,
+      });
+    } else {
+      const id = String(form.get("id") ?? "");
+      const i = list.findIndex((m) => m.id === id);
+      if (i >= 0) list.splice(i, 1);
+    }
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_MISTAKES_KEY }, create: { key: FACTORY_MISTAKES_KEY, value: list as unknown as object }, update: { value: list as unknown as object } });
     return jsonResponse({ ok: true });
   }
 
@@ -37438,13 +37479,98 @@ function FactoryStaffPage({ result }: { result: FactoryStaffResult }) {
   );
 }
 
-function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, allEntries, staff, onClose }: {
+const FACTORY_MISTAKE_KINDS = ["Thread not cut", "Hole", "Torn", "Wrong stitching", "Stain", "Wrong size / measurement", "Missed in checking", "Other"];
+
+// "⚠ Mistake" inside the Give popup: everyone who worked this size so far is
+// listed; the person at this stage is picked by default. Just enter pieces + kind.
+function FactoryMistakeBox({ stage, order, size, history, mistakes }: {
+  stage: FactoryStage; order: FactoryOpsOrder; size: string;
+  history: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[];
+}) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const busy = fetcher.state !== "idle";
+  const upto = FACTORY_STAGES.slice(0, FACTORY_STAGES.indexOf(stage) + 1);
+  const workers: Array<{ key: string; staffId: number; name: string; stage: FactoryStage }> = [];
+  for (const st of upto) {
+    for (const e of history[st]?.[order.key]?.[size] ?? []) {
+      const key = `${st}:${e.staffId || e.name}`;
+      if (!workers.some((w) => w.key === key)) workers.push({ key, staffId: e.staffId, name: e.name, stage: st });
+    }
+  }
+  const [open, setOpen] = useState(false);
+  const defaultWho = [...workers].reverse().find((w) => w.stage === stage)?.key ?? workers[workers.length - 1]?.key ?? "";
+  const [who, setWho] = useState(defaultWho);
+  const [qty, setQty] = useState("1");
+  const [kind, setKind] = useState(FACTORY_MISTAKE_KINDS[0]);
+  const [note, setNote] = useState("");
+  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setOpen(false); setQty("1"); setNote(""); } }, [fetcher.state, fetcher.data]);
+  const chosen = workers.find((w) => w.key === who);
+  const save = () => {
+    const n = Math.floor(Number(qty));
+    if (!chosen || !(n > 0)) return;
+    submitPortalCell(fetcher, {
+      intent: "factory_mistake_add", orderKey: order.key, productTitle: order.productTitle, size, qty: n, kind, note,
+      caughtAt: stage, staffId: chosen.staffId, name: chosen.name, respStage: chosen.stage,
+    });
+  };
+  const box: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 8, padding: "6px 8px", fontSize: 14 };
+  return (
+    <div style={{ border: "1px solid #fecaca", borderRadius: 10, padding: 10, background: "#fffafa" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ fontSize: 12, fontWeight: 800, color: "#991b1b" }}>⚠ Mistakes{mistakes.length ? ` · ${mistakes.reduce((a, m) => a + m.qty, 0)} pcs` : ""}</div>
+        {!open && (
+          <button type="button" onClick={() => { setWho(defaultWho); setOpen(true); }} disabled={!workers.length} title={workers.length ? "Record faulty pieces" : "Nobody has worked on this size yet"} style={{ border: "1px solid #dc2626", background: "#fff", color: "#dc2626", borderRadius: 6, padding: "3px 10px", fontSize: 12, fontWeight: 700, cursor: workers.length ? "pointer" : "not-allowed" }}>+ Add mistake</button>
+        )}
+      </div>
+      {mistakes.map((m) => (
+        <div key={m.id} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, padding: "5px 0", borderTop: "1px solid #fee2e2", marginTop: 6 }}>
+          <span style={{ fontWeight: 800, color: "#b91c1c" }}>{m.qty} pcs</span>
+          <span style={{ flex: 1 }}>{m.kind}{m.note ? ` — ${m.note}` : ""} · <strong>{m.name}</strong> <span style={{ color: "#6b7280" }}>({FACTORY_STAGE_META[m.respStage].label})</span></span>
+          <span style={{ fontSize: 11, color: "#6b7280" }}>{new Date(m.at).toLocaleDateString(undefined, { day: "numeric", month: "short" })}</span>
+          <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_mistake_remove", id: m.id })} title="Remove" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
+        </div>
+      ))}
+      {open && (
+        <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>Whose mistake</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {workers.map((w) => {
+              const on = w.key === who;
+              return (
+                <button key={w.key} type="button" onClick={() => setWho(w.key)} style={{ border: `1px solid ${on ? "#dc2626" : "#cbd5e1"}`, background: on ? "#dc2626" : "#fff", color: on ? "#fff" : "#111827", borderRadius: 999, padding: "5px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" }}>
+                  {w.name} <span style={{ opacity: 0.75, fontWeight: 600 }}>· {FACTORY_STAGE_META[w.stage].label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input type="number" min={1} value={qty} onChange={(e) => setQty(e.currentTarget.value)} style={{ ...box, width: 70 }} aria-label="Pieces" />
+            <span style={{ fontSize: 13, color: "#6b7280" }}>pcs</span>
+            <select value={kind} onChange={(e) => setKind(e.currentTarget.value)} style={{ ...box, flex: 1, minWidth: 150 }}>
+              {FACTORY_MISTAKE_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
+            </select>
+          </div>
+          <input type="text" value={note} onChange={(e) => setNote(e.currentTarget.value)} placeholder="Note (optional)" style={box} />
+          <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <button type="button" onClick={() => setOpen(false)} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "5px 12px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
+            <button type="button" onClick={save} disabled={busy || !chosen} style={{ border: "none", background: "#dc2626", color: "#fff", borderRadius: 6, padding: "5px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{busy ? "Saving…" : "Save mistake"}</button>
+          </div>
+          {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</div> : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, allEntries, staff, history, mistakes = [], onClose }: {
   // size "" = the whole order (Total cell): every size's remaining pieces at once.
   // stage: cutting gives ordered pieces to masters; stitching gives pieces that
   // came back from cutting (jama) to tailors / fabricators.
   stage?: FactoryStage;
   capacity: Record<string, number>;
   order: FactoryOpsOrder; size: string; entries: FactoryCutEntry[]; allEntries: Record<string, FactoryCutEntry[]>; staff: FactoryStaffMember[]; onClose: () => void;
+  // Every stage's hand-overs (to know who worked this size) + recorded mistakes.
+  history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[];
 }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const stitching = stage === "stitching";
@@ -37542,6 +37668,9 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
               ))}
             </div>
           )}
+          {!wholeOrder && history ? (
+            <FactoryMistakeBox stage={stage} order={order} size={size} history={history} mistakes={mistakes.filter((m) => m.orderKey === order.key && m.size === size)} />
+          ) : null}
           {people.length === 0 ? (
             <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
           ) : (
@@ -37621,7 +37750,7 @@ function FactoryOrderTable({
   // Only on the Cutting / Stitching tabs: who each size went to + the Give popup.
   // capacity = how many pieces of that size can be given at this stage.
   // readOnly: just show the capacity numbers (Ready tab), no Give buttons.
-  cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number>; readOnly?: boolean };
+  cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number>; readOnly?: boolean; history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[] };
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
@@ -37655,6 +37784,8 @@ function FactoryOrderTable({
           entries={cutting.map[o.key]?.[cutTarget.size] ?? []}
           allEntries={cutting.map[o.key] ?? {}}
           staff={cutting.staff}
+          history={cutting.history}
+          mistakes={cutting.mistakes}
           onClose={() => setCutTarget(null)}
         />
       ) : null;
@@ -37758,6 +37889,10 @@ function FactoryOrderTable({
                       style={{ ...qtyStyle, verticalAlign: "top", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
                     >
                       <div>{qty}</div>
+                      {(() => {
+                        const n = (cutting.mistakes ?? []).filter((m) => m.orderKey === o.key && m.size === k).reduce((a, m) => a + m.qty, 0);
+                        return n ? <div title="Mistakes recorded for this size" style={{ fontSize: 10.5, fontWeight: 800, color: "#b91c1c" }}>⚠ {n}</div> : null;
+                      })()}
                       {given.length ? (
                         <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
                           {given.map((e) => (
@@ -37877,7 +38012,7 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
           <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
-          <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff }} />
+          <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage result={data.staff} />
@@ -37909,7 +38044,7 @@ function FactoryOperationsPanel({
               restockSettings={restockSettings}
               shopDomain={shopDomain}
               emptyText={`Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
-              cutting={{ stage: st, map: data.stages[st], staff: data.staff.staff, capacity: view.capacity }}
+              cutting={{ stage: st, map: data.stages[st], staff: data.staff.staff, capacity: view.capacity, history: data.stages, mistakes: data.mistakes }}
             />
           </div>
         );
