@@ -16,7 +16,7 @@ const DEFAULT_TASKS = [
   "Machine maintenance", "Cleaning", "Supervision", "Other",
 ];
 
-type Link = { staffId: number; name: string; createdAt: string };
+type Link = { staffId: number; name: string; createdAt: string; canEditTasks?: boolean };
 type Log = { id: string; staffId: number; name: string; date: string; task: string; hours: number; note?: string; at: string; by: string };
 
 async function getJson<T>(key: string, fallback: T): Promise<T> {
@@ -37,7 +37,7 @@ export async function loader({ params }: LoaderFunctionArgs) {
   const today = indiaToday();
   const [logs, tasks] = await Promise.all([getJson<Log[]>(LOG_KEY, []), getJson<string[]>(TASKS_KEY, DEFAULT_TASKS)]);
   const mine = (Array.isArray(logs) ? logs : []).filter((l) => l.staffId === link.staffId && l.date === today);
-  return { name: link.name, today, entries: mine, tasks: Array.isArray(tasks) && tasks.length ? tasks : DEFAULT_TASKS };
+  return { name: link.name, today, entries: mine, tasks: Array.isArray(tasks) && tasks.length ? tasks : DEFAULT_TASKS, canEditTasks: !!link.canEditTasks };
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
@@ -45,6 +45,20 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!link) return Response.json({ ok: false, error: "Link not valid" }, { status: 404 });
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "");
+  if (intent === "add_task") {
+    // Heads (e.g. Girish) can grow the shared work list from their phone.
+    if (!link.canEditTasks) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const t = String(form.get("task") ?? "").trim().slice(0, 80);
+    if (!t) return Response.json({ ok: false, error: "Write the task name" }, { status: 400 });
+    const tasks = await getJson<string[]>(TASKS_KEY, DEFAULT_TASKS);
+    const cur = Array.isArray(tasks) && tasks.length ? tasks : DEFAULT_TASKS;
+    if (!cur.some((x) => x.toLowerCase() === t.toLowerCase())) {
+      const other = cur.indexOf("Other");
+      const next = other >= 0 ? [...cur.slice(0, other), t, ...cur.slice(other)] : [...cur, t];
+      await prisma.portalSetting.upsert({ where: { key: TASKS_KEY }, create: { key: TASKS_KEY, value: next }, update: { value: next } });
+    }
+    return Response.json({ ok: true });
+  }
   const logs = await getJson<Log[]>(LOG_KEY, []);
   const list = Array.isArray(logs) ? [...logs] : [];
   const today = indiaToday();
@@ -78,7 +92,10 @@ export function meta() {
 const HOURS = [0.5, 1, 2, 3, 4, 6, 8];
 
 export default function DailyWorkPage() {
-  const { name, today, entries, tasks } = useLoaderData<typeof loader>();
+  const { name, today, entries, tasks, canEditTasks } = useLoaderData<typeof loader>();
+  const taskFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [newTask, setNewTask] = useState("");
+  useEffect(() => { if (taskFetcher.state === "idle" && taskFetcher.data?.ok) setNewTask(""); }, [taskFetcher.state, taskFetcher.data]);
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const busy = fetcher.state !== "idle";
   const [task, setTask] = useState<string | null>(null);
@@ -132,6 +149,18 @@ export default function DailyWorkPage() {
               );
             })}
           </div>
+          {canEditTasks && (
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px dashed #cbd5e1" }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "#475569", marginBottom: 6 }}>List में नया काम जोड़ें (सबको दिखेगा)</div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <input value={newTask} onChange={(e) => setNewTask(e.currentTarget.value)} placeholder="जैसे: Fabric rolls unload"
+                  style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 10, padding: 10, fontSize: 16 }} />
+                <button type="button" disabled={taskFetcher.state !== "idle" || !newTask.trim()} onClick={() => taskFetcher.submit({ intent: "add_task", task: newTask }, { method: "post" })}
+                  style={{ border: "none", borderRadius: 10, background: "#0f766e", color: "#fff", padding: "0 16px", fontSize: 15, fontWeight: 800, cursor: "pointer" }}>+ जोड़ें</button>
+              </div>
+              {taskFetcher.data?.error ? <div style={{ marginTop: 6, color: "#b91c1c" }}>{taskFetcher.data.error}</div> : null}
+            </div>
+          )}
         </div>
 
         <div style={card}>

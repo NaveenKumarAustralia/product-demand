@@ -316,9 +316,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
   // staffId → token (only the newest link per person).
-  const linksPromise = loadFactoryJson<Record<string, { staffId: number }>>(FACTORY_LINKS_KEY, {}).then((v) => {
+  const linksPromise = loadFactoryJson<Record<string, { staffId: number; canEditTasks?: boolean }>>(FACTORY_LINKS_KEY, {}).then((v) => {
     const out: Record<string, string> = {};
-    for (const [token, l] of Object.entries(v && typeof v === "object" ? v : {})) if (l?.staffId) out[String(l.staffId)] = token;
+    for (const [token, l] of Object.entries(v && typeof v === "object" ? v : {})) if (l?.staffId) out[String(l.staffId)] = l.canEditTasks ? `${token}|tasks` : token;
     return out;
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
@@ -3988,21 +3988,31 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
     if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
+    // Blended speed: what's selling NOW counts most. 60% last 7 days,
+    // 40% last 30 days (each divided by the days it was actually on sale).
     const untilD = new Date();
-    const sinceD = new Date(untilD.getTime() - 30 * 86400000);
     const iso = (d: Date) => d.toISOString().slice(0, 10);
-    const [stockProducts, reports] = await Promise.all([
+    const back = (n: number) => iso(new Date(untilD.getTime() - n * 86400000));
+    const [stockProducts, r7, r30] = await Promise.all([
       getAllShopifyProductsWithInventory(session.shop, session.accessToken, false).catch(() => [] as ReorderStockProduct[]),
-      getReorderReports(session.shop, session.accessToken, iso(sinceD), iso(untilD), false),
+      getReorderReports(session.shop, session.accessToken, back(7), iso(untilD), false),
+      getReorderReports(session.shop, session.accessToken, back(30), iso(untilD), false),
     ]);
+    const reports = r30;
     const numId = (id: string) => id.replace(/[^0-9]/g, "");
-    const byProduct: Record<string, { stock: number; perDay: number; days: number | null }> = {};
+    const rateOf = (r: typeof r30, id: string, win: number) => {
+      const sold = Math.max(0, Number(r.soldByProduct?.[id] ?? 0) || 0);
+      const days = Math.max(1, Math.min(win, Number(r.sellingDaysByProd?.[id] ?? win) || win));
+      return sold / days;
+    };
+    const byProduct: Record<string, { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number }> = {};
     for (const p of stockProducts) {
-      const sold = Math.max(0, Number(reports.soldByProduct?.[numId(p.id)] ?? 0) || 0);
-      const sellDays = Math.max(1, Math.min(30, Number(reports.sellingDaysByProd?.[numId(p.id)] ?? 30) || 30));
-      const perDay = sold / sellDays;
+      const id = numId(p.id);
+      const perDay7 = rateOf(r7, id, 7);
+      const perDay30 = rateOf(r30, id, 30);
+      const perDay = 0.6 * perDay7 + 0.4 * perDay30;
       const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
-      byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null };
+      byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100 };
     }
     return jsonResponse({ ok: true, byProduct, salesAvailable: reports.soldByProduct !== null });
   }
@@ -4013,10 +4023,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const staffId = Number(form.get("staffId")) || 0;
     const name = String(form.get("name") ?? "").trim();
     if (!staffId || !name) return Response.json({ ok: false, error: "Missing person" }, { status: 400 });
-    const links = await loadFactoryJson<Record<string, { staffId: number; name: string; createdAt: string }>>(FACTORY_LINKS_KEY, {});
+    const links = await loadFactoryJson<Record<string, { staffId: number; name: string; createdAt: string; canEditTasks?: boolean }>>(FACTORY_LINKS_KEY, {});
+    if (form.get("toggleTasks") === "1") {
+      // Flip "can add to the work list" on this person's current link.
+      const entry = Object.entries(links ?? {}).find(([, l]) => l?.staffId === staffId);
+      if (!entry) return Response.json({ ok: false, error: "Make a link first" }, { status: 400 });
+      links[entry[0]] = { ...entry[1], canEditTasks: !entry[1].canEditTasks };
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_LINKS_KEY }, create: { key: FACTORY_LINKS_KEY, value: links }, update: { value: links } });
+      return jsonResponse({ ok: true });
+    }
+    const prevCan = Object.values(links ?? {}).find((l) => l?.staffId === staffId)?.canEditTasks;
     const next = Object.fromEntries(Object.entries(links && typeof links === "object" ? links : {}).filter(([, l]) => l?.staffId !== staffId));
     const token = crypto.randomUUID().replace(/-/g, "") + Math.random().toString(36).slice(2, 8);
-    next[token] = { staffId, name, createdAt: new Date().toISOString() };
+    next[token] = { staffId, name, createdAt: new Date().toISOString(), ...(prevCan ? { canEditTasks: true } : {}) };
     await prisma.portalSetting.upsert({ where: { key: FACTORY_LINKS_KEY }, create: { key: FACTORY_LINKS_KEY, value: next }, update: { value: next } });
     return jsonResponse({ ok: true });
   }
@@ -37622,8 +37641,10 @@ function FactoryTaskListEditor({ tasks, onClose }: { tasks: string[]; onClose: (
   );
 }
 
-function FactoryPhoneLink({ member, token }: { member: FactoryStaffMember; token?: string }) {
+function FactoryPhoneLink({ member, token: raw }: { member: FactoryStaffMember; token?: string }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [token, flag] = (raw ?? "").split("|");
+  const canEditTasks = flag === "tasks";
   const [copied, setCopied] = useState(false);
   const url = token && typeof window !== "undefined" ? `${window.location.origin}/daily/${token}` : "";
   const make = () => {
@@ -37640,6 +37661,10 @@ function FactoryPhoneLink({ member, token }: { member: FactoryStaffMember; token
           <button type="button" style={btn} onClick={() => { navigator.clipboard?.writeText(url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {}); }}>{copied ? "Copied ✓" : "Copy"}</button>
           <a style={btn} href={`https://wa.me/?text=${encodeURIComponent(`${member.full_name}, aaj ka kaam yahan likhiye: ${url}`)}`} target="_blank" rel="noreferrer">WhatsApp</a>
           <button type="button" style={{ ...btn, borderColor: "#cbd5e1", color: "#6b7280" }} onClick={make} disabled={fetcher.state !== "idle"}>New link</button>
+          <label style={{ fontSize: 12.5, color: "#374151", display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }} title="Lets this person add new tasks to the work list from their phone (for heads like Girish)">
+            <input type="checkbox" checked={canEditTasks} disabled={fetcher.state !== "idle"} onChange={() => submitPortalCell(fetcher, { intent: "factory_link_make", staffId: member.id, name: member.full_name, toggleTasks: "1" })} />
+            Can add to work list
+          </label>
         </>
       ) : (
         <>
@@ -38327,7 +38352,7 @@ function FactoryOperationsPanel({
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
   // Cutting order: restock items whose store stock runs out soonest go first
   // (last 30 days of sales); new-collection items after, by their ETA.
-  const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null }> }>();
+  const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null; perDay7?: number; perDay30?: number }> }>();
   useEffect(() => {
     if (data && prioFetcher.state === "idle" && !prioFetcher.data) submitPortalCell(prioFetcher, { intent: "factory_priority" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -38351,9 +38376,10 @@ function FactoryOperationsPanel({
     const p = prioOf(o);
     if (!p) return null;
     if (p.days == null) return { text: `No sales in 30 days · ${p.stock} in stock`, color: "#6b7280", bg: "#f3f4f6" };
+    const trend = p.perDay7 != null && p.perDay30 != null && p.perDay30 > 0 ? (p.perDay7 > p.perDay30 * 1.3 ? " · ↑ selling faster" : p.perDay7 < p.perDay30 * 0.7 ? " · ↓ slowing" : "") : "";
     const d = Math.round(p.days);
     const tone = d <= 14 ? { color: "#991b1b", bg: "#fee2e2" } : d <= 45 ? { color: "#92400e", bg: "#fef3c7" } : { color: "#166534", bg: "#dcfce7" };
-    return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day`, ...tone };
+    return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day${trend}`, ...tone };
   };
   // Pieces marked "<stage> Done", per order and size → what the next stage can give out.
   const doneAt = (st: FactoryStage) => (o: FactoryOpsOrder): Record<string, number> => {
@@ -38398,7 +38424,7 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
           <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
-          <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top (based on the last 30 days of sales). New-collection items come after, by ETA.</p>
+          <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = 60% last 7 days + 40% last 30 days, so what&rsquo;s selling right now counts most. New-collection items come after, by ETA.</p>
           <FactoryOrderTable orders={cuttingOrders} urgency={urgency} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
