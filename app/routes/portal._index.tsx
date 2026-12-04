@@ -38515,6 +38515,8 @@ function FactoryOrderTable({
   };
   const floatBtn: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.16)", color: "#fff", border: "none", borderRadius: 9, padding: "9px 13px", fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
   // # column exactly 48px wide, padding included — same as the Collections sheet.
+  // Pictures (and so the rows) 20% bigger than the restock page ones.
+  const foThumbBig: React.CSSProperties = { width: 103, height: 138 };
   const foNumCol: React.CSSProperties = { boxSizing: "border-box", width: 48, minWidth: 48, maxWidth: 48, paddingLeft: 3, paddingRight: 3, whiteSpace: "nowrap" };
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
   const printOrder = printKey ? orders.find((o) => o.key === printKey) : undefined;
@@ -38594,8 +38596,8 @@ function FactoryOrderTable({
         <thead>
           <tr>
             <th style={{ ...fo.gth, ...foNumCol, textAlign: "center", left: 0, zIndex: 50 }} title={reorder ? "Drag the number to move a row, or tick rows and move them" : undefined}>#</th>
-            <th style={{ ...fo.gth, width: 104 }}>Picture</th>
-            <th style={{ ...fo.gth, width: 104 }}>Fabric</th>
+            <th style={{ ...fo.gth, width: 124 }}>Picture</th>
+            <th style={{ ...fo.gth, width: 124 }}>Fabric</th>
             <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
             <th style={fo.gth}>SKU</th>
             <th style={fo.gth}>Barcode</th>
@@ -38659,16 +38661,16 @@ function FactoryOrderTable({
                 )}
                 <td style={{ ...fo.gtd, padding: 6, ...tint }}>
                   {o.productImageUrl
-                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
-                    : <div style={{ ...fo.thumbNone, margin: "0 auto" }}>—</div>}
+                    ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, ...foThumbBig, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
+                    : <div style={{ ...fo.thumbNone, ...foThumbBig, margin: "0 auto" }}>—</div>}
                 </td>
                 <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1", ...tint }}>
                   {o.fabricImageUrl ? (
-                    <img src={o.fabricImageUrl} alt={o.fabricName || "Fabric"} loading="lazy" decoding="async" style={{ ...fo.thumb, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.fabricImageUrl, alt: o.fabricName || "Fabric" } }))} />
+                    <img src={o.fabricImageUrl} alt={o.fabricName || "Fabric"} loading="lazy" decoding="async" style={{ ...fo.thumb, ...foThumbBig, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.fabricImageUrl, alt: o.fabricName || "Fabric" } }))} />
                   ) : null}
                   {o.fabricName ? <div style={{ fontSize: 12, fontWeight: 600, textAlign: "center", marginTop: o.fabricImageUrl ? 4 : 0 }}>{o.fabricName}</div> : (o.fabricImageUrl ? null : <div style={{ textAlign: "center" }}>—</div>)}
                 </td>
-                <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
+                <td style={{ ...fo.gtd, verticalAlign: "middle", textAlign: "center", position: "relative", overflow: "visible", ...tint }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
                   {stamp ? (
                     <div
@@ -38676,8 +38678,8 @@ function FactoryOrderTable({
                       style={{
                         position: "absolute",
                         bottom: 6,
-                        // centre across Picture + Fabric (104px each) + this cell
-                        left: "calc((100% - 208px) / 2)",
+                        // centre across Picture + Fabric (124px each) + this cell
+                        left: "calc((100% - 248px) / 2)",
                         transform: "translateX(-50%)",
                         pointerEvents: "none",
                         color: stamp.stampColor,
@@ -38730,7 +38732,7 @@ function FactoryOrderTable({
                       key={k}
                       onClick={() => setCutTarget({ key: o.key, size: k })}
                       title={given.length ? given.map((e) => `${e.name}: ${e.qty} pcs · ${new Date(e.at).toLocaleString()}${e.returnedAt ? ` · done ${new Date(e.returnedAt).toLocaleString()}` : ""}`).join("\n") + "\nClick to give more, mark done or change" : (cutting.stage === "stitching" ? "Click to give this size to a tailor" : cutting.stage && cutting.stage !== "cutting" ? `Click to give this size for ${FACTORY_STAGE_META[cutting.stage].label.toLowerCase()}` : "Click to give this size to a master for cutting")}
-                      style={{ ...qtyStyle, verticalAlign: "top", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
+                      style={{ ...qtyStyle, verticalAlign: "middle", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
                     >
                       <div>{qty}</div>
                       {(() => {
