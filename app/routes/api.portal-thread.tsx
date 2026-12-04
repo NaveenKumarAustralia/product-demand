@@ -1,6 +1,6 @@
-import type { LoaderFunctionArgs } from "react-router";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { parsePortalThreadQuery, readPortalRequestIdentity, canReadPortalPage, canReadPortalCollectionKind, canReadPortalSupplierOrderParent, canReadPortalSampleNoteParent } from "../mcp/portal-session.server.mjs";
+import { parsePortalThreadQuery, readPortalRequestIdentity, isSameOriginPortalMutation, canReadPortalPage, canReadPortalCollectionKind, canReadPortalSupplierOrderParent, canReadPortalSampleNoteParent } from "../mcp/portal-session.server.mjs";
 import { logicalThreadGroupKey } from "../mcp/logical-message-identity.js";
 import { threadReadSnapshotFilter } from "../mcp/thread-read-snapshot.js";
 import { validFabricMessageSheets } from "../mcp/fabric-message-rows.js";
@@ -10,7 +10,7 @@ import { NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server
 export const THREADS_RESOLVED_KEY = "portal-threads-resolved-v1";
 
 // Gate actual cell access before legacy note/receipt behavior.
-// Explicit POST receipts and transactional authorization still required before deployment.
+// Transactional authorization and legacy-note materialization migration still required before deployment.
 async function authorizeThread(identity: NonNullable<Awaited<ReturnType<typeof readPortalRequestIdentity>>>, where: {entityType:string;orderId:number;entityKey:string|null;field:string}) {
   const {entityType, orderId, entityKey, field} = where;
   if (entityType === "supplier_order") {
@@ -53,11 +53,20 @@ async function authorizeThread(identity: NonNullable<Awaited<ReturnType<typeof r
 //
 // Query params:
 //   thread (required): "<entityType>:<entityId>:<entityKey>:<field>"
-//   markRead=1: also mark every unread message in this thread for
-//     the current user as read.
+// POST with markRead=1 explicitly marks the current user\'s returned unread copies.
+// GET never updates read receipts, even if the old markRead flag is supplied.
 //
 // Response: { messages: PortalMessage[] }
-export const loader = async ({ request }: LoaderFunctionArgs) => {
+export const loader = async ({ request }: LoaderFunctionArgs) => readThread(request, false);
+
+export const action = async ({ request }: ActionFunctionArgs) => {
+  if (request.method !== "POST") return Response.json({ error: "Method not allowed" }, { status: 405, headers: { Allow: "POST", "Cache-Control": "private, no-store" } });
+  if (!isSameOriginPortalMutation(request)) return Response.json({ error: "Forbidden" }, { status: 403, headers: { "Cache-Control": "private, no-store" } });
+  if (new URL(request.url).searchParams.get("markRead") !== "1") return Response.json({ error: "Invalid receipt request" }, { status: 400, headers: { "Cache-Control": "private, no-store" } });
+  return readThread(request, true);
+};
+
+async function readThread(request: Request, markRead: boolean) {
   const url = new URL(request.url);
   const parsed = parsePortalThreadQuery(url.searchParams);
   if (!parsed) return Response.json({ messages: [] }, { status: 400, headers: { "Cache-Control": "private, no-store" } });
@@ -134,7 +143,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     if (r) { resolved = true; resolvedBy = r.by ?? null; resolvedAt = r.at ?? null; }
   } catch { /* best-effort */ }
 
-  if (url.searchParams.get("markRead") === "1" && currentUserId) {
+  if (markRead && currentUserId) {
     await prisma.portalMessage.updateMany({
       where: { ...where, ...threadReadSnapshotFilter(rawMessages, currentUserId) },
       data: { readAt: new Date() },

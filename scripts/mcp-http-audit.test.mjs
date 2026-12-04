@@ -985,6 +985,31 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       const collectionResult = (await (await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).json()).counts;
       assert.deepEqual(collectionResult,[{key:"collection_row:"+countCollection.id+":ci-count-row:notes",total:1,unread:1}]);
       assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),beforeCounts,"count reads never update receipts or notes");
+      // GET with the historic flag is now read-only. POST requires the same origin,
+      // registered session and exact page grant, and marks only the signed-in recipient.
+      await grantCount({restock:true});
+      const otherCopy = await db.portalMessage.create({data:{...countFixtures[0],userId:"ci-other-recipient",userName:"Other recipient",body:"CI count fixture"}});
+      createdCountMessages.push(otherCopy);
+      const receiptBefore = await db.portalMessage.findMany({orderBy:{id:"asc"}});
+      const receipt = (key,cookie,requestOrigin,method="POST",flag=true) => handle(new Request(origin+"/api/portal-thread?thread="+encodeURIComponent(key)+(flag?"&markRead=1":""),{method,headers:{host:new URL(origin).host,...(cookie?{cookie}:{}),...(requestOrigin?{origin:requestOrigin}:{})}}));
+      assert.equal((await drawer(ordinaryThread,portalCookie,true)).status,200);
+      assert.equal((await receipt(ordinaryThread,portalCookie,undefined)).status,403);
+      assert.equal((await receipt(ordinaryThread,portalCookie,"https://outside.invalid")).status,403);
+      assert.equal((await receipt(ordinaryThread,undefined,origin)).status,401);
+      assert.equal((await receipt(ordinaryThread,"portal_user_id=ci-admin",origin)).status,401);
+      assert.equal((await receipt(jjThread,portalCookie,origin)).status,403);
+      assert.equal((await receipt(ordinaryThread,portalCookie,origin,"POST",false)).status,400);
+      assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),receiptBefore);
+      const marked = await receipt(ordinaryThread,portalCookie,origin);
+      assert.equal(marked.status,200);
+      assert.match(marked.headers.get("cache-control")??"",/no-store/);
+      assert.ok((await marked.json()).messages.some(m=>m.unreadForMe===true),"first receipt response preserves new-message divider");
+      const receiptAfter = await db.portalMessage.findMany({orderBy:{id:"asc"}});
+      const ownId = createdCountMessages[0].id;
+      assert.ok(receiptAfter.find(m=>m.id===ownId).readAt);
+      assert.deepEqual(receiptAfter.filter(m=>m.id!==ownId),receiptBefore.filter(m=>m.id!==ownId),"other recipients and cells must remain unchanged");
+      assert.equal((await receipt(ordinaryThread,portalCookie,origin)).status,200);
+      assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),receiptAfter,"retry must preserve original receipt timestamp");
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
       await db.portalMessage.deleteMany({where:{id:{in:createdCountMessages.map(m=>m.id)}}});
