@@ -983,6 +983,61 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
     }
+    // A real reservation must reduce the available quantity. A failed product-info
+    // query must not masquerade as an empty order list or zero reserved meters.
+    const reservationOrder = await db.supplierOrder.create({data:{
+      shop:"ci-test",supplier:"Karma East",productId:"ci-reservation-audit",
+      productTitle:"CI Dress Audit Print",status:"open",supplierStatus:"on_order",
+      fabricConsumed:false,totalQty:10
+    }});
+    const reservationInfo = {categories:[{id:"ci-category",styles:[
+      {id:"ci-dress",name:"CI Dress",averageMeters:2}
+    ]}]};
+    try {
+      await db.portalSetting.create({data:{key:pricingInfoKey,value:reservationInfo}});
+      await db.portalSetting.update({where:{key:fabricKey},data:{value:[
+        {gid:"ci-reservation",name:"CI stock",kind:"stock",
+          headers:["Name","Meters in Stock","Fabric Type"],
+          rows:[["Audit Print","100","Cotton"]]}
+      ]}});
+      await grantCount({reorder:true,fabric:true});
+      const successfulPicker = await fabricPicker("title=CI%20Dress%20Audit%20Print",portalCookie);
+      assert.equal(successfulPicker.status,200);
+      const good = await successfulPicker.json();
+      assert.equal(good.ok,true);
+      const reserved = good.all.find(f=>f.key==="ci stock::audit print");
+      assert.equal(reserved.reserved,20);
+      assert.equal(reserved.available,80);
+      assert.equal(good.consumption.maxPiecesForSelectedFabric,40);
+      const successfulPending = await fabricPicker("pending=1",portalCookie);
+      assert.equal(successfulPending.status,200);
+      const goodPending = await successfulPending.json();
+      assert.equal(goodPending.byKey["ci stock::audit print"].reserved,20);
+      // Deliberately malformed JSONB in the disposable schema triggers the
+      // actual PostgreSQL jsonb_array_elements error, rather than a mock.
+      await db.portalSetting.update({where:{key:pricingInfoKey},data:{value:{categories:{invalid:true}}}});
+      const beforeFailure = await db.portalSetting.findMany({orderBy:{key:"asc"}});
+      const beforeFailureOrders = await db.supplierOrder.findMany({orderBy:{id:"asc"}});
+      for (const query of ["title=CI%20Dress%20Audit%20Print","pending=1"]) {
+        const failed = await fabricPicker(query,portalCookie);
+        assert.equal(failed.status,503);
+        assert.match(failed.headers.get("cache-control") ?? "",/no-store/);
+        const failure = await failed.json();
+        assert.equal(failure.ok,false);
+        assert.match(failure.error,/Retry before committing fabric/);
+        for (const key of ["all","candidates","byKey","consumption"]) assert.equal(key in failure,false);
+      }
+      assert.deepEqual(await db.portalSetting.findMany({orderBy:{key:"asc"}}),beforeFailure);
+      assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"}}),beforeFailureOrders);
+      await db.portalSetting.update({where:{key:pricingInfoKey},data:{value:reservationInfo}});
+      assert.equal((await fabricPicker("pending=1",portalCookie)).status,200);
+    } finally {
+      // These rows and settings exist only in the disposable test database.
+      await db.portalSetting.deleteMany({where:{key:pricingInfoKey}});
+      await db.portalSetting.update({where:{key:fabricKey},data:{value:fabricBeforePicker}});
+      await db.supplierOrder.delete({where:{id:reservationOrder.id}});
+      await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
+    }
     // The shared preorder API must use the same registered session as the portal.
     // Report reads use only the disposable database; no Shopify mutation is invoked.
     const preorderReport = (cookie) => handle(new Request(origin + "/api/preorder-report", { headers: { host: new URL(origin).host, ...(cookie ? {cookie} : {}) } }));

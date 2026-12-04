@@ -153,14 +153,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
            value->'titleStyleOverrides'  AS tso
          FROM "PortalSetting" WHERE key = $1`,
         PRODUCT_INFO_KEY,
-      ).catch(() => []),
+      ),
       // Open orders NOT yet cut (fabricConsumed=false) reserve fabric. on_order
       // orders reduce Available; once On Production they'll be deducted from
       // physical stock (Phase 4) and drop out of this set.
       prisma.supplierOrder.findMany({
         where: { status: "open", supplierStatus: "on_order", fabricConsumed: false },
         select: { productTitle: true, totalQty: true, lines: { select: { qtyOrdered: true } } },
-      }).catch(() => [] as Array<{ productTitle: string; totalQty: number; lines: Array<{ qtyOrdered: number }> }>),
+      }),
     ]);
 
     const sheets = normalizeSheets(fabricRow?.value);
@@ -358,8 +358,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         maxPiecesForSelectedFabric: availableExact !== null && metersPerPiece && metersPerPiece > 0 ? Math.floor(availableExact / metersPerPiece) : null,
         componentCoverage: "single selected fabric only; additional fabrics and lining are not verified"
       } });
-  } catch (e) {
-    console.error("[api.reorder-fabric]", e);
-    return privateJson({ ok: false, candidates: [], all: [], error: "failed" });
+  } catch {
+    // A failed query is not evidence that there are no reservations. Never
+    // publish a successful availability calculation from incomplete inputs.
+    console.error("[api.reorder-fabric] Fabric availability inputs unavailable");
+    return privateJson({ ok: false, error: "Fabric availability could not be calculated. Retry before committing fabric." }, 503);
   }
 };
