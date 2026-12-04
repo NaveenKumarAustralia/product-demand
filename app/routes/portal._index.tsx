@@ -635,13 +635,18 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
     stages[st] = items;
   });
   const ai = await factoryAiOrder(stages, Array.isArray(reasonsRaw) ? reasonsRaw : []);
-  const hourIst = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
-  const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: hourIst >= 18 ? indiaDate(1) : indiaDate(0), ai, stages };
+  const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: indiaDate(0), ai, stages };
   await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: plan as unknown as object }, update: { value: plan as unknown as object } });
   return plan;
 }
-// Build the list every night (~9–10 pm India time) so it's ready before the
-// morning shift. Started lazily from the loader; one timer per server.
+// Build the list every morning at 6 am Adelaide time (~1 am India, so it's
+// ready before the shift starts). Started lazily from the loader; one timer per server.
+const adelaideNow = () => {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Adelaide", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return { date: `${get("year")}-${get("month")}-${get("day")}`, hour: Number(get("hour")) };
+};
+const adelaideDateOf = (iso: string) => new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Adelaide", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(iso));
 function ensureFactoryPlanScheduler() {
   const g = globalThis as unknown as { __factoryPlanTimer?: boolean };
   if (g.__factoryPlanTimer) return;
@@ -649,17 +654,18 @@ function ensureFactoryPlanScheduler() {
   g.__factoryPlanTimer = true;
   const tick = async () => {
     try {
-      const hourIst = new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
+      const now = adelaideNow();
+      if (now.hour < 6) return;
       const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_PLAN_KEY }, select: { value: true } }).catch(() => null);
-      const forDate = (row?.value as { forDate?: string } | null)?.forDate;
-      const want = hourIst >= 21 ? indiaDate(1) : indiaDate(0);
-      if ((hourIst >= 21 || !forDate || forDate < indiaDate(0)) && forDate !== want) await buildFactoryPlan();
+      const builtAt = (row?.value as { builtAt?: string } | null)?.builtAt;
+      if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
+      await buildFactoryPlan();
     } catch (e) {
       console.warn("[factory-plan] build failed", e);
     }
   };
   setTimeout(tick, 60_000);
-  setInterval(tick, 30 * 60 * 1000);
+  setInterval(tick, 15 * 60 * 1000);
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
@@ -38544,8 +38550,8 @@ function FactoryOrderTable({
   );
 }
 
-// Staff phone links show "today's list"; it's rebuilt every night ~9 pm India
-// time. This button rebuilds it right now (e.g. after big changes).
+// The AI order is rebuilt every morning at 6 am Adelaide time. This button
+// rebuilds it right now (e.g. after big changes).
 // ⬆ Top / ⬇ Later with a reason. The reason teaches the morning AI.
 function FactoryPinControl({ order, override }: { order: FactoryOpsOrder; override?: FactoryPrioOverride }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
@@ -38585,7 +38591,7 @@ function FactoryPlanRebuild() {
   const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
   return (
     <p style={fo.sectionNote}>
-      📋 Every night around 9 pm India time the AI looks at sales, stock, trends, sale items, new collections and your ⬆/⬇ pins (with your reasons) and sets tomorrow&rsquo;s order for every stage. Heads hand out work from these tabs.{" "}
+      📋 Every morning at 6 am Adelaide time the AI looks at sales, stock, trends, sale items, new collections and your ⬆/⬇ pins (with your reasons) and sets tomorrow&rsquo;s order for every stage. Heads hand out work from these tabs.{" "}
       <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
         {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
       </button>
