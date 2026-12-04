@@ -243,6 +243,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       return new RegExp(`\\b${esc}\\b`, "i").test(tl);
     };
+    // Auto-pick the fabric for a title. Best = fabric whose NAME is in the title
+    // AND whose Products list has this product's style; then name-only; then
+    // style-only. Within the best tier: the single match, or the single one
+    // that has stock. Otherwise leave it for a manual pick.
+    const autoPick = (sid: string | null, tl: string): string => {
+      const all = [...merged.values()];
+      const both = all.filter((c) => !!sid && c.styleIds.has(sid) && nameInTitle(c.name, tl));
+      const nameOnly = all.filter((c) => nameInTitle(c.name, tl));
+      const styleOnly = all.filter((c) => !!sid && c.styleIds.has(sid));
+      const tier = both.length ? both : nameOnly.length ? nameOnly : styleOnly;
+      if (tier.length === 1) return tier[0].key;
+      const withStock = tier.filter((c) => c.inStock > 0);
+      return withStock.length === 1 ? withStock[0].key : "";
+    };
     // Resolve an arbitrary order title → { fabric mergeKey, meters per piece },
     // the same way pricing does: pinned fabric wins, else the sole name/style
     // match. null when ambiguous/unknown (can't attribute the reservation).
@@ -255,10 +269,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       let key = "";
       const pin = mergeKeyOf(tfo[tl] ?? "");
       if (pin && merged.has(pin)) key = pin;
-      else {
-        const cands = [...merged.values()].filter((c) => (sid && c.styleIds.has(sid)) || nameInTitle(c.name, tl));
-        if (cands.length === 1) key = cands[0].key;
-      }
+      else key = autoPick(sid, tl);
       if (!key) return null;
       const fab = merged.get(key)!;
       const mpp = (sid && fab.styleMetersMap[sid] > 0) ? fab.styleMetersMap[sid] : (sid ? (styleAvg.get(sid) ?? 0) : 0);
@@ -309,7 +320,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const candidates = [...merged.values()]
       .map((c) => ({ ...shape(c), linked: !!(styleId && c.styleIds.has(styleId)) || nameMatched.has(c.name.trim().toLowerCase()) }))
       .filter((c) => c.linked)
-      .sort((a, b) => (b.inStock + b.onOrder) - (a.inStock + a.onOrder))
+      .sort((a, b) => {
+        // Name-in-title + style-linked first, then by how much fabric there is.
+        const t = (c: typeof a) => (nameMatched.has(c.name.trim().toLowerCase()) ? 0 : 1) + (styleId && merged.get(c.key)?.styleIds.has(styleId) ? 0 : 1);
+        return t(a) - t(b) || (b.inStock + b.onOrder) - (a.inStock + a.onOrder);
+      })
       .map(({ linked: _l, ...c }) => c);
 
     const all = [...merged.values()]
@@ -319,7 +334,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const pinnedKey = (tfo[titleLower] ?? "").replace(/::\d+$/, "");
     let chosenKey = "";
     if (pinnedKey && merged.has(pinnedKey)) chosenKey = pinnedKey;
-    else if (candidates.length === 1) chosenKey = candidates[0].key;
+    else chosenKey = autoPick(styleId, titleLower);
 
     // Expose the same consumption used by the reservation calculation.
     // A selected fabric is not proof that every component fabric is recorded.
