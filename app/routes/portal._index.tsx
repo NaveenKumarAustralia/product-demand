@@ -890,6 +890,50 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (e) {
     console.warn("[collection status chip sync] skipped:", e);
   }
+  // One-time: add the new factory-stage STATUS chips (On Cutting → On
+  // Packing) to both Existing Products Restock and Collections, right after
+  // On Production. Only the chip list changes — no order or row moves to
+  // them until someone picks one.
+  try {
+    const STAGE_FLAG = "factory-stage-status-chips-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: STAGE_FLAG }, select: { key: true } });
+    if (!done) {
+      const stageChips = [
+        { value: "on_cutting", label: "On Cutting", bg: "#ffedd5", color: "#9a3412" },
+        { value: "on_stitching", label: "On Stitching", bg: "#fef9c3", color: "#854d0e" },
+        { value: "on_finishing", label: "On Finishing", bg: "#e0e7ff", color: "#3730a3" },
+        { value: "on_checking", label: "On Checking", bg: "#fce7f3", color: "#9d174d" },
+        { value: "on_ironing", label: "On Ironing", bg: "#e2e8f0", color: "#334155" },
+        { value: "on_packing", label: "On Packing", bg: "#ccfbf1", color: "#115e59" },
+      ];
+      const withStages = <T extends { value: string }>(list: T[]): T[] => {
+        const missing = stageChips.filter((c) => !list.some((o) => o.value === c.value)) as unknown as T[];
+        if (!missing.length) return list;
+        const at = list.findIndex((o) => o.value === "on_production");
+        const i = at >= 0 ? at + 1 : Math.min(1, list.length);
+        return [...list.slice(0, i), ...missing, ...list.slice(i)];
+      };
+      // From now on both pages share ONE status list (see the mirror in
+      // update_restock_settings / update_collection_settings), so build the
+      // unified list: restock order + new stages + any Collections-only chip.
+      const colRow = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } });
+      const colBase = colRow?.value && typeof colRow.value === "object" && !Array.isArray(colRow.value) ? (colRow.value as Record<string, unknown>) : {};
+      const colCurrent = normalizeCollectionSettings(colRow?.value).statusOptions;
+      const unified: RestockOption[] = withStages([...restockSettings.statusOptions]);
+      for (const o of colCurrent) if (!unified.some((u) => u.value === o.value)) unified.push({ value: o.value, label: o.label, bg: o.bg, color: o.color });
+      const rRaw = restockSettingsSetting?.value;
+      const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+      const rNext = { ...rBase, statusOptions: unified };
+      await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: rNext as object }, update: { value: rNext as object } });
+      restockSettings.statusOptions = unified;
+      const cNext = { ...colBase, statusOptions: unified };
+      await prisma.portalSetting.upsert({ where: { key: COLLECTION_SETTINGS_KEY }, create: { key: COLLECTION_SETTINGS_KEY, value: cNext as object }, update: { value: cNext as object } });
+      collectionSettings.statusOptions = unified.map((o) => ({ ...o }));
+      await prisma.portalSetting.upsert({ where: { key: STAGE_FLAG }, create: { key: STAGE_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[factory stage chips] skipped:", e);
+  }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
   const productInfo = normalizeProductInfo(await productInfoValuePromise);
@@ -4266,6 +4310,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       create: { key: RESTOCK_SETTINGS_KEY, value: settings },
       update: { value: settings },
     });
+    // STATUS chips are one shared list: copy them to Collections too (Factory
+    // Operations reads the restock list), so a change in one place shows everywhere.
+    await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, settings.statusOptions);
     return null;
   }
 
@@ -4279,6 +4326,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       create: { key: COLLECTION_SETTINGS_KEY, value: settings as unknown as object },
       update: { value: settings as unknown as object },
     });
+    // Same shared STATUS list the other way: Collections → Restock (+ Factory Ops).
+    await mirrorStatusOptions(RESTOCK_SETTINGS_KEY, settings.statusOptions);
     return null;
   }
 
@@ -8096,6 +8145,30 @@ function normalizeCollectionChipOptions(value: unknown, fallback: CollectionChip
   }
   return out.length ? out : fallback;
 }
+// Write `options` as the statusOptions of another settings blob, keeping the
+// rest of that blob as it is. Used to keep Restock and Collections STATUS
+// chips identical.
+async function mirrorStatusOptions(key: string, options: Array<{ value: string; label: string; bg: string; color: string }>) {
+  try {
+    const row = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } });
+    const base = row?.value && typeof row.value === "object" && !Array.isArray(row.value) ? (row.value as Record<string, unknown>) : {};
+    const list = options.map((o) => ({ value: o.value, label: o.label, bg: o.bg, color: o.color }));
+    // Collections still has rows on chips the restock page retired (e.g.
+    // "Arrived"); keep those chips there so the rows keep their label.
+    if (key === COLLECTION_SETTINGS_KEY && Array.isArray(base.statusOptions)) {
+      for (const o of base.statusOptions as Array<{ value?: string; label?: string; bg?: string; color?: string }>) {
+        if (o?.value && OBSOLETE_STATUS_VALUES.has(o.value) && !list.some((l) => l.value === o.value)) {
+          list.push({ value: o.value, label: String(o.label ?? o.value), bg: String(o.bg ?? "#f3f4f6"), color: String(o.color ?? "#374151") });
+        }
+      }
+    }
+    const next = { ...base, statusOptions: list };
+    await prisma.portalSetting.upsert({ where: { key }, create: { key, value: next as object }, update: { value: next as object } });
+  } catch (e) {
+    console.warn("[status chip mirror] failed:", e);
+  }
+}
+
 function normalizeCollectionSettings(value: unknown): CollectionSettings {
   const v = (value && typeof value === "object" && !Array.isArray(value)) ? value as Record<string, unknown> : {};
   return {
