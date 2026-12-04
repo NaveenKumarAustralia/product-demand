@@ -1,5 +1,8 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { readPortalRequestIdentity, canReadPortalPage } from "../mcp/portal-session.server.mjs";
+
+const privateJson = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "private, no-store" } });
 
 // Reorder Planner fabric picker — a self-contained RESOURCE route returning raw
 // JSON. (A POST to the /portal action via fetch() re-renders HTML instead of
@@ -127,7 +130,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // consuming each fabric (for the Fabric-in-Stock page click-through), instead
   // of the per-title candidate picker.
   const pendingMode = url.searchParams.get("pending") === "1";
-  if (!title && !pendingMode) return Response.json({ ok: false, candidates: [], all: [] });
+  // Both modes expose private inventory data; pending mode also exposes order titles and quantities.
+  const identity = await readPortalRequestIdentity(prisma, request, process.env.PORTAL_SESSION_SECRET);
+  if (!identity) return privateJson({ ok: false, error: "Unauthorized" }, 401);
+  if (!canReadPortalPage(identity, pendingMode ? "fabric" : "reorder")) return privateJson({ ok: false, error: "Forbidden" }, 403);
+  if (!title && !pendingMode) return privateJson({ ok: false, candidates: [], all: [] });
   const titleLower = title.toLowerCase();
   const keyFor = (sheetName: string, name: string) => `${sheetName.trim().toLowerCase()}::${name.trim().toLowerCase()}`;
 
@@ -243,6 +250,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       return new RegExp(`\\b${esc}\\b`, "i").test(tl);
     };
+    // Auto-pick the fabric for a title. Best = fabric whose NAME is in the title
+    // AND whose Products list has this product's style; then name-only; then
+    // style-only. Within the best tier: the single match, or the single one
+    // that has stock. Otherwise leave it for a manual pick.
+    const autoPick = (sid: string | null, tl: string): string => {
+      const all = [...merged.values()];
+      const both = all.filter((c) => !!sid && c.styleIds.has(sid) && nameInTitle(c.name, tl));
+      const nameOnly = all.filter((c) => nameInTitle(c.name, tl));
+      const styleOnly = all.filter((c) => !!sid && c.styleIds.has(sid));
+      const tier = both.length ? both : nameOnly.length ? nameOnly : styleOnly;
+      if (tier.length === 1) return tier[0].key;
+      const withStock = tier.filter((c) => c.inStock > 0);
+      return withStock.length === 1 ? withStock[0].key : "";
+    };
     // Resolve an arbitrary order title → { fabric mergeKey, meters per piece },
     // the same way pricing does: pinned fabric wins, else the sole name/style
     // match. null when ambiguous/unknown (can't attribute the reservation).
@@ -255,10 +276,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       let key = "";
       const pin = mergeKeyOf(tfo[tl] ?? "");
       if (pin && merged.has(pin)) key = pin;
-      else {
-        const cands = [...merged.values()].filter((c) => (sid && c.styleIds.has(sid)) || nameInTitle(c.name, tl));
-        if (cands.length === 1) key = cands[0].key;
-      }
+      else key = autoPick(sid, tl);
       if (!key) return null;
       const fab = merged.get(key)!;
       const mpp = (sid && fab.styleMetersMap[sid] > 0) ? fab.styleMetersMap[sid] : (sid ? (styleAvg.get(sid) ?? 0) : 0);
@@ -294,7 +312,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         const list = [...merged2.values()].sort((a, b) => b.meters - a.meters);
         byKey[key] = { name: fab.name, fabricType: fab.fabricType, inStock: Math.round(fab.inStock), reserved: Math.round(fab.reserved), available: Math.round(fab.inStock - fab.reserved), items: list };
       }
-      return Response.json({ ok: true, byKey });
+      return privateJson({ ok: true, byKey });
     }
 
     const nameMatched = new Set<string>();
@@ -309,7 +327,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const candidates = [...merged.values()]
       .map((c) => ({ ...shape(c), linked: !!(styleId && c.styleIds.has(styleId)) || nameMatched.has(c.name.trim().toLowerCase()) }))
       .filter((c) => c.linked)
-      .sort((a, b) => (b.inStock + b.onOrder) - (a.inStock + a.onOrder))
+      .sort((a, b) => {
+        // Name-in-title + style-linked first, then by how much fabric there is.
+        const t = (c: typeof a) => (nameMatched.has(c.name.trim().toLowerCase()) ? 0 : 1) + (styleId && merged.get(c.key)?.styleIds.has(styleId) ? 0 : 1);
+        return t(a) - t(b) || (b.inStock + b.onOrder) - (a.inStock + a.onOrder);
+      })
       .map(({ linked: _l, ...c }) => c);
 
     const all = [...merged.values()]
@@ -319,7 +341,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const pinnedKey = (tfo[titleLower] ?? "").replace(/::\d+$/, "");
     let chosenKey = "";
     if (pinnedKey && merged.has(pinnedKey)) chosenKey = pinnedKey;
-    else if (candidates.length === 1) chosenKey = candidates[0].key;
+    else chosenKey = autoPick(styleId, titleLower);
 
     // Expose the same consumption used by the reservation calculation.
     // A selected fabric is not proof that every component fabric is recorded.
@@ -328,7 +350,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const averageMeters = styleId ? styleAvg.get(styleId) : undefined;
     const metersPerPiece = explicitMeters && explicitMeters > 0 ? explicitMeters : averageMeters ?? null;
     const availableExact = selected ? Math.max(0, selected.inStock - selected.reserved) : null;
-    return Response.json({ ok: true, candidates, all, chosenKey, pinned: Boolean(pinnedKey && merged.has(pinnedKey)),
+    return privateJson({ ok: true, candidates, all, chosenKey, pinned: Boolean(pinnedKey && merged.has(pinnedKey)),
       consumption: { styleId, styleName: style?.n ?? null, fabricKey: chosenKey || null,
         metersPerPiece: selected ? metersPerPiece : null,
         source: selected && metersPerPiece ? (explicitMeters ? "fabric_style" : "style_average") : null,
@@ -338,6 +360,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       } });
   } catch (e) {
     console.error("[api.reorder-fabric]", e);
-    return Response.json({ ok: false, candidates: [], all: [], error: "failed" });
+    return privateJson({ ok: false, candidates: [], all: [], error: "failed" });
   }
 };

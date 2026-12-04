@@ -956,6 +956,33 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       await db.collection.delete({where:{id:countCollection.id}});
       await db.supplierOrder.deleteMany({where:{id:{in:[ordinaryOrder.id,jjOrder.id]}}});
     }
+    // The reorder picker and fabric pending report expose different page data.
+    const fabricPicker = (query, cookie) => handle(new Request(origin + "/api/reorder-fabric?" + query, {headers:{host:new URL(origin).host,...(cookie ? {cookie} : {})}}));
+    for (const query of ["title=CI%20Synthetic", "pending=1"]) {
+      assert.equal((await fabricPicker(query)).status,401);
+      assert.equal((await fabricPicker(query,"supplier_portal_user=ci-admin; portal_user_id=ci-admin")).status,401);
+      assert.equal((await fabricPicker(query,portalCookie)).status,403);
+    }
+    const fabricBeforePicker = await readSheet();
+    const ordersBeforePicker = await db.supplierOrder.findMany({orderBy:{id:"asc"}});
+    try {
+      await grantCount({reorder:true});
+      const picker = await fabricPicker("title=CI%20Synthetic",portalCookie);
+      assert.equal(picker.status,200);
+      assert.match(picker.headers.get("cache-control") ?? "", /no-store/);
+      assert.equal((await picker.json()).ok,true);
+      assert.equal((await fabricPicker("pending=1",portalCookie)).status,403);
+      await grantCount({fabric:true});
+      const pending = await fabricPicker("pending=1",portalCookie);
+      assert.equal(pending.status,200);
+      assert.match(pending.headers.get("cache-control") ?? "", /no-store/);
+      assert.equal((await pending.json()).ok,true);
+      assert.equal((await fabricPicker("title=CI%20Synthetic",portalCookie)).status,403);
+      assert.deepEqual(await readSheet(),fabricBeforePicker);
+      assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"}}),ordersBeforePicker);
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
+    }
     // The shared preorder API must use the same registered session as the portal.
     // Report reads use only the disposable database; no Shopify mutation is invoked.
     const preorderReport = (cookie) => handle(new Request(origin + "/api/preorder-report", { headers: { host: new URL(origin).host, ...(cookie ? {cookie} : {}) } }));
