@@ -881,12 +881,20 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const ordinaryOrder = await db.supplierOrder.create({data:{shop:"ci-test",supplier:"Karma East",productId:"ci-count-ordinary",productTitle:"CI ordinary"}});
     const jjOrder = await db.supplierOrder.create({data:{shop:"ci-test",supplier:" JJ ",productId:"ci-count-jj",productTitle:"CI JJ"}});
     const countCollection = await db.collection.create({data:{name:"CI count collection",kind:"collection",rows:[{__rowKey:"ci-count-row",notes:"CI note"}]}});
+    const sampleCountParent = await db.sampleIteration.findFirstOrThrow({where:{sampleId:sample.id},select:{id:true}});
     const countFixtures = [
       {orderId:ordinaryOrder.id,entityType:"supplier_order",field:"notes",entityKey:null},
       {orderId:jjOrder.id,entityType:"supplier_order",field:"notes",entityKey:null},
       {orderId:countCollection.id,entityType:"collection_row",field:"notes",entityKey:"ci-count-row"},
       {orderId:countCollection.id,entityType:"collection_row",field:"notes",entityKey:"ci-missing-row"},
-      {orderId:countCollection.id,entityType:"collection_row",field:"costPrice",entityKey:"ci-count-row"}
+      {orderId:countCollection.id,entityType:"collection_row",field:"costPrice",entityKey:"ci-count-row"},
+      {orderId:sampleCountParent.id,entityType:"supplier_order",field:"sample_notes",entityKey:null},
+      {orderId:sampleCountParent.id,entityType:"supplier_order",field:"sample_notes",entityKey:"invalid-cell"},
+      {orderId:2147483647,entityType:"supplier_order",field:"sample_notes",entityKey:null},
+      {orderId:0,entityType:"fabric_row",field:"notes",entityKey:"ci-other-fabric"},
+      {orderId:0,entityType:"fabric_row",field:"notes",entityKey:"ci-count-missing-fabric"},
+      {orderId:0,entityType:"fabric_row",field:"costPrice",entityKey:"ci-other-fabric"},
+      {orderId:1,entityType:"fabric_row",field:"notes",entityKey:"ci-other-fabric"}
     ];
     const createdCountMessages = [];
     for (const f of countFixtures) {
@@ -908,6 +916,35 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       const jjResult = (await (await countRequest("entityType=supplier_order",portalCookie)).json()).counts;
       assert.ok(jjResult.some(c=>c.key==="supplier_order:"+jjOrder.id+"::notes"));
       assert.ok(!jjResult.some(c=>c.key==="supplier_order:"+ordinaryOrder.id+"::notes"));
+      assert.ok(!jjResult.some(c=>c.key.endsWith(":sample_notes")));
+      assert.ok(!ordinaryResult.some(c=>c.key.endsWith(":sample_notes")));
+      await grantCount({samples:true});
+      const sampleResult = await countRequest("entityType=supplier_order",portalCookie);
+      assert.equal(sampleResult.status,200);
+      assert.deepEqual((await sampleResult.json()).counts,[{key:"supplier_order:"+sampleCountParent.id+"::sample_notes",total:1,unread:1}]);
+      assert.equal((await countRequest("entityType=fabric_row",portalCookie)).status,403);
+      await grantCount({fabric:true});
+      const fabricResult = await countRequest("entityType=fabric_row",portalCookie);
+      assert.equal(fabricResult.status,200);
+      const fabricCounts = (await fabricResult.json()).counts;
+      assert.ok(fabricCounts.some(c=>c.key==="fabric_row:0:ci-other-fabric:notes" && c.total===1 && c.unread===1));
+      assert.ok(!fabricCounts.some(c=>c.key.includes("ci-count-missing-fabric") || c.key.endsWith(":costPrice") || c.key.startsWith("fabric_row:1:")));
+      assert.equal((await countRequest("entityType=fabric_row&entityId=1",portalCookie)).status,400);
+      assert.equal((await countRequest("entityType=supplier_order",portalCookie)).status,403);
+      const savedFabric = await readSheet();
+      try {
+        // Hidden sheets and duplicate row keys must not disclose counts.
+        const duplicate = {gid:"ci-count-duplicate",name:"CI duplicate stock",headers:["Name","Fabric Type","Notes","__rowKey"],rows:[["Duplicate","Cotton","","ci-other-fabric"]]};
+        const hidden = {gid:"ci-count-hidden",name:"Fabric on order",headers:["Name","Fabric Type","Notes","__rowKey"],rows:[["Hidden","Cotton","","ci-count-missing-fabric"]]};
+        await db.portalSetting.update({where:{key:fabricKey},data:{value:[...savedFabric,duplicate,hidden]}});
+        const narrowed = await countRequest("entityType=fabric_row",portalCookie);
+        assert.equal(narrowed.status,200);
+        const narrowedCounts = (await narrowed.json()).counts;
+        assert.ok(!narrowedCounts.some(c=>c.key.includes("ci-other-fabric") || c.key.includes("ci-count-missing-fabric")));
+      } finally {
+        await db.portalSetting.update({where:{key:fabricKey},data:{value:savedFabric}});
+      }
+      assert.deepEqual(await readSheet(),savedFabric,"fabric count reads preserve the saved sheet");
       await grantCount({collections:true});
       assert.equal((await countRequest("entityType=collection_row",portalCookie)).status,400);
       const collectionResult = (await (await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).json()).counts;
