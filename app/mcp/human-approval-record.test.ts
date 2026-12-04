@@ -48,4 +48,8 @@ test("fabric reply permission follows current Fabric page grant", () => {
     revokedAt: null, rotatedAt: null, refreshExpiresAt: new Date(now.getTime()+60000) };
   assert.equal(approvalAuthorityMatches([allowed], [token], change, "owner", now), true);
   assert.equal(approvalAuthorityMatches([user], [token], change, "owner", now), false);
+  const newMessage = { ...change, kind: "fabric_staff_message", before: { entityKey: "synthetic-row" } };
+  assert.equal(approvalAuthorityMatches([allowed], [token], newMessage, "owner", now), true);
+  assert.equal(approvalAuthorityMatches([user], [token], newMessage, "owner", now), false);
+  assert.equal(approvalAuthorityMatches([{ ...user, role: "superadmin" }], [token], newMessage, "owner", now), true);
 });

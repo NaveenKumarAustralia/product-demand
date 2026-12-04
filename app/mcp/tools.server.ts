@@ -67,6 +67,7 @@ class ToolInputError extends Error {}
 // Stored reply snapshots can themselves contain restricted conversation details.
 // Keep their visibility consistent with the current reply authorization policy.
 function storedReplyVisible(users: unknown, portalUserId: string, change: { kind: string; before: unknown }): boolean {
+  if (change.kind === "fabric_staff_message") return staffReplyScopeAllowed(users, portalUserId, "fabric_row");
   if (change.kind !== "staff_reply") return true;
   const before = change.before;
   const entityType = before && typeof before === "object" && !Array.isArray(before) && "entityType" in before ? before.entityType : undefined;
@@ -866,7 +867,7 @@ const readTools: ToolDef[] = [
     handler: async (_args, ctx) => {
       const pending = await prisma.$transaction(async (tx) => {
         const rows = await tx.mcpPendingChange.findMany({ where: { grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 50 });
-        const setting = rows.some(r => r.kind === "staff_reply") ? await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } }) : null;
+        const setting = rows.some(r => r.kind === "staff_reply" || r.kind === "fabric_staff_message") ? await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } }) : null;
         return rows.filter(r => storedReplyVisible(setting?.value, ctx.principal.portalUserId, r)).map(r => ({ change_id: r.id, kind: r.kind, summary: r.summary, expires_at: r.expiresAt.toISOString() }));
       }, { isolationLevel: "Serializable" });
       return { structured: { pending } };
@@ -930,6 +931,7 @@ const previewTools: ToolDef[] = [
       };
       const message = str(args.message, "message", { required: true, max: 1500 })!;
       const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+      if (!staffReplyScopeAllowed(setting?.value, ctx.principal.portalUserId, "fabric_row")) throw new ToolInputError("Fabric page access is required");
       const users = normalizePortalMessageUsers(setting?.value).filter(u => u.id !== MCP_PORTAL_USER_ID);
       const match = matchStaffRecipients(users, args.to as string[]);
       if (!match.ok) throw new ToolInputError(match.error);
@@ -1345,7 +1347,7 @@ const confirmTools: ToolDef[] = [
       const change = await prisma.$transaction(async (tx) => {
         const row = await tx.mcpPendingChange.findUnique({ where: { id } });
         if (!row || row.grantId !== ctx.principal.grantId || row.portalUserId !== ctx.principal.portalUserId) throw new ToolInputError("Unknown change_id");
-        if (row.kind === "staff_reply" && row.status === "done") {
+        if ((row.kind === "staff_reply" || row.kind === "fabric_staff_message") && row.status === "done") {
           const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
           if (!storedReplyVisible(setting?.value, ctx.principal.portalUserId, row)) throw new ToolInputError("Unknown change_id");
         }

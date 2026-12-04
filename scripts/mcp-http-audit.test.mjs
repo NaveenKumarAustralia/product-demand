@@ -558,6 +558,12 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const input = { entity_key: anchor.entity_key, sheet_id: anchor.sheet_id, fabric_name: anchor.name,
       fabric_type: anchor.fabric_type, to: ["ci-staff", "ci-other-staff"], message: "Fictional ETA check" };
     const exactIds = ["ci-other-staff", "ci-staff"];
+    const setFabricMessageGrant = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeAnchor.map(u=>u.id==="ci-admin"?{...u,pageAccess}:u)}});
+    const deniedNewFabric = await call("preview_send_fabric_staff_message", input, bearer);
+    assert.equal(deniedNewFabric.isError, true);
+    assert.match(deniedNewFabric.structuredContent.error, /Fabric page access/);
+    assert.equal(await db.mcpPendingChange.count(), 0);
+    await setFabricMessageGrant({fabric:true});
     assert.equal((await call("preview_send_fabric_staff_message", { ...input, message: "Unapproved @SyntheticAdmin" }, bearer)).isError, true);
     assert.equal(await db.mcpPendingChange.count(), 0);
     const preview = await call("preview_send_fabric_staff_message", input, bearer);
@@ -645,6 +651,13 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       } finally {
         await db.mcpOAuthToken.update({ where: { id: activeToken.id }, data: { scope: activeToken.scope, revokedAt: null } });
       }
+      await setFabricMessageGrant({reorder:true});
+      assert.ok(!(await call("list_pending_changes",{},bearer)).structuredContent.pending.some(r=>r.change_id===approvalId));
+      const deniedFabricReview=await human({decision:"review",...credentials});
+      assert.equal(deniedFabricReview.status,403);
+      assert.doesNotMatch(await deniedFabricReview.text(),/Competing fictional preview|Synthetic fabric/);
+      assert.equal(await stored(),null);
+      await setFabricMessageGrant({fabric:true});
       const first = await review();
       assert.equal(await stored(), null, "review must not approve");
       assert.equal((await human({ decision: "approve", ...credentials, nonce: "B".repeat(43) }, { cookie: first.cookie })).status, 403);
@@ -670,6 +683,14 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       if (oldApprovalSecret === undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET = oldApprovalSecret;
     }
     const confirmArgs = { change_id: stale.structuredContent.change_id };
+    const consentBeforeFabricRevocation=await stored();
+    await setFabricMessageGrant({});
+    assert.equal((await call("confirm_change",confirmArgs,bearer)).isError,true);
+    assert.deepEqual(await stored(),consentBeforeFabricRevocation);
+    assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:approvalId}})).status,"pending");
+    assert.deepEqual(await readSheet(),sheets);
+    assert.equal(await db.portalMessage.count(),0);
+    await setFabricMessageGrant({fabric:true});
     const applied = await call("confirm_change", confirmArgs, bearer);
     assert.equal(applied.isError, false);
     assert.equal(applied.structuredContent.status, "applied");
@@ -692,6 +713,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal(appliedAudits[0].entityType,"fabric_row");
     assert.deepEqual(appliedAudits[0].after,applied.structuredContent.fabric_message);
     assert.equal((await call("confirm_change", confirmArgs, bearer)).structuredContent.status, "already_applied");
+    await setFabricMessageGrant({});
+    const deniedFabricReplay=await call("confirm_change",confirmArgs,bearer);
+    assert.equal(deniedFabricReplay.isError,true);
+    assert.doesNotMatch(JSON.stringify(deniedFabricReplay),/Competing fictional preview/);
+    await setFabricMessageGrant({fabric:true});
     assert.deepEqual(await db.mcpAuditLog.findMany({where:successAuditWhere}),appliedAudits);
     const staleResult = await call("confirm_change", { change_id: preview.structuredContent.change_id }, bearer);
     assert.equal(staleResult.isError, true);
@@ -700,6 +726,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal((await call("cancel_change", { change_id: preview.structuredContent.change_id }, bearer)).structuredContent.status, "cancelled");
     assert.deepEqual(await allMessages(), originals);
     assert.deepEqual(await readSheet(), expectedSheets);
+    await db.portalSetting.update({where:{key:userKey},data:{value:usersBeforeAnchor}});
     const threadArgs = { entity_type: "fabric_row", order_id: 0, entity_key: "ci-fabric", field: "notes" };
     const usersBeforeThread = (await db.portalSetting.findUniqueOrThrow({where:{key:userKey}})).value;
     let thread;

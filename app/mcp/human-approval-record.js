@@ -36,6 +36,7 @@ export function approvalAuthorityMatches(users, tokens, change, portalUserId, no
   if (matches.length !== 1 || !["admin", "superadmin"].includes(matches[0].role) ||
       !(matches[0].active === true || matches[0].active === undefined)) return false;
   if (change.kind === "staff_reply" && !staffReplyScopeAllowed(users, portalUserId, change.before?.entityType)) return false;
+  if (change.kind === "fabric_staff_message" && !staffReplyScopeAllowed(users, portalUserId, "fabric_row")) return false;
   if (!tokens.length || tokens.some(t => !t || t.grantId !== change.grantId ||
       t.portalUserId !== portalUserId || t.revokedAt !== null)) return false;
   const current = tokens.filter(t => t.rotatedAt === null);
