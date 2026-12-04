@@ -3982,6 +3982,31 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_priority") {
+    // How many days each product's store stock lasts at the last-30-days sale
+    // rate. Uses the same cached stock + sales reports as the Restock planner.
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+    if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
+    const untilD = new Date();
+    const sinceD = new Date(untilD.getTime() - 30 * 86400000);
+    const iso = (d: Date) => d.toISOString().slice(0, 10);
+    const [stockProducts, reports] = await Promise.all([
+      getAllShopifyProductsWithInventory(session.shop, session.accessToken, false).catch(() => [] as ReorderStockProduct[]),
+      getReorderReports(session.shop, session.accessToken, iso(sinceD), iso(untilD), false),
+    ]);
+    const numId = (id: string) => id.replace(/[^0-9]/g, "");
+    const byProduct: Record<string, { stock: number; perDay: number; days: number | null }> = {};
+    for (const p of stockProducts) {
+      const sold = Math.max(0, Number(reports.soldByProduct?.[numId(p.id)] ?? 0) || 0);
+      const sellDays = Math.max(1, Math.min(30, Number(reports.sellingDaysByProd?.[numId(p.id)] ?? 30) || 30));
+      const perDay = sold / sellDays;
+      const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
+      byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null };
+    }
+    return jsonResponse({ ok: true, byProduct, salesAvailable: reports.soldByProduct !== null });
+  }
+
   if (intent === "factory_link_make") {
     // Make (or replace) one person's phone link. Replacing kills the old link.
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
@@ -38069,7 +38094,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
 }
 
 function FactoryOrderTable({
-  orders, restockSettings, emptyText, cutting,
+  orders, restockSettings, emptyText, cutting, urgency,
 }: {
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
@@ -38079,6 +38104,8 @@ function FactoryOrderTable({
   // capacity = how many pieces of that size can be given at this stage.
   // readOnly: just show the capacity numbers (Ready tab), no Give buttons.
   cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number>; readOnly?: boolean; history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[] };
+  // Cutting tab: "store stock lasts N days" badge under the title.
+  urgency?: (o: FactoryOpsOrder) => { text: string; color: string; bg: string } | null;
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
@@ -38167,6 +38194,7 @@ function FactoryOrderTable({
                 </td>
                 <td style={{ ...fo.gtd, verticalAlign: "top", position: "relative", overflow: "visible", ...tint }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
+                  {(() => { const u = urgency?.(o); return u ? <div style={{ display: "inline-block", marginTop: 4, fontSize: 12, fontWeight: 800, color: u.color, background: u.bg, borderRadius: 999, padding: "2px 8px" }}>{u.text}</div> : null; })()}
                   {stamp ? (
                     <div
                       aria-hidden
@@ -38297,6 +38325,36 @@ function FactoryOperationsPanel({
     return g;
   }, [all]);
   const pieces = (list: FactoryOpsOrder[]) => list.reduce((s, o) => s + o.total, 0);
+  // Cutting order: restock items whose store stock runs out soonest go first
+  // (last 30 days of sales); new-collection items after, by their ETA.
+  const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null }> }>();
+  useEffect(() => {
+    if (data && prioFetcher.state === "idle" && !prioFetcher.data) submitPortalCell(prioFetcher, { intent: "factory_priority" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
+  const prio = prioFetcher.data?.byProduct ?? null;
+  const prioOf = (o: FactoryOpsOrder) => (o.source !== "collection" && o.productId && prio ? prio[o.productId] ?? null : null);
+  const cuttingOrders = useMemo(() => {
+    const list = [...byStage.on_order];
+    const rank = (o: FactoryOpsOrder) => {
+      const p = prioOf(o);
+      if (o.source === "collection") return [2, o.eta ? new Date(o.eta).getTime() : Number.MAX_SAFE_INTEGER] as const;
+      if (p && p.days != null) return [0, p.days] as const;
+      return [1, -(p?.perDay ?? 0)] as const;
+    };
+    return list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [byStage, prio]);
+  const urgency = (o: FactoryOpsOrder) => {
+    if (o.source === "collection") return null;
+    if (!prio) return prioFetcher.state !== "idle" ? { text: "Checking sales…", color: "#6b7280", bg: "#f3f4f6" } : null;
+    const p = prioOf(o);
+    if (!p) return null;
+    if (p.days == null) return { text: `No sales in 30 days · ${p.stock} in stock`, color: "#6b7280", bg: "#f3f4f6" };
+    const d = Math.round(p.days);
+    const tone = d <= 14 ? { color: "#991b1b", bg: "#fee2e2" } : d <= 45 ? { color: "#92400e", bg: "#fef3c7" } : { color: "#166534", bg: "#dcfce7" };
+    return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day`, ...tone };
+  };
   // Pieces marked "<stage> Done", per order and size → what the next stage can give out.
   const doneAt = (st: FactoryStage) => (o: FactoryOpsOrder): Record<string, number> => {
     const out: Record<string, number> = {};
@@ -38340,7 +38398,8 @@ function FactoryOperationsPanel({
           <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
           <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
           <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
-          <FactoryOrderTable orders={byStage.on_order} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
+          <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top (based on the last 30 days of sales). New-collection items come after, by ETA.</p>
+          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
