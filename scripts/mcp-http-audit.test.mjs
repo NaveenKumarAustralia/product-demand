@@ -872,6 +872,28 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(denied.status, 403, "direct design page requires matching grant");
       assert.ok(!(await denied.text()).includes(marker));
     }
+    // The shared preorder API must use the same registered session as the portal.
+    // Report reads use only the disposable database; no Shopify mutation is invoked.
+    const preorderReport = (cookie) => handle(new Request(origin + "/api/preorder-report", { headers: { host: new URL(origin).host, ...(cookie ? {cookie} : {}) } }));
+    assert.equal((await preorderReport()).status, 401, "anonymous preorder API denied");
+    assert.equal((await preorderReport("supplier_portal_user=ci-admin; portal_user_id=ci-admin")).status, 401, "unsigned preorder API denied");
+    assert.equal((await preorderReport(portalCookie)).status, 403, "signed admin without preorder page grant denied");
+    await db.portalSetting.update({ where: {key:userKey}, data: {value:loginUsers.map(u => u.id === "ci-admin" ? {...u,pageAccess:{preorders:true}} : u)} });
+    try {
+      const grantedReport = await preorderReport(portalCookie);
+      assert.equal(grantedReport.status, 200, "signed admin with preorder page grant can read report");
+      assert.equal((await grantedReport.json()).ok, true);
+      // Invalid empty body cannot enter any business mutation branch.
+      const manage = (requestOrigin) => handle(new Request(origin + "/api/preorder-manage", {method:"POST",headers:{host:new URL(origin).host,cookie:portalCookie,"content-type":"application/json",...(requestOrigin ? {origin:requestOrigin} : {})},body:"{}"}));
+      assert.ok([400,403].includes((await manage("https://invalid.example")).status), "cross-origin preorder mutation denied");
+      assert.equal((await manage()).status,403,"missing-origin preorder mutation denied");
+      const invalid = await manage(origin);
+      assert.equal(invalid.status,400,"same-origin request reaches ordinary input validation");
+      assert.equal((await invalid.json()).error,"Invalid production batch.");
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
+    }
+    assert.equal((await preorderReport(portalCookie)).status,403,"removed preorder grant takes effect");
     // Being signed in as an admin is not the same as having the Samples page grant.
     // First prove denial on the existing ungranted synthetic account.
     assert.equal((await portalAction(new URLSearchParams({ intent: "get_sample_full", sampleId: String(sample.id) }))).status, 403);
@@ -896,6 +918,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(await db.portalLoginSession.count({where:{userId:"ci-admin"}}),0,"logout revoked registered session");
       const stale = await portalAction(new URLSearchParams({intent:"vb_get_item",itemId:"2147483647"}));
       assert.equal(stale.status,401,"revoked cookie no longer grants access");
+      assert.equal((await preorderReport(portalCookie)).status,401,"revoked cookie cannot read preorder API");
       await db.portalSetting.update({ where: { key: userKey }, data: { value: users } });
       delete process.env.PORTAL_SESSION_SECRET;
     }
