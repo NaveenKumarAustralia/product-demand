@@ -16398,6 +16398,7 @@ function RowNumberCell({
   selected,
   onToggleSelect,
   dragHandle,
+  cellStyle,
 }: {
   rowNumber: number | string;
   actions: RowMenuAction[];
@@ -16410,6 +16411,8 @@ function RowNumberCell({
   // grabbing the number column drags the whole row up/down (Collections).
   // The actual drag lives on the <tr>; this is just the visible handle.
   dragHandle?: boolean;
+  // Extra styles for the cell (e.g. Factory Operations pins it to an exact 48px).
+  cellStyle?: React.CSSProperties;
 }) {
   const fetcher = useFetcher();
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -16459,7 +16462,7 @@ function RowNumberCell({
       <td
         tabIndex={0}
         {...(dragHandle ? { "data-row-drag-handle": "" } : {})}
-        style={dragHandle ? { ...s.rowNumberCell, paddingTop: 15, cursor: "grab" } : s.rowNumberCell}
+        style={{ ...(dragHandle ? { ...s.rowNumberCell, paddingTop: 15, cursor: "grab" } : s.rowNumberCell), ...cellStyle }}
         onContextMenu={(event) => {
           event.preventDefault();
           setMenu({ x: event.clientX, y: event.clientY });
@@ -38511,6 +38514,8 @@ function FactoryOrderTable({
     document.addEventListener("pointerup", onUp);
   };
   const floatBtn: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.16)", color: "#fff", border: "none", borderRadius: 9, padding: "9px 13px", fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
+  // # column exactly 48px wide, padding included — same as the Collections sheet.
+  const foNumCol: React.CSSProperties = { boxSizing: "border-box", width: 48, minWidth: 48, maxWidth: 48, paddingLeft: 3, paddingRight: 3, whiteSpace: "nowrap" };
   if (orders.length === 0) return <div style={fo.empty}>{emptyText}</div>;
   const printOrder = printKey ? orders.find((o) => o.key === printKey) : undefined;
   const statusOpt = (v: string) => restockSettings.statusOptions.find((o) => o.value === v);
@@ -38588,7 +38593,7 @@ function FactoryOrderTable({
       <table style={fo.gtable}>
         <thead>
           <tr>
-            <th style={{ ...fo.gth, width: 48, minWidth: 48, textAlign: "center", left: 0, zIndex: 50 }} title={reorder ? "Drag the number to move a row, or tick rows and move them" : undefined}>#</th>
+            <th style={{ ...fo.gth, ...foNumCol, textAlign: "center", left: 0, zIndex: 50 }} title={reorder ? "Drag the number to move a row, or tick rows and move them" : undefined}>#</th>
             <th style={{ ...fo.gth, width: 104 }}>Picture</th>
             <th style={{ ...fo.gth, width: 104 }}>Fabric</th>
             <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
@@ -38640,6 +38645,7 @@ function FactoryOrderTable({
                   <RowNumberCell
                     rowNumber={rIdx + 1}
                     dragHandle
+                    cellStyle={foNumCol}
                     selected={selectedKeys.has(o.key)}
                     onToggleSelect={() => setSelectedKeys((cur) => { const n = new Set(cur); if (n.has(o.key)) n.delete(o.key); else n.add(o.key); return n; })}
                     actions={[
@@ -38649,7 +38655,7 @@ function FactoryOrderTable({
                     ]}
                   />
                 ) : (
-                  <td style={s.rowNumberCell}>{rIdx + 1}</td>
+                  <td style={{ ...s.rowNumberCell, ...foNumCol }}>{rIdx + 1}</td>
                 )}
                 <td style={{ ...fo.gtd, padding: 6, ...tint }}>
                   {o.productImageUrl
