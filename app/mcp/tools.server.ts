@@ -838,17 +838,25 @@ const readTools: ToolDef[] = [
   {
     name: "recent_activity",
     title: "Recent activity",
-    description: "Recent changes in the portal (who changed what) and every ChatGPT action with before/after values.",
+    description: "Super Admin only: recent changes in the portal (who changed what) and ChatGPT actions with before/after values.",
     inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 200, default: 50 }, order_id: { type: "integer" } }, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const limit = int(args.limit, "limit", { min: 1, max: 200 }) ?? 50;
       const orderId = int(args.order_id, "order_id", { min: 1 });
-      const [portal, ai] = await Promise.all([
-        prisma.activityLog.findMany({ where: orderId ? { entityId: String(orderId) } : {}, orderBy: { createdAt: "desc" }, take: limit }),
-        prisma.mcpAuditLog.findMany({ where: orderId ? { entityId: String(orderId) } : {}, orderBy: { createdAt: "desc" }, take: limit }),
-      ]);
+      // Audit snapshots may embed restricted department notes and message bodies.
+      // Until a per-entity audit visibility policy is defined, require a current
+      // Super Admin grant even when an order filter is supplied.
+      const [portal, ai] = await prisma.$transaction(async (tx) => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const user = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!user?.active || user.role !== "superadmin") throw new ToolInputError("Recent activity requires an active Super Admin");
+        return Promise.all([
+          tx.activityLog.findMany({ where: orderId ? { entityId: String(orderId) } : {}, orderBy: { createdAt: "desc" }, take: limit }),
+          tx.mcpAuditLog.findMany({ where: orderId ? { entityId: String(orderId) } : {}, orderBy: { createdAt: "desc" }, take: limit }),
+        ]);
+      }, { isolationLevel: "RepeatableRead" });
       return {
         structured: {
           portal_activity: portal.map((a) => ({ at: a.createdAt.toISOString(), by: a.userName, action: a.action, entity: a.entity, entity_id: a.entityId, name: a.entityName, field: a.field, value: a.toValue })),

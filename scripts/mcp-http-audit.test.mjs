@@ -374,6 +374,36 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal((await call("get_vision_board_detail",{board_id:2147483647,version:2},designBearer)).isError,true);
     await db.portalSetting.update({where:{key:userKey},data:{value:users}});
     await checkVisionDenied();
+    // Cross-department activity payloads require current Super Admin authority.
+    // Both rows are fictional and exist only in the disposable HTTP schema.
+    const auditEntity = "2147483646";
+    const activityFixture = await db.activityLog.create({data:{action:"synthetic",entity:"fabric_row",entityId:auditEntity,toValue:"Synthetic restricted activity"}});
+    const auditFixture = await db.mcpAuditLog.create({data:{tool:"synthetic",kind:"fabric_staff_message",entityId:auditEntity,outcome:"applied",before:{notes:"Synthetic restricted before"},after:{notes:"Synthetic restricted after"}}});
+    try {
+      const denyActivity = async () => {
+        for (const args of [{limit:5},{limit:5,order_id:Number(auditEntity)}]) {
+          const denied=await call("recent_activity",args,designBearer);
+          assert.equal(denied.isError,true);
+          assert.deepEqual(denied.structuredContent,{error:"Recent activity requires an active Super Admin"});
+        }
+      };
+      await denyActivity();
+      await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,pageAccess:{fabric:true}}:u)}});
+      await denyActivity();
+      await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role:"superadmin"}:u)}});
+      const allowed=await checkRead("recent_activity",{limit:5,order_id:Number(auditEntity)});
+      assert.equal(allowed.portal_activity[0].value,"Synthetic restricted activity");
+      assert.deepEqual(allowed.chatgpt_actions[0].before,{notes:"Synthetic restricted before"});
+      assert.deepEqual(allowed.chatgpt_actions[0].after,{notes:"Synthetic restricted after"});
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      await denyActivity();
+      assert.deepEqual(await db.activityLog.findUniqueOrThrow({where:{id:activityFixture.id}}),activityFixture);
+      assert.deepEqual(await db.mcpAuditLog.findUniqueOrThrow({where:{id:auditFixture.id}}),auditFixture);
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      await db.activityLog.delete({where:{id:activityFixture.id}});
+      await db.mcpAuditLog.delete({where:{id:auditFixture.id}});
+    }
     assert.equal((await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1})).sample.id,fixtureSample.id);
     assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
     // Actual built MCP collection checklist reader, using synthetic scoped tasks and unread note.
