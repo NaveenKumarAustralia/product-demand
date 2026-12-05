@@ -638,11 +638,12 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.match(activeToken.scope, /portal:write/);
       try {
         await db.mcpOAuthToken.update({ where: { id: activeToken.id }, data: { scope: "portal:read" } });
-        const narrowedReview = await human({ decision: "review", ...credentials });
+        // Separate synthetic clients for independent grant-revocation cases; do not exhaust the real per-IP limit before replay assertions.
+        const narrowedReview = await human({ decision: "review", ...credentials }, { "x-forwarded-for": "192.0.2.41" });
         assert.equal(narrowedReview.status, 403);
         assert.doesNotMatch(await narrowedReview.text(), /Competing fictional preview|Synthetic fabric/);
         await db.mcpOAuthToken.update({ where: { id: activeToken.id }, data: { scope: activeToken.scope, revokedAt: new Date() } });
-        const revokedReview = await human({ decision: "review", ...credentials });
+        const revokedReview = await human({ decision: "review", ...credentials }, { "x-forwarded-for": "192.0.2.41" });
         assert.equal(revokedReview.status, 403);
         assert.doesNotMatch(await revokedReview.text(), /Competing fictional preview|Synthetic fabric/);
         assert.equal(await stored(), null);
@@ -653,7 +654,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       }
       await setFabricMessageGrant({reorder:true});
       assert.ok(!(await call("list_pending_changes",{},bearer)).structuredContent.pending.some(r=>r.change_id===approvalId));
-      const deniedFabricReview=await human({decision:"review",...credentials});
+      const deniedFabricReview=await human({decision:"review",...credentials}, {"x-forwarded-for":"192.0.2.41"});
       assert.equal(deniedFabricReview.status,403);
       assert.doesNotMatch(await deniedFabricReview.text(),/Competing fictional preview|Synthetic fabric/);
       assert.equal(await stored(),null);
@@ -676,6 +677,14 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal((await db.mcpPendingChange.findUniqueOrThrow({ where: { id: approvalId } })).status, "pending");
       assert.equal((await human({ decision: "approve", ...credentials, nonce: second.nonce }, { cookie: second.cookie })).status, 403);
       assert.deepEqual(await stored(), saved, "replay must not replace consent");
+      // Verify the unchanged per-IP limiter separately on an unused documentation-only address.
+      const limitedClient = { "x-forwarded-for": "192.0.2.45" };
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const res = await human({ decision: "review", username: "Synthetic Staff", password }, limitedClient);
+        assert.equal(res.status, 403, `attempt ${attempt + 1} must reach authorization`);
+      }
+      assert.equal((await human({ decision: "review", username: "Synthetic Staff", password }, limitedClient)).status, 429, "eleventh attempt must be rate limited");
+      assert.deepEqual(await stored(), saved, "rate-limited client must not replace consent");
       assert.deepEqual(await readSheet(), sheets, "human approval page must not change notes");
       assert.equal(await db.portalMessage.count(), 0, "human approval page must not send messages");
     } finally {
