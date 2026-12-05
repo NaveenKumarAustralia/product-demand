@@ -1315,6 +1315,67 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       } finally {
         await grantCount({});
       }
+      // Combined reorder totals must never silently undercount a hidden department.
+      // No Shopify session in this disposable test, so the internal read must
+      // report no_session (not a swallowed HTTP 403 or fabricated stock).
+      assert.equal(await db.session.count(),0);
+      const viewProductId = "gid://shopify/Product/987654321";
+      const viewTitle = "CI scoped reorder overview";
+      const viewOrderA = await db.supplierOrder.create({data:{shop:"ci-test",supplier:"Karma East",productId:viewProductId,productTitle:viewTitle,notes:"CI ordinary private note",lines:{create:{variantId:"ci-view-a",variantTitle:"M",qtyOrdered:12,qtyReceived:2,costPrice:11}}}});
+      const viewOrderB = await db.supplierOrder.create({data:{shop:"ci-test",supplier:" JJ ",productId:viewProductId,productTitle:viewTitle,notes:"CI JJ private note",lines:{create:{variantId:"ci-view-b",variantTitle:"M",qtyOrdered:20,qtyReceived:3,costPrice:22}}}});
+      const viewShipment = await db.packingList.create({data:{title:"CI restricted shipment",lines:{create:{productId:viewProductId,productTitle:viewTitle,qtys:{M:5}}}}});
+      try {
+        const viewSnapshot = async()=>Promise.all([
+          db.supplierOrder.findMany({where:{productId:viewProductId},orderBy:{id:"asc"},include:{lines:true}}),
+          db.packingList.findUnique({where:{id:viewShipment.id},include:{lines:true}}),
+          db.portalMessage.findMany({orderBy:{id:"asc"}}),
+          db.mcpPendingChange.findMany({orderBy:{id:"asc"}}),
+          db.portalSetting.findMany({orderBy:{key:"asc"}})
+        ]);
+        const viewArgs={product_id:viewProductId,since:"2026-01-01",until:"2026-01-02"};
+        const viewCases=[
+          [{},[],false,false],
+          [{restock:true},[],false,false],
+          [{reorder:true},[],false,true],
+          [{reorder:true,restock:true},[viewOrderA.id],false,true],
+          [{reorder:true,"jj-restock":true},[viewOrderB.id],false,true],
+          [{reorder:true,restock:true,"jj-restock":true,packing:true},[viewOrderA.id,viewOrderB.id],true,true],
+          [{},[],false,false]
+        ];
+        for(const [grant,expected,packing,permitted] of viewCases){
+          await grantCount(grant);
+          const before=await viewSnapshot();
+          const result=await call("get_product_production_view",viewArgs,bearer);
+          assert.equal(!!result.isError,!permitted);
+          if(permitted){
+            const v=result.structuredContent;
+            assert.equal(v.window.plan_error,"no_session");
+            assert.equal(v.window.stock_available,false);
+            assert.equal(v.window.sales_available,false);
+            assert.equal(v.sizes.find(s=>s.size==="M").on_order,27);
+            assert.equal(v.sizes.find(s=>s.size==="M").in_packing_lists,5);
+            assert.equal(v.sizes.find(s=>s.size==="M").shopify_stock,null);
+            assert.equal(v.sizes.find(s=>s.size==="M").units_sold,null);
+            assert.deepEqual(v.open_orders.map(o=>o.order_id).sort((a,b)=>a-b),expected);
+            assert.deepEqual(v.shipments.map(s=>s.id),packing?[viewShipment.id]:[]);
+            assert.equal(v.detail_scope.totals,"all_departments");
+            assert.equal(v.detail_scope.open_orders,expected.length===2?"complete":"restricted");
+            assert.equal(v.detail_scope.shipments,packing?"complete":"restricted");
+            assert.equal(JSON.stringify(v).includes("CI JJ private note"),expected.includes(viewOrderB.id));
+            assert.equal(JSON.stringify(v).includes("CI ordinary private note"),expected.includes(viewOrderA.id));
+            assert.equal(JSON.stringify(v).includes("CI restricted shipment"),packing);
+          }else assert.deepEqual(result.structuredContent,{error:"Product production overview requires current Reorder Planner permission"});
+          assert.deepEqual(await viewSnapshot(),before);
+        }
+        // External callers cannot create the in-process read marker with headers or a legacy cookie.
+        const spoof = await post("/portal",{intent:"reorder_plan",productId:viewProductId,since:"2026-01-01",until:"2026-01-02"});
+        assert.equal(spoof.status,401);
+        console.log("Combined reorder view: authorized internal read, full quantities, scoped details, unavailable stock/sales and preservation verified");
+      }finally{
+        await db.supplierOrder.deleteMany({where:{id:{in:[viewOrderA.id,viewOrderB.id]}}});
+        await db.packingList.delete({where:{id:viewShipment.id}});
+        await grantCount({});
+      }
       // Preview and stored summary must follow actual current supplier/collection cell.
       // Only disposable previews are staged; no notification or approval is sent.
       const scopedPreviewIds = [];

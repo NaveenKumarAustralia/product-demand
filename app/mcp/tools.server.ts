@@ -34,7 +34,7 @@ import prisma from "../db.server";
 import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
 import { portalUserDirectory } from "./oauth-store.server";
-import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric } from "./portal-bridge.server";
+import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric, readReorderPlan } from "./portal-bridge.server";
 import {
   appendNote,
   compactForModel,
@@ -694,7 +694,7 @@ const readTools: ToolDef[] = [
   {
     name: "get_product_production_view",
     title: "Product stock, sales and orders",
-    description: "Everything needed for a reorder decision on ONE product, per size: live Shopify stock, units sold in the window, quantities already on order or in production, ready stock in India, quantities in shipments, plus the open orders themselves. Always call this before proposing a reorder.",
+    description: "Everything needed for a reorder decision on ONE product, per size: live Shopify stock, units sold in the window, quantities already on order or in production, ready stock in India, quantities in shipments, plus the permitted open order and shipment details. Requires current Reorder Planner permission. Per-size totals include all departments; detail lists are permission-scoped. Always call this before proposing a reorder; do not treat missing stock/sales or restricted details as zero.",
     inputSchema: {
       type: "object",
       properties: {
@@ -707,18 +707,32 @@ const readTools: ToolDef[] = [
     },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
+      const requireReorder = async (db: Pick<Prisma.TransactionClient, "portalSetting">) => {
+        const setting = await db.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "reorder")) throw new ToolInputError("Product production overview requires current Reorder Planner permission");
+        return actor;
+      };
+      await requireReorder(prisma);
       const product = await resolveProductLite(args);
       const since = dateArg(args.since, "since", isoDaysAgo(90));
       const until = dateArg(args.until, "until", today());
-      const [plan, orders, shipmentLines] = await Promise.all([
-        callPortalIntent("reorder_plan", { productId: product.id, productTitle: product.title, since, until }) as Promise<{ ok?: boolean; sizes?: Array<{ size: string; stock: number; unitsSold: number }>; salesAvailable?: boolean; error?: string } | null>,
-        prisma.supplierOrder.findMany({ where: { productId: product.id, status: "open" }, select: orderSelect, orderBy: { createdAt: "desc" } }),
-        prisma.packingListLine.findMany({
-          where: { OR: [{ productId: product.id }, { productTitle: { equals: product.title, mode: "insensitive" } }], packingList: { hiddenAt: null, masterInventoryLoadedAt: null } },
-          select: { qtys: true, packingList: { select: { id: true, title: true, status: true, shipmentDate: true, shippingMethod: true } } },
-        }),
-      ]);
+      const plan = await readReorderPlan({ productId: product.id, productTitle: product.title, since, until }, ctx.principal.portalUserId) as { ok?: boolean; sizes?: Array<{ size: string; stock: number; unitsSold: number }>; salesAvailable?: boolean; error?: string } | null;
+      const { actor, orders, shipmentLines } = await prisma.$transaction(async tx => {
+        // Use the same snapshot for current page grants and local quantities/details.
+        const actor = await requireReorder(tx);
+        const [orders, shipmentLines] = await Promise.all([
+          tx.supplierOrder.findMany({ where: { productId: product.id, status: "open" }, select: orderSelect, orderBy: { createdAt: "desc" } }),
+          tx.packingListLine.findMany({
+            where: { OR: [{ productId: product.id }, { productTitle: { equals: product.title, mode: "insensitive" } }], packingList: { hiddenAt: null, masterInventoryLoadedAt: null } },
+            select: { qtys: true, packingList: { select: { id: true, title: true, status: true, shipmentDate: true, shippingMethod: true } } },
+          }),
+        ]);
+        return { actor, orders, shipmentLines };
+      }, { isolationLevel: "RepeatableRead" });
+      const visibleOrders = orders.filter(o => typeof o.supplier === "string" && canReadPortalPage(actor, o.supplier.trim().toLowerCase() === "jj" ? "jj-restock" : "restock"));
+      const packingAllowed = canReadPortalPage(actor, "packing");
       const bySize = new Map<string, { size: string; shopify_stock: number | null; units_sold: number | null; on_order: number; in_production: number; ready_in_india: number; in_shipment_orders: number; other_open_orders: number; in_packing_lists: number }>();
       const row = (size: string) => {
         const key = matchSize(size, Array.from(bySize.keys())) ?? size;
@@ -726,7 +740,7 @@ const readTools: ToolDef[] = [
         return bySize.get(key)!;
       };
       for (const s of product.sizes) row(s);
-      for (const s of plan?.sizes ?? []) { const r = row(s.size); r.shopify_stock = s.stock; r.units_sold = s.unitsSold; }
+      for (const s of plan?.sizes ?? []) { const r = row(s.size); r.shopify_stock = s.stock; r.units_sold = plan?.salesAvailable === true ? s.unitsSold : null; }
       for (const o of orders) {
         for (const l of o.lines) {
           const r = row(l.variantTitle);
@@ -745,10 +759,11 @@ const readTools: ToolDef[] = [
       return {
         structured: {
           product: { product_id: product.id, title: product.title },
-          window: { since, until, sales_available: plan?.salesAvailable ?? false },
+          window: { since, until, stock_available: plan?.ok === true && !!plan.sizes?.length, sales_available: plan?.salesAvailable === true, plan_error: plan?.error ?? null },
           sizes: Array.from(bySize.values()),
-          open_orders: orders.map(presentOrder),
-          shipments: Array.from(new Map(shipmentLines.map((l) => [l.packingList.id, l.packingList])).values()),
+          detail_scope: { totals: "all_departments", open_orders: visibleOrders.length === orders.length ? "complete" : "restricted", shipments: packingAllowed ? "complete" : "restricted" },
+          open_orders: visibleOrders.map(presentOrder),
+          shipments: packingAllowed ? Array.from(new Map(shipmentLines.map((l) => [l.packingList.id, l.packingList])).values()) : [],
           notes: "on_order/in_production/ready_in_india/in_shipment_orders/other_open_orders (custom statuses such as packed_ready_to_leave or arrived_in_au) are remaining (ordered − received) on open orders; see each order's production_status. in_packing_lists counts shipment lines not yet loaded to Shopify; it can overlap with ANY open order status, including on_production and ready. Do not sum without verified allocation.",
         },
       };

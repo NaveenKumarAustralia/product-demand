@@ -1,11 +1,11 @@
-import { internalMcpRequests } from "../mcp/internal-request.server";
+import { internalMcpRequests, internalMcpReorderPlanReads } from "../mcp/internal-request.server";
 import { authorizeThread, authorizeReplyParent } from "../mcp/portal-thread-access.server";
 import { canAccessDesignAction } from "../mcp/design-action-access.js";
 import { loadCollectionWorkbook, getCollectionWorkbookImage } from "../mcp/collection-xlsx-media.js";
 import bcrypt from "bcryptjs";
 import { publicPortalUser } from "../mcp/portal-user-public";
 import { loadPortalForCurrentUser } from "../mcp/portal-loader-gate";
-import { hasProvisionedPortalStaff, normalizePortalAuthUsers, readPortalRequestIdentity, issueLockedPortalLogin, readPortalSessionToken, revokeRegisteredPortalSession, portalSessionCookie, addLockedPortalStaffAccount, replaceLockedPortalStaffAccount, removeLockedPortalStaffAccount, isSameOriginPortalMutation, isPortalSessionKeyConfigured, parsePortalThreadQuery } from "../mcp/portal-session.server.mjs";
+import { hasProvisionedPortalStaff, normalizePortalAuthUsers, canReadPortalPage, readPortalRequestIdentity, issueLockedPortalLogin, readPortalSessionToken, revokeRegisteredPortalSession, portalSessionCookie, addLockedPortalStaffAccount, replaceLockedPortalStaffAccount, removeLockedPortalStaffAccount, isSameOriginPortalMutation, isPortalSessionKeyConfigured, parsePortalThreadQuery } from "../mcp/portal-session.server.mjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -1758,14 +1758,46 @@ async function notifyPreorderChange(params: {
   }))).catch((error) => console.warn("[preorder change alert] failed:", error));
 }
 
+async function readProductReorderPlan(form: FormData) {
+  const productId = String(form.get("productId") ?? "").trim();
+  const productTitle = String(form.get("productTitle") ?? "").trim();
+  const since = String(form.get("since") ?? "").trim();
+  const until = String(form.get("until") ?? "").trim();
+  if (!productId || !since || !until) return jsonResponse({ ok: false, error: "bad_input" });
+  const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+  if (!session?.shop) return jsonResponse({ ok: false, error: "no_session" });
+  const [variants, sales] = await Promise.all([
+    getShopifyInventoryVariants(session.shop, productId).catch(() => [] as ShopifyInventoryVariantInfo[]),
+    fetchReorderVariantSales(productId, productTitle, since, until),
+  ]);
+  // Match sold rows to sizes by normalized variant title.
+  const soldBySize = new Map<string, number>();
+  for (const r of sales ?? []) soldBySize.set(normalizeVariantSizeLabel(r.variant), (soldBySize.get(normalizeVariantSizeLabel(r.variant)) ?? 0) + (r.unitsSold || 0));
+  const sizes = variants.map((v) => ({
+    size: v.title,
+    stock: v.availableInventory ?? 0,
+    unitsSold: soldBySize.get(normalizeVariantSizeLabel(v.title)) ?? 0,
+  }));
+  return jsonResponse({ ok: true, sizes, salesAvailable: sales !== null });
+}
+
 export const action = async ({ request }: ActionFunctionArgs) => {
   try {
   const isInternal = internalMcpRequests.has(request);
-  if (!isInternal && !isSameOriginPortalMutation(request)) {
+  const reorderReader = internalMcpReorderPlanReads.get(request);
+  if (!isInternal && reorderReader === undefined && !isSameOriginPortalMutation(request)) {
     return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
   }
   const form = await request.formData();
   const intent = String(form.get("intent"));
+  if (reorderReader !== undefined) {
+    // A capability for this exact read cannot authorize another intent or any write.
+    if (intent !== "reorder_plan") return new Response("Forbidden", { status: 403 });
+    const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+    const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === reorderReader);
+    if (!actor?.admin || !canReadPortalPage(actor, "reorder")) return new Response("Forbidden", { status: 403 });
+    return readProductReorderPlan(form);
+  }
   if (isInternal) {
     if (intent === "mcp_costing_report") return Response.json(await buildCostingReport(String(form.get("from") ?? ""), String(form.get("to") ?? "")));
     if (intent === "mcp_product_prices") {
@@ -3403,28 +3435,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // sold over the lookback window (from the analytics dashboard). The client does
   // the rate / weeks-of-cover / suggested-order arithmetic so target + lead-time
   // tweaks are instant without re-fetching.
-  if (intent === "reorder_plan") {
-    const productId = String(form.get("productId") ?? "").trim();
-    const productTitle = String(form.get("productTitle") ?? "").trim();
-    const since = String(form.get("since") ?? "").trim();
-    const until = String(form.get("until") ?? "").trim();
-    if (!productId || !since || !until) return jsonResponse({ ok: false, error: "bad_input" });
-    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
-    if (!session?.shop) return jsonResponse({ ok: false, error: "no_session" });
-    const [variants, sales] = await Promise.all([
-      getShopifyInventoryVariants(session.shop, productId).catch(() => [] as ShopifyInventoryVariantInfo[]),
-      fetchReorderVariantSales(productId, productTitle, since, until),
-    ]);
-    // Match sold rows to sizes by normalized variant title.
-    const soldBySize = new Map<string, number>();
-    for (const r of sales ?? []) soldBySize.set(normalizeVariantSizeLabel(r.variant), (soldBySize.get(normalizeVariantSizeLabel(r.variant)) ?? 0) + (r.unitsSold || 0));
-    const sizes = variants.map((v) => ({
-      size: v.title,
-      stock: v.availableInventory ?? 0,
-      unitsSold: soldBySize.get(normalizeVariantSizeLabel(v.title)) ?? 0,
-    }));
-    return jsonResponse({ ok: true, sizes, salesAvailable: sales !== null });
-  }
+  if (intent === "reorder_plan") return readProductReorderPlan(form);
 
   // All-products overview: every active Shopify product ranked by weeks-of-cover
   // (most urgent first), paginated. Stock comes from a cached full-catalogue

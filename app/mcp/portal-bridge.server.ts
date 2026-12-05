@@ -11,7 +11,7 @@
  */
 import prisma from "../db.server";
 import { costingRangeError } from "./costing-range.js";
-import { internalMcpRequests, internalMcpFabricReads } from "./internal-request.server";
+import { internalMcpRequests, internalMcpFabricReads, internalMcpReorderPlanReads } from "./internal-request.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
 import { PORTAL_USER_COOKIE } from "../preorder/preorder-portal-auth.server";
 import { action as portalAction } from "../routes/portal._index";
@@ -78,6 +78,18 @@ export async function callPortalIntent(intent: string, fields: Record<string, st
     return null;
   }
   return result ?? null;
+}
+
+/** Read a per-product reorder plan as the authenticated connection owner, without creating a service user or forging a browser session. */
+export async function readReorderPlan(fields: { productId: string; productTitle: string; since: string; until: string }, portalUserId: string): Promise<unknown> {
+  const form = new FormData();
+  form.set("intent", "reorder_plan");
+  for (const [key, value] of Object.entries(fields)) form.set(key, value);
+  const request = new Request("http://portal.internal/portal", { method: "POST", body: form });
+  internalMcpReorderPlanReads.set(request, portalUserId);
+  const response = await portalAction({ request, params: {}, context: {} } as Parameters<typeof portalAction>[0]);
+  if (!(response instanceof Response) || !response.ok) throw new Error("Reorder plan unavailable for current permissions or portal request failed");
+  return response.json();
 }
 
 /** Read the fabric planner (same data the portal's fabric picker uses). */
