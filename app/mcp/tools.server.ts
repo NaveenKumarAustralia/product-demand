@@ -15,11 +15,12 @@
  * call from creating a second order.
  */
 import { randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { costingRangeError } from "./costing-range.js";
 import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
-import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind } from "./portal-session.server.mjs";
+import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind, filterPortalSupplierCountGroups } from "./portal-session.server.mjs";
 import { listCollectionTasks } from "./collection-task-read.js";
 import { authorizeThread } from "./portal-thread-access.server";
 import { readAllCollectionTasks } from "../collection-tasks.server";
@@ -301,7 +302,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_staff_messages",
     title: "Search portal staff messages and replies",
-    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; Fabric row messages require current Fabric page access. Collection spreadsheet row messages require an exact collection ID, row key and note field and current access to that cell; other searches omit collection row messages. Broader searches omit inaccessible rows. One message may have multiple recipient copies. Use next_before_id to continue.",
+    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; Fabric row messages require current Fabric page access. Collection spreadsheet row messages require an exact collection ID, row key and note field and current access to that cell; other searches omit collection row messages. Supplier order and sample messages are filtered by the actual parent department before pagination; narrow very large searches. Broader searches omit inaccessible rows. One message may have multiple recipient copies. Use next_before_id to continue.",
     inputSchema: { type: "object", properties: {
       recipient_id: { type: "string", maxLength: 200 },
       title: { type: "string", maxLength: 200 },
@@ -356,8 +357,7 @@ const readTools: ToolDef[] = [
       if (entityType && excludedEntities.includes(entityType)) {
         throw new ToolInputError(entityType === "fabric_row" ? "Fabric messages require current Fabric page access" : "Collection Hub messages require an active Super Admin");
       }
-      return tx.portalMessage.findMany({
-        where: {
+      const where: Prisma.PortalMessageWhereInput = {
           ...(recipientId ? { userId: recipientId } : {}),
           ...(title ? { productTitle: { contains: title, mode: "insensitive" as const } } : {}),
           ...(entityType ? { entityType } : excludedEntities.length ? { entityType: { notIn: excludedEntities } } : {}),
@@ -367,15 +367,42 @@ const readTools: ToolDef[] = [
           ...(search ? { body: { contains: search, mode: "insensitive" as const } } : {}),
           ...(args.unread_only === true ? { readAt: null } : {}),
           ...(beforeId !== undefined ? { id: { lt: beforeId } } : {}),
-        },
-        orderBy: { id: "desc" },
-        take: limit + 1,
-        select: {
+      };
+      const select = {
           id: true, userId: true, userName: true, fromName: true,
           productTitle: true, entityType: true, orderId: true, entityKey: true,
           field: true, parentMessageId: true, body: true, readAt: true, createdAt: true, editedAt: true,
-        },
+      } as const;
+      const read = (filter: Prisma.PortalMessageWhereInput) => tx.portalMessage.findMany({
+        where: filter, orderBy: { id: "desc" }, take: limit + 1, select,
       });
+      // The same numeric parent ID can be a SupplierOrder or a SampleIteration.
+      // Match the actual parent and field, not merely the ID or caller's filter.
+      // Keep broad title/recipient searches available without reading restricted bodies.
+      const combined = entityType === "supplier_order" ? [] : await read({ AND: [where, { entityType: { not: "supplier_order" } }] });
+      if ((!entityType || entityType === "supplier_order") &&
+          ["restock", "jj-restock", "samples"].some(page => canReadPortalPage(actor, page))) {
+        const supplierWhere: Prisma.PortalMessageWhereInput = { AND: [where, {
+          entityType: "supplier_order", entityKey: null,
+          field: { in: ["notes", "factory_notes", "sample_notes"] },
+        }] };
+        // Bound the pre-pagination metadata and parameter counts. Never silently
+        // truncate the authorization set: the caller can narrow a large lookup.
+        const groups = await tx.portalMessage.groupBy({
+          by: ["orderId", "entityKey", "field"], where: supplierWhere,
+          orderBy: [{ orderId: "asc" }, { entityKey: "asc" }, { field: "asc" }],
+          take: 5001,
+        });
+        if (groups.length > 5000) throw new ToolInputError("Message search is too broad; narrow by title, order, field or recipient");
+        const allowed = await filterPortalSupplierCountGroups(tx, actor, groups) as typeof groups;
+        for (let i = 0; i < allowed.length; i += 200) {
+          const cells = allowed.slice(i, i + 200).map(g => ({ orderId: g.orderId, entityKey: null, field: g.field }));
+          combined.push(...await read({ AND: [supplierWhere, { OR: cells }] }));
+        }
+      }
+      // Each disjoint partition yields its top limit+1; the combined top
+      // limit+1 is therefore exact, including across department boundaries.
+      return combined.sort((a, b) => b.id - a.id).slice(0, limit + 1);
       }, { isolationLevel: "RepeatableRead" });
       const messages = rows.slice(0, limit);
       return { structured: {

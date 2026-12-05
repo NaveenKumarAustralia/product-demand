@@ -1148,8 +1148,37 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       else assert.ok(!JSON.stringify(payload).includes("CI count fixture"),key);
     };
     const grantCount = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:loginUsers.map(u=>u.id==="ci-admin"?{...u,pageAccess}:u)}});
+    // MCP reads use the same parent/field policy, even on broad searches,
+    // and paginate authorized records rather than dropping rows after a limit.
+    const checkSupplierMessageScope = async (indexes) => {
+      const expected = indexes.map(i => createdCountMessages[i].id).sort((a,b)=>b-a);
+      const exactArgs = {entity_type:"supplier_order",search:"CI count fixture"};
+      const list = await call("list_staff_messages",exactArgs,bearer);
+      assert.equal(list.isError,false);
+      assert.deepEqual(list.structuredContent.messages.map(m=>m.id),expected);
+      const broad = await call("list_staff_messages",{search:"CI count fixture",recipient_id:"ci-admin"},bearer);
+      assert.equal(broad.isError,false);
+      assert.deepEqual(broad.structuredContent.messages.filter(m=>m.entityType==="supplier_order").map(m=>m.id),expected);
+      for (const i of [0,1,5,6,7]) {
+        const f=countFixtures[i];
+        const exact=await call("list_staff_messages",{...exactArgs,order_id:f.orderId,field:f.field,...(f.entityKey?{entity_key:f.entityKey}:{})},bearer);
+        assert.equal(exact.isError,false);
+        assert.deepEqual(exact.structuredContent.messages.map(m=>m.id),indexes.includes(i)?[createdCountMessages[i].id]:[]);
+      }
+      let cursor, seen=[];
+      for(let page=0;page<=expected.length;page++){
+        const result=await call("list_staff_messages",{...exactArgs,limit:1,...(cursor?{before_id:cursor}:{})},bearer);
+        assert.equal(result.isError,false);
+        seen.push(...result.structuredContent.messages.map(m=>m.id));
+        cursor=result.structuredContent.next_before_id;
+        if(cursor===null)break;
+      }
+      assert.equal(cursor,null);
+      assert.deepEqual(seen,expected);
+    };
     try {
       await grantCount({restock:true});
+      await checkSupplierMessageScope([0]);
       await expectDrawer(ordinaryThread,200);
       await expectDrawer(jjThread,403);
       await expectDrawer(sampleThread,403);
@@ -1163,6 +1192,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal((await countRequest("entityType=supplier_order&entityId=bad",portalCookie)).status,400);
       assert.equal((await countRequest("entityType=collection_row&entityId="+countCollection.id,portalCookie)).status,403);
       await grantCount({"jj-restock":true});
+      await checkSupplierMessageScope([1]);
       await expectDrawer(jjThread,200);
       await expectDrawer(ordinaryThread,403);
       const jjResult = (await (await countRequest("entityType=supplier_order",portalCookie)).json()).counts;
@@ -1171,6 +1201,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.ok(!jjResult.some(c=>c.key.endsWith(":sample_notes")));
       assert.ok(!ordinaryResult.some(c=>c.key.endsWith(":sample_notes")));
       await grantCount({samples:true});
+      await checkSupplierMessageScope([5]);
       await expectDrawer(sampleThread,200);
       await expectDrawer(ordinaryThread,403);
       await expectDrawer("supplier_order:"+sampleCountParent.id+":invalid-cell:sample_notes",403);
@@ -1178,7 +1209,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(sampleResult.status,200);
       assert.deepEqual((await sampleResult.json()).counts,[{key:"supplier_order:"+sampleCountParent.id+"::sample_notes",total:1,unread:1}]);
       assert.equal((await countRequest("entityType=fabric_row",portalCookie)).status,403);
+      await grantCount({restock:true,"jj-restock":true,samples:true});
+      await checkSupplierMessageScope([0,1,5]);
       await grantCount({fabric:true});
+      await checkSupplierMessageScope([]);
+      console.log("Supplier MCP HTTP: ordinary/JJ/sample parent isolation, broad search, pagination and current grants verified");
       const fabricResult = await countRequest("entityType=fabric_row",portalCookie);
       await expectDrawer(fabricThread,200);
       await expectDrawer("fabric_row:0:ci-count-missing-fabric:notes",403);
