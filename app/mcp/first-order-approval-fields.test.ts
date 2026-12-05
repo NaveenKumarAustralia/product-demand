@@ -1,0 +1,16 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { firstOrderApprovalFields } from "./first-order-approval-fields.js";
+const fixture = ()=>{const expected={id:12,supplier:"Karma East",productId:"gid://shopify/Product/9",productTitle:"Fixture",field:"factory_notes",note:null};return {kind:"first_order_staff_message",status:"pending",before:{...expected},payload:{expected,message:"Please check fabric",recipients:[{id:"staff",name:"Staff One"}],postedText:"@StaffOne Please check fabric — sent by ChatGPT for Koku"}};};
+test("exact pending preview exposes all posted fields",()=>{const change=(c=>c)(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),true);});
+test("different or completed change kinds cannot be approved",()=>{const change=(c=>({...c,kind:"add_note"}))(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("already completed preview cannot be approved",()=>{const change=(c=>({...c,status:"done"}))(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("unknown hidden payload field rejected",()=>{const change=(c=>{c.payload.extra=true;return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("changed order identity rejected",()=>{const change=(c=>{c.payload.expected.productTitle="Other";return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("existing note cannot be approved as first message",()=>{const change=(c=>{c.before.note=c.payload.expected.note="Existing";return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("invalid field rejected",()=>{const change=(c=>{c.before.field=c.payload.expected.field="supplierNotes";return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("changed posted text rejected",()=>{const change=(c=>{c.payload.postedText+=" @Other";return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("duplicate recipient rejected",()=>{const change=(c=>{c.payload.recipients.push(c.payload.recipients[0]);return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("service user recipient rejected",()=>{const change=(c=>{c.payload.recipients[0].id="mcp-chatgpt";return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("bidirectional controls rejected",()=>{const change=(c=>{c.payload.message+="\u202e";return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
+test("different before snapshot keys rejected",()=>{const change=(c=>{c.before.hidden=true;return c})(fixture());assert.equal(Boolean(firstOrderApprovalFields(change)),false);});
