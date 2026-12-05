@@ -1203,6 +1203,78 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         assert.ok((await call("list_pending_changes",{},bearer)).structuredContent.pending.every(p=>!scopedPreviewIds.includes(p.change_id)));
         assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),beforeCounts);
         console.log("Supplier/collection MCP reply preview: exact parent grants, invalid cells and revoked summary access verified");
+        // Exercise the actual human consent route, transactional execution and
+        // completed replay for each scoped entity on this disposable database.
+        const scopedGrants = [{restock:true},{"jj-restock":true},{samples:true},{collections:true}];
+        try {
+          process.env.MCP_PUBLIC_URL=humanOrigin;
+          process.env.MCP_HUMAN_APPROVAL_SECRET=randomBytes(32).toString("base64url");
+          for (const [index,changeId] of scopedPreviewIds.entries()) {
+            const args={change_id:changeId};
+            const humanScoped=(form,headers={})=>handle(new Request(humanOrigin+"/mcp-human-approval?change_id="+encodeURIComponent(changeId),{
+              method:"POST",headers:{"content-type":"application/x-www-form-urlencoded",origin:humanOrigin,
+                "x-forwarded-for":"192.0.2."+(60+index),...headers},body:new URLSearchParams(form)
+            }));
+            const consent=()=>db.mcpHumanApproval.findUnique({where:{changeId}});
+            const review=async()=>{
+              const response=await humanScoped({decision:"review",...credentials});
+              assert.equal(response.status,200);
+              const html=await response.text();
+              assert.match(html,/CI scoped MCP reply/);
+              const nonce=html.match(/name="nonce" value="([A-Za-z0-9_-]{43})"/)?.[1];
+              assert.ok(nonce);
+              return {nonce,cookie:response.headers.get("set-cookie").split(";")[0]};
+            };
+            const approve=({nonce,cookie})=>humanScoped({decision:"approve",...credentials,nonce},{cookie});
+            const original=await db.mcpPendingChange.findUniqueOrThrow({where:{id:changeId}});
+            const baseline=await db.portalMessage.findMany({orderBy:{id:"asc"}});
+            await grantCount({fabric:true});
+            const deniedReview=await humanScoped({decision:"review",...credentials});
+            assert.equal(deniedReview.status,403);
+            assert.doesNotMatch(await deniedReview.text(),/CI scoped MCP reply|CI count fixture/);
+            await grantCount(scopedGrants[index]);
+            const staleReview=await review();
+            await grantCount({fabric:true});
+            assert.equal((await approve(staleReview)).status,403);
+            assert.equal(await consent(),null);
+            await grantCount(scopedGrants[index]);
+            assert.equal((await approve(await review())).status,200);
+            const approved=await consent();
+            assert.ok(approved && !approved.consumedAt);
+            assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),baseline);
+            await grantCount({fabric:true});
+            assert.equal((await call("confirm_change",args,bearer)).isError,true);
+            assert.deepEqual(await consent(),approved);
+            assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id:changeId}})).status,"pending");
+            assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),baseline);
+            await grantCount(scopedGrants[index]);
+            const applied=await call("confirm_change",args,bearer);
+            assert.equal(applied.structuredContent?.status,"applied");
+            assert.ok((await consent()).consumedAt);
+            const created=await db.portalMessage.findMany({where:{parentMessageId:original.before.id,body:"CI scoped MCP reply"},orderBy:{id:"asc"}});
+            assert.deepEqual(created.map(m=>m.userId).sort(),original.payload.recipients.map(r=>r.id).sort());
+            assert.ok(created.length>0 && created.every(m=>m.readAt===null && m.entityType===original.before.entityType &&
+              m.orderId===original.before.orderId && m.entityKey===original.before.entityKey && m.field===original.before.field));
+            assert.equal(await db.mcpAuditLog.count({where:{changeId,outcome:"applied",kind:"staff_reply"}}),1);
+            const after=await db.portalMessage.findMany({orderBy:{id:"asc"}});
+            await grantCount({fabric:true});
+            const deniedReplay=await call("confirm_change",args,bearer);
+            assert.equal(deniedReplay.isError,true);
+            assert.doesNotMatch(JSON.stringify(deniedReplay),/CI scoped MCP reply/);
+            await grantCount(scopedGrants[index]);
+            assert.equal((await call("confirm_change",args,bearer)).structuredContent.status,"already_applied");
+            assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),after);
+            await db.portalMessage.deleteMany({where:{id:{in:created.map(m=>m.id)}}});
+            assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),baseline);
+          }
+          console.log("Supplier/collection MCP reply consent: four department grants, revoked review/approval/execution/replay and exactly-once delivery verified");
+        } finally {
+          if(oldPublicUrl===undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL=oldPublicUrl;
+          if(oldApprovalSecret===undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET=oldApprovalSecret;
+          await db.portalMessage.deleteMany({where:{parentMessageId:{in:createdCountMessages.map(m=>m.id)},body:"CI scoped MCP reply"}});
+          await db.mcpHumanApproval.deleteMany({where:{changeId:{in:scopedPreviewIds}}});
+          await db.mcpAuditLog.deleteMany({where:{changeId:{in:scopedPreviewIds}}});
+        }
       } finally {
         await db.mcpPendingChange.deleteMany({where:{id:{in:scopedPreviewIds}}});
       }
