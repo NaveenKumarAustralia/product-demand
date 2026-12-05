@@ -1110,6 +1110,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const ordinaryOrder = await db.supplierOrder.create({data:{shop:"ci-test",supplier:"Karma East",productId:"ci-count-ordinary",productTitle:"CI ordinary"}});
     const jjOrder = await db.supplierOrder.create({data:{shop:"ci-test",supplier:" JJ ",productId:"ci-count-jj",productTitle:"CI JJ"}});
     const countCollection = await db.collection.create({data:{name:"CI count collection",kind:"collection",rows:[{__rowKey:"ci-count-row",notes:"CI note"}]}});
+    const jjCountCollection = await db.collection.create({data:{name:"CI count JJ new products",kind:"jj-new",rows:[{__rowKey:"ci-count-jj-row",notes:"CI note"}]}});
     const sampleCountParent = await db.sampleIteration.findFirstOrThrow({where:{sampleId:sample.id},select:{id:true}});
     const countFixtures = [
       {orderId:ordinaryOrder.id,entityType:"supplier_order",field:"notes",entityKey:null},
@@ -1123,7 +1124,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       {orderId:0,entityType:"fabric_row",field:"notes",entityKey:"ci-other-fabric"},
       {orderId:0,entityType:"fabric_row",field:"notes",entityKey:"ci-count-missing-fabric"},
       {orderId:0,entityType:"fabric_row",field:"costPrice",entityKey:"ci-other-fabric"},
-      {orderId:1,entityType:"fabric_row",field:"notes",entityKey:"ci-other-fabric"}
+      {orderId:1,entityType:"fabric_row",field:"notes",entityKey:"ci-other-fabric"},
+      {orderId:jjCountCollection.id,entityType:"collection_row",field:"notes",entityKey:"ci-count-jj-row"}
     ];
     const createdCountMessages = [];
     for (const f of countFixtures) {
@@ -1181,9 +1183,9 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       // Only disposable previews are staged; no notification or approval is sent.
       const scopedPreviewIds = [];
       try {
-        for (const [grant,allowed] of [[{restock:true},0],[{"jj-restock":true},1],[{samples:true},5],[{collections:true},2]]) {
+        for (const [grant,allowed] of [[{restock:true},0],[{"jj-restock":true},1],[{samples:true},5],[{collections:true},2],[{"jj-new-products":true},12]]) {
           await grantCount(grant);
-          for (const i of [0,1,2,3,4,5,6,7]) {
+          for (const i of [0,1,2,3,4,5,6,7,12]) {
             const input = {parent_message_id:createdCountMessages[i].id,message:"CI scoped MCP reply"};
             const beforePending = await db.mcpPendingChange.count();
             const result = await call("preview_staff_thread_reply",input,bearer);
@@ -1205,7 +1207,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         console.log("Supplier/collection MCP reply preview: exact parent grants, invalid cells and revoked summary access verified");
         // Exercise the actual human consent route, transactional execution and
         // completed replay for each scoped entity on this disposable database.
-        const scopedGrants = [{restock:true},{"jj-restock":true},{samples:true},{collections:true}];
+        const scopedGrants = [{restock:true},{"jj-restock":true},{samples:true},{collections:true},{"jj-new-products":true}];
+        assert.equal(scopedPreviewIds.length,scopedGrants.length);
         try {
           process.env.MCP_PUBLIC_URL=humanOrigin;
           process.env.MCP_HUMAN_APPROVAL_SECRET=randomBytes(32).toString("base64url");
@@ -1232,6 +1235,12 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
             const deniedReview=await humanScoped({decision:"review",...credentials});
             assert.equal(deniedReview.status,403);
             assert.doesNotMatch(await deniedReview.text(),/CI scoped MCP reply|CI count fixture/);
+            // A grant for the other collection kind is not a substitute for the actual parent grant.
+            if (index === 3 || index === 4) {
+              await grantCount(index === 3 ? {"jj-new-products":true} : {collections:true});
+              assert.equal((await humanScoped({decision:"review",...credentials})).status,403);
+              assert.ok((await call("list_pending_changes",{},bearer)).structuredContent.pending.every(p=>p.change_id!==changeId));
+            }
             await grantCount(scopedGrants[index]);
             const staleReview=await review();
             await grantCount({fabric:true});
@@ -1267,7 +1276,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
             await db.portalMessage.deleteMany({where:{id:{in:created.map(m=>m.id)}}});
             assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),baseline);
           }
-          console.log("Supplier/collection MCP reply consent: four department grants, revoked review/approval/execution/replay and exactly-once delivery verified");
+          console.log("Supplier/collection MCP reply consent: five department grants including JJ New Products, revoked review/approval/execution/replay and exactly-once delivery verified");
         } finally {
           if(oldPublicUrl===undefined) delete process.env.MCP_PUBLIC_URL; else process.env.MCP_PUBLIC_URL=oldPublicUrl;
           if(oldApprovalSecret===undefined) delete process.env.MCP_HUMAN_APPROVAL_SECRET; else process.env.MCP_HUMAN_APPROVAL_SECRET=oldApprovalSecret;
@@ -1458,7 +1467,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:loginUsers}});
       await db.portalMessage.deleteMany({where:{id:{in:createdCountMessages.map(m=>m.id)}}});
-      await db.collection.delete({where:{id:countCollection.id}});
+      await db.collection.deleteMany({where:{id:{in:[countCollection.id,jjCountCollection.id]}}});
       await db.supplierOrder.deleteMany({where:{id:{in:[ordinaryOrder.id,jjOrder.id]}}});
     }
     // The reorder picker and fabric pending report expose different page data.
