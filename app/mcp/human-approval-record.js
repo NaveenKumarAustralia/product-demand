@@ -1,5 +1,5 @@
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
-import { normalizePortalAuthUsers, canReadPortalPage } from "./portal-session.server.mjs";
+import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind, canReadPortalSupplierOrderParent, canReadPortalSampleNoteParent } from "./portal-session.server.mjs";
 
 // Candidate human approval route uses this helper; not deployed to production.
 // The caller MUST separately authenticate and reauthenticate the human,
@@ -26,6 +26,36 @@ export function staffReplyScopeAllowed(users, portalUserId, entityType) {
     return !!actor?.admin && canReadPortalPage(actor, "fabric");
   }
   return !COLLECTION_HUB_TYPES.has(entityType) || matches[0].role === "superadmin";
+}
+
+// Supplier and collection-row reply authority follows the actual current cell,
+// not only its entity type. The stored snapshot is not a permission grant.
+export async function staffReplyCellAllowed(tx, users, portalUserId, snapshot) {
+  if (!snapshot || !staffReplyScopeAllowed(users, portalUserId, snapshot.entityType)) return false;
+  if (!["supplier_order", "collection_row"].includes(snapshot.entityType)) return true;
+  if (!Number.isSafeInteger(snapshot.id) || snapshot.id <= 0) return false;
+  const parent = await tx.portalMessage.findUnique({ where: { id: snapshot.id },
+    select: { entityType: true, orderId: true, entityKey: true, field: true } });
+  if (!parent || ["entityType", "orderId", "entityKey", "field"].some(key => parent[key] !== snapshot[key])) return false;
+  const actor = normalizePortalAuthUsers(users).find(u => u.id === portalUserId);
+  if (!actor?.admin) return false;
+  const {entityType, orderId, entityKey, field} = parent;
+  if (entityType === "supplier_order") {
+    if (entityKey !== null) return false;
+    return field === "sample_notes"
+      ? canReadPortalSampleNoteParent(tx, actor, orderId, entityType, field, entityKey)
+      : canReadPortalSupplierOrderParent(tx, actor, orderId, field);
+  }
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !entityKey ||
+      !["factoryNotes", "notes", "loadingNotes"].includes(field) ||
+      (!canReadPortalPage(actor, "collections") && !canReadPortalPage(actor, "jj-new-products"))) return false;
+  const sheet = await tx.collection.findUnique({where:{id:orderId},select:{kind:true,rows:true}});
+  return !!sheet && canReadPortalCollectionKind(actor,sheet.kind) &&
+    Array.isArray(sheet.rows) && sheet.rows.filter(row => row && typeof row === "object" && !Array.isArray(row) && row.__rowKey === entityKey).length === 1;
+}
+
+export async function storedReplyCellAllowed(tx, users, portalUserId, change) {
+  return change.kind !== "staff_reply" || await staffReplyCellAllowed(tx, users, portalUserId, change.before);
 }
 
 export function approvalAuthorityMatches(users, tokens, change, portalUserId, now) {
@@ -71,6 +101,7 @@ export async function mayReviewStoredApproval(db, id, authenticatedPortalUserId,
         await tx.mcpHumanApproval.findUnique({ where: { changeId: id } })) return false;
     const authority = await lockApprovalAuthority(tx, change.grantId);
     if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, authenticatedPortalUserId, authority.now)) return false;
+    if (!await storedReplyCellAllowed(tx, authority.users, authenticatedPortalUserId, change)) return false;
     return authority.now >= change.createdAt && authority.now < change.expiresAt &&
       approvalPreviewDigest(change) === expectedDigest;
   }, { maxWait: 10000, timeout: 20000 });
@@ -88,6 +119,7 @@ export async function recordStoredApproval(db, id, authenticatedPortalUserId, re
     if (await tx.mcpHumanApproval.findUnique({ where: { changeId: id } })) return false;
     const authority = await lockApprovalAuthority(tx, change.grantId);
     if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, authenticatedPortalUserId, authority.now)) return false;
+    if (!await storedReplyCellAllowed(tx, authority.users, authenticatedPortalUserId, change)) return false;
     const { now } = authority;
     let digest;
     try { digest = approvalPreviewDigest(change); } catch { return false; }

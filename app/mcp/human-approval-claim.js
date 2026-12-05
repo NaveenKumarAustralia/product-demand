@@ -1,5 +1,5 @@
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
-import { approvalAuthorityMatches, lockApprovalAuthority } from "./human-approval-record.js";
+import { approvalAuthorityMatches, lockApprovalAuthority, storedReplyCellAllowed } from "./human-approval-record.js";
 
 // Development prototype only. No runtime caller or human approval route.
 // The future caller MUST supply the authenticated bearer token's database ID
@@ -39,6 +39,7 @@ export async function claimStoredApprovalInTransaction(tx, id, principal, expect
         !Number.isSafeInteger(principal.tokenId) || principal.tokenId < 1 || typeof principal.clientId !== "string") return false;
     const authority = await lockApprovalAuthority(tx, change.grantId);
     if (!authority || !approvalAuthorityMatches(authority.users, authority.tokens, change, principal.portalUserId, authority.now)) return false;
+    if (!await storedReplyCellAllowed(tx, authority.users, principal.portalUserId, change)) return false;
     const { now, tokens } = authority;
     const current = tokens.find(t => t.rotatedAt === null);
     if (!current || current.id !== principal.tokenId || current.clientId !== principal.clientId ||

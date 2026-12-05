@@ -1177,6 +1177,35 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.deepEqual(seen,expected);
     };
     try {
+      // Preview and stored summary must follow actual current supplier/collection cell.
+      // Only disposable previews are staged; no notification or approval is sent.
+      const scopedPreviewIds = [];
+      try {
+        for (const [grant,allowed] of [[{restock:true},0],[{"jj-restock":true},1],[{samples:true},5],[{collections:true},2]]) {
+          await grantCount(grant);
+          for (const i of [0,1,2,3,4,5,6,7]) {
+            const input = {parent_message_id:createdCountMessages[i].id,message:"CI scoped MCP reply"};
+            const beforePending = await db.mcpPendingChange.count();
+            const result = await call("preview_staff_thread_reply",input,bearer);
+            if (i !== allowed) {
+              assert.equal(result.isError,true);
+              assert.doesNotMatch(JSON.stringify(result),/CI count fixture/);
+              assert.equal(await db.mcpPendingChange.count(),beforePending);
+            } else {
+              assert.equal(result.isError,false);
+              const id = result.structuredContent.change_id;
+              scopedPreviewIds.push(id);
+              assert.ok((await call("list_pending_changes",{},bearer)).structuredContent.pending.some(p=>p.change_id===id));
+            }
+          }
+        }
+        await grantCount({fabric:true});
+        assert.ok((await call("list_pending_changes",{},bearer)).structuredContent.pending.every(p=>!scopedPreviewIds.includes(p.change_id)));
+        assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),beforeCounts);
+        console.log("Supplier/collection MCP reply preview: exact parent grants, invalid cells and revoked summary access verified");
+      } finally {
+        await db.mcpPendingChange.deleteMany({where:{id:{in:scopedPreviewIds}}});
+      }
       await grantCount({restock:true});
       await checkSupplierMessageScope([0]);
       await expectDrawer(ordinaryThread,200);

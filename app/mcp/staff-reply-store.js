@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { resolveHistoricalReplyAuthor, isActiveReplyRecipient } from "./reply-recipient-safety.js";
 import { claimStoredApprovalInTransaction } from "./human-approval-claim.js";
-import { staffReplyScopeAllowed } from "./human-approval-record.js";
+import { staffReplyCellAllowed } from "./human-approval-record.js";
 
 const STAFF_KEY = "supplier-portal-users-v1";
 const SENDER = "mcp-chatgpt";
@@ -60,8 +60,8 @@ export async function previewApprovedReply(db,parentMessageId,body,normalizeUser
 export async function previewAuthorizedReply(db,parentMessageId,body,normalizeUsers,taggedUsers,portalUserId) {
   return db.$transaction(async tx => {
     const setting = await tx.portalSetting.findUnique({where:{key:STAFF_KEY},select:{value:true}});
-    const parent = await tx.portalMessage.findUnique({where:{id:parentMessageId},select:{entityType:true}});
-    if (!parent || !staffReplyScopeAllowed(setting?.value,portalUserId,parent.entityType)) {
+    const parent = await tx.portalMessage.findUnique({where:{id:parentMessageId},select:{id:true,entityType:true,orderId:true,entityKey:true,field:true}});
+    if (!parent || !await staffReplyCellAllowed(tx,setting?.value,portalUserId,parent)) {
       throw new Error("Staff reply unavailable for the current account or message");
     }
     return planReply(tx,parentMessageId,body,normalizeUsers,taggedUsers);
