@@ -452,14 +452,18 @@ const readTools: ToolDef[] = [
   {
     name: "list_samples",
     title: "List product samples",
-    description: "Search samples by name and read their latest recorded iteration, including size, fabric, status and factory cost.",
+    description: "Search samples by name and read their latest recorded iteration, including size, fabric, status and factory cost. Requires current Samples page permission.",
     inputSchema: { type: "object", properties: { search: { type: "string", maxLength: 200 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const search = str(args.search, "search", { max: 200 });
       const limit = int(args.limit, "limit", { min: 1, max: 50 }) ?? 20;
-      const samples = await prisma.sample.findMany({
+      const samples = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "samples")) throw new ToolInputError("Sample access requires current Samples page permission");
+        return tx.sample.findMany({
         where: search ? { name: { contains: search, mode: "insensitive" } } : {},
         orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
         take: limit + 1,
@@ -471,7 +475,8 @@ const readTools: ToolDef[] = [
             select: { id: true, version: true, name: true, fabricType: true, sampleSize: true, buttonType: true, factoryCost: true, status: true },
           },
         },
-      });
+        });
+      }, { isolationLevel: "RepeatableRead" });
       return { structured: { samples: samples.slice(0, limit), truncated: samples.length > limit } };
     },
   },
@@ -499,15 +504,20 @@ const readTools: ToolDef[] = [
   {
     name: "get_sample_detail",
     title: "Read sample iteration history",
-    description: "Read a specific sample and its paginated iteration history by ID from list_samples. Excludes images and staff tag data; notes limited to 2000 characters. Offset pages reflect current records, not a frozen snapshot.",
+    description: "Read a specific sample and its paginated iteration history by ID from list_samples. Requires current Samples page permission. Excludes images and staff tag data; notes limited to 2000 characters. Offset pages reflect current records, not a frozen snapshot.",
     inputSchema: { type: "object", properties: { sample_id: { type: "integer", minimum: 1, maximum: 2147483647 }, offset: { type: "integer", minimum: 0, maximum: 10000 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, required: ["sample_id"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const id = int(args.sample_id, "sample_id", { required: true, min: 1, max: 2147483647 })!;
       const offset = int(args.offset, "offset", { min: 0, max: 10000 }) ?? 0;
       const limit = int(args.limit, "limit", { min: 1, max: 50 }) ?? 20;
-      const detail = await getSampleDetail(prisma, id, offset, limit);
+      const detail = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "samples")) throw new ToolInputError("Sample access requires current Samples page permission");
+        return getSampleDetail(tx, id, offset, limit);
+      }, { isolationLevel: "RepeatableRead" });
       if (!detail) throw new ToolInputError("Sample not found");
       return { structured: detail };
     },

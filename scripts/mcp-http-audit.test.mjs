@@ -335,6 +335,21 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.doesNotMatch(JSON.stringify(detail),/CI-PRIVATE-|taggedUsers|thumbnail|"images"|"fields"/);
       return detail.structuredContent;
     };
+    const setSampleGrant = pageAccess => db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,pageAccess}:u)}});
+    const denySampleRead = async () => {
+      for (const [name,args] of [["list_samples",{search:"CI detail sample"}],["get_sample_detail",{sample_id:fixtureSample.id}],["get_sample_detail",{sample_id:2147483647}]]) {
+        const denied = await call(name,args,designBearer);
+        assert.equal(denied.isError,true,name);
+        assert.deepEqual(denied.structuredContent,{error:"Sample access requires current Samples page permission"});
+      }
+    };
+    await denySampleRead();
+    await setSampleGrant({restock:true});
+    await denySampleRead();
+    await setSampleGrant({samples:true});
+    const sampleList = await checkRead("list_samples",{search:"CI detail sample",limit:1});
+    assert.equal(sampleList.samples[0].id,fixtureSample.id);
+    assert.equal(sampleList.samples[0].iterations[0].version,2);
     const firstSample=await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1});
     assert.equal(firstSample.sample.id,fixtureSample.id);
     assert.equal(firstSample.iterations[0].version,2);
@@ -343,6 +358,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     const secondSample=await checkRead("get_sample_detail",{sample_id:fixtureSample.id,offset:1,limit:1});
     assert.equal(secondSample.iterations[0].version,1);
     assert.equal(secondSample.next_offset,null);
+    await setSampleGrant({});
+    await denySampleRead();
     // Ordinary admins must not access the Super Admin-only Vision Board, even with a read grant.
     const checkVisionDenied = async () => {
       for (const [version,board] of [[1,boardV1],[2,boardV2]]) {
@@ -370,6 +387,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.equal(second.items[0].name,version===1?"Second":"Second v2");
       if(version===2) assert.equal(second.items[0].notes,"y".repeat(2000)+" [truncated]");
     }
+    assert.equal((await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1})).sample.id,fixtureSample.id);
+    assert.equal((await checkRead("list_samples",{search:"CI detail sample"})).samples[0].id,fixtureSample.id);
     assert.equal((await call("get_sample_detail",{sample_id:2147483647},designBearer)).isError,true);
     assert.equal((await call("get_vision_board_detail",{board_id:2147483647,version:2},designBearer)).isError,true);
     await db.portalSetting.update({where:{key:userKey},data:{value:users}});
@@ -404,8 +423,12 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       await db.activityLog.delete({where:{id:activityFixture.id}});
       await db.mcpAuditLog.delete({where:{id:auditFixture.id}});
     }
+    await denySampleRead();
+    await setSampleGrant({samples:true});
     assert.equal((await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1})).sample.id,fixtureSample.id);
+    await db.portalSetting.update({where:{key:userKey},data:{value:users}});
     assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
+    console.log("Sample MCP list and detail: current page grant, Super Admin, revocation, pagination and preservation verified");
     // The two collection spreadsheet pages share a table, but not permissions.
     const collectionSheets = [];
     const collectionRowMessages = [];
