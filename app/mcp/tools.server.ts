@@ -29,6 +29,7 @@ import { approvalPageConfig } from "./human-approval-page.js";
 import { previewAuthorizedReply, executeApprovedReply } from "./staff-reply-store.js";
 import { staffReplyScopeAllowed, staffReplyCellAllowed } from "./human-approval-record.js";
 import { selectProductForLookup } from "./product-identity.js";
+import { readStrictPublicSearch } from "./strict-shopify-public-search.js";
 import { orderNoteNotificationError } from "./order-note-notification-guard.js";
 import prisma from "../db.server";
 import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
@@ -595,13 +596,35 @@ const readTools: ToolDef[] = [
   {
     name: "search_products",
     title: "Search products",
-    description: "Searches Karma East's Shopify products by title or SKU. Returns product ids, sizes and variant SKUs.",
+    description: "Searches Karma East's Shopify product index by title or SKU with current Reorder Planner permission. Returns product IDs, sizes and variant SKUs; no matches do not establish absence. Broad searches must be narrowed. Not an order identity check.",
     inputSchema: { type: "object", properties: { query: { type: "string", minLength: 2 } }, required: ["query"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
-      const products = await searchProducts(str(args.query, "query", { required: true, max: 200 })!);
-      return { structured: { products: products.slice(0, 25).map((p) => ({ product_id: p.id, title: p.title, sizes: p.sizes, skus: p.variants.map((v) => v.sku).filter(Boolean) })) } };
+    handler: async (args, ctx) => {
+      const query = str(args.query, "query", { required: true, max: 200 })!;
+      const authorize = async () => {
+        const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "reorder")) throw new ToolInputError("Product search requires current Reorder Planner permission");
+      };
+      await authorize();
+      // Do not silently choose an online or one of multiple installed shops.
+      const sessions = await prisma.session.findMany({ where: { isOnline: false, accessToken: { not: "" } }, select: { shop: true, accessToken: true }, take: 2 });
+      const session = sessions.length === 1 ? sessions[0] : null;
+      if (!session || !/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/i.test(session.shop)) throw new ToolInputError("Shopify search unavailable: a unique offline shop session is required");
+      const deadline = Date.now() + 25000;
+      const graphql = async (document: string, variables: Record<string, unknown>) => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("Shopify search deadline exceeded");
+        const response = await fetch("https://" + session.shop + "/admin/api/2025-10/graphql.json", {
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(Math.min(15000, remaining)),
+          headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": session.accessToken },
+          body: JSON.stringify({ query: document, variables }),
+        });
+        if (!response.ok) throw new Error("Shopify search request failed");
+        return response.json();
+      };
+      return { structured: await readStrictPublicSearch({ query, authorize, graphql }) };
     },
   },
   {

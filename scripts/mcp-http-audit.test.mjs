@@ -201,6 +201,33 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.equal((await call("list_staff_users", {}, read.access_token)).isError, false);
     // Read-only sample / design details, using actual disposable Prisma records.
     const designBearer = read.access_token;
+    // The public search read must enforce current page grants and must not
+    // create a service user or contact a shop when no offline session exists.
+    const searchSnapshot = async () => ({
+      settings: await db.portalSetting.findMany({orderBy:{key:"asc"}}),
+      sessions: await db.session.count(),
+      pending: await db.mcpPendingChange.count(),
+      messages: await db.portalMessage.count()
+    });
+    const searchArgs = {query:"Synthetic Dress"};
+    const searchDenied = async () => {
+      const before = await searchSnapshot();
+      const result = await call("search_products",searchArgs,designBearer);
+      assert.equal(result.isError,true);
+      assert.equal(result.structuredContent.error,"Product search requires current Reorder Planner permission");
+      assert.deepEqual(await searchSnapshot(),before);
+    };
+    await searchDenied();
+    await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,pageAccess:{reorder:true}}:u)}});
+    assert.equal(await db.session.count(),0);
+    const beforeSearch = await searchSnapshot();
+    const noShop = await call("search_products",searchArgs,designBearer);
+    assert.equal(noShop.isError,true);
+    assert.match(noShop.structuredContent.error,/unique offline shop session/);
+    assert.deepEqual(await searchSnapshot(),beforeSearch);
+    await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+    await searchDenied();
+
     // Product prices: exercise the actual read-only MCP route with synthetic costing data.
     // Before a saved fabric snapshot exists, the read must fail rather than initialize storage.
     const pricingFabricKey = "production-portal-fabric-manual-sheets-v1";
