@@ -19,7 +19,7 @@ import { costingRangeError } from "./costing-range.js";
 import { claimPendingChange } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
-import { normalizePortalAuthUsers, canReadPortalPage } from "./portal-session.server.mjs";
+import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind } from "./portal-session.server.mjs";
 import { listCollectionTasks } from "./collection-task-read.js";
 import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
@@ -809,28 +809,45 @@ const readTools: ToolDef[] = [
   {
     name: "list_new_collections",
     title: "New collections",
-    description: "New-collection planning sheets in the portal (names, size of each sheet, last update). Use get_new_collection for the rows.",
+    description: "New-collection planning sheets visible under your current Collections or JJ New Products page permissions (names, row counts, last update). Use get_new_collection for rows.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async () => {
-      const rows = await prisma.$queryRaw<Array<{ id: number; name: string; kind: string; rows: number; updatedAt: Date }>>`
-        SELECT "id", "name", "kind", COALESCE(jsonb_array_length("rows"), 0)::int AS "rows", "updatedAt" FROM "Collection" ORDER BY "sortOrder" ASC, "updatedAt" DESC LIMIT 200`;
+    handler: async (_args, ctx) => {
+      const rows = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        const ordinary = canReadPortalCollectionKind(actor, "collection");
+        const jj = canReadPortalCollectionKind(actor, "jj-new");
+        if (!actor?.admin || (!ordinary && !jj)) throw new ToolInputError("Collection access requires current Collections or JJ New Products page permission");
+        // Filter by the parent kind BEFORE the limit, not by an untrusted page argument.
+        return tx.$queryRaw<Array<{ id: number; name: string; kind: string; rows: number; updatedAt: Date }>>`
+          SELECT "id", "name", "kind", COALESCE(jsonb_array_length("rows"), 0)::int AS "rows", "updatedAt"
+          FROM "Collection" WHERE ("kind" = 'collection' AND ${ordinary}) OR ("kind" = 'jj-new' AND ${jj})
+          ORDER BY "sortOrder" ASC, "updatedAt" DESC LIMIT 200`;
+      }, { isolationLevel: "RepeatableRead" });
       return { structured: { collections: rows.map((r) => ({ collection_id: r.id, name: r.name, kind: r.kind, rows: r.rows, updated_at: r.updatedAt.toISOString() })) } };
     },
   },
   {
     name: "get_new_collection",
     title: "Get new collection",
-    description: "Columns and rows of one new-collection sheet (images removed, long cells shortened).",
+    description: "Columns and rows of one visible new-collection sheet (images removed, long cells shortened). Requires permission for the sheet's actual parent kind.",
     inputSchema: { type: "object", properties: { collection_id: { type: "integer" }, max_rows: { type: "integer", minimum: 1, maximum: 500, default: 200 } }, required: ["collection_id"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const id = int(args.collection_id, "collection_id", { required: true, min: 1 })!;
-      const c = await prisma.collection.findUnique({ where: { id }, select: { id: true, name: true, kind: true, columns: true, rows: true, updatedAt: true } });
-      if (!c) throw new ToolInputError(`Collection ${id} not found`);
       const max = int(args.max_rows, "max_rows", { min: 1, max: 500 }) ?? 200;
+      const c = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        const kinds = ["collection", "jj-new"].filter(kind => canReadPortalCollectionKind(actor, kind));
+        if (!actor?.admin || !kinds.length) throw new ToolInputError("Collection access requires current Collections or JJ New Products page permission");
+        // A restricted ID and a nonexistent ID produce the same response.
+        return tx.collection.findFirst({ where: { id, kind: { in: kinds } }, select: { id: true, name: true, kind: true, columns: true, rows: true, updatedAt: true } });
+      }, { isolationLevel: "RepeatableRead" });
+      if (!c) throw new ToolInputError("Collection not found or inaccessible");
       const rows = Array.isArray(c.rows) ? c.rows : [];
       return { structured: compactForModel({ ...c, total_rows: rows.length, rows: rows.slice(0, max) }) };
     },

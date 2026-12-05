@@ -406,6 +406,60 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     }
     assert.equal((await checkRead("get_sample_detail",{sample_id:fixtureSample.id,limit:1})).sample.id,fixtureSample.id);
     assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
+    // The two collection spreadsheet pages share a table, but not permissions.
+    const sheets = [];
+    try {
+      for (const kind of ["collection","jj-new","unknown-ci-kind"]) {
+        sheets.push(await db.collection.create({data:{name:"Synthetic "+kind,kind,columns:[{key:"notes"}],rows:[{notes:"Synthetic "+kind+" row"},{notes:"Second row"}]}}));
+      }
+      const setSheetGrant = (pageAccess,role="admin") => db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role,pageAccess}:u)}});
+      const deniedWithoutGrant = async () => {
+        for (const [name,args] of [["list_new_collections",{}],["get_new_collection",{collection_id:sheets[0].id}]]) {
+          const denied=await call(name,args,designBearer);
+          assert.equal(denied.isError,true);
+          assert.deepEqual(denied.structuredContent,{error:"Collection access requires current Collections or JJ New Products page permission"});
+        }
+      };
+      const checkSheetKinds = async (allowedKinds) => {
+        const listing=await call("list_new_collections",{},designBearer);
+        assert.equal(listing.isError,false);
+        const entries=listing.structuredContent.collections;
+        assert.ok(entries.every(c=>allowedKinds.includes(c.kind)));
+        const missing=await call("get_new_collection",{collection_id:2147483647},designBearer);
+        assert.equal(missing.isError,true);
+        for (const sheet of sheets) {
+          const detail=await call("get_new_collection",{collection_id:sheet.id,max_rows:1},designBearer);
+          if (allowedKinds.includes(sheet.kind)) {
+            assert.ok(entries.some(c=>c.collection_id===sheet.id && c.rows===2));
+            assert.equal(detail.isError,false);
+            assert.equal(detail.structuredContent.id,sheet.id);
+            assert.equal(detail.structuredContent.total_rows,2);
+            assert.deepEqual(detail.structuredContent.rows,[{notes:"Synthetic "+sheet.kind+" row"}]);
+          } else {
+            assert.ok(!entries.some(c=>c.collection_id===sheet.id));
+            assert.equal(detail.isError,true);
+            assert.deepEqual(detail.structuredContent,missing.structuredContent);
+          }
+        }
+      };
+      await setSheetGrant({fabric:true});
+      await deniedWithoutGrant();
+      await setSheetGrant({collections:true});
+      await checkSheetKinds(["collection"]);
+      await setSheetGrant({"jj-new-products":true});
+      await checkSheetKinds(["jj-new"]);
+      await setSheetGrant({collections:true,"jj-new-products":true});
+      await checkSheetKinds(["collection","jj-new"]);
+      await setSheetGrant({},"superadmin");
+      await checkSheetKinds(["collection","jj-new"]);
+      await setSheetGrant({});
+      await deniedWithoutGrant();
+      for (const sheet of sheets) assert.deepEqual(await db.collection.findUniqueOrThrow({where:{id:sheet.id}}),sheet);
+      console.log("Collection sheet MCP HTTP: kind isolation, current grants, hidden IDs and unchanged fixtures verified");
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      for (const sheet of sheets) await db.collection.delete({where:{id:sheet.id}});
+    }
     // Actual built MCP collection checklist reader, using synthetic scoped tasks and unread note.
     const taskKey = "collections-tasks-v1";
     const taskArgs = {scope_type:"group",scope_id:"ci-group"};
