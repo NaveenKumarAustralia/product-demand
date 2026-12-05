@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { projectMcpReorderOverview } from "./reorder-overview-projection.js";
+import { projectMcpReorderOverview } from "./reorder-overview-projection.ts";
 const fixture = (salesAvailable = true, totalSold = 3) => ({
   ok: true, salesAvailable, page: 1, products: [{
     id: "fixture", sizes: [{ size: "M", stock: 2, unitsSold: 0 }, { size: "L", stock: 0, unitsSold: 0 }],
