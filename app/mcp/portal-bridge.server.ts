@@ -11,7 +11,7 @@
  */
 import prisma from "../db.server";
 import { costingRangeError } from "./costing-range.js";
-import { internalMcpRequests, internalMcpFabricReads, internalMcpReorderPlanReads } from "./internal-request.server";
+import { internalMcpRequests, internalMcpFabricReads, internalMcpReorderPlanReads, internalMcpReorderOverviewReads } from "./internal-request.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
 import { PORTAL_USER_COOKIE } from "../preorder/preorder-portal-auth.server";
 import { action as portalAction } from "../routes/portal._index";
@@ -89,6 +89,18 @@ export async function readReorderPlan(fields: { productId: string; productTitle:
   internalMcpReorderPlanReads.set(request, portalUserId);
   const response = await portalAction({ request, params: {}, context: {} } as Parameters<typeof portalAction>[0]);
   if (!(response instanceof Response) || !response.ok) throw new Error("Reorder plan unavailable for current permissions or portal request failed");
+  return response.json();
+}
+
+/** Read the catalog overview as the current OAuth connection owner. Only these fields can be forwarded. */
+export async function readReorderOverview(fields: { since: string; until: string; q: string; type: string; tag: string; hideSale: string; page: number }, portalUserId: string): Promise<unknown> {
+  const form = new FormData();
+  for (const key of ["since", "until", "q", "type", "tag", "hideSale", "page"] as const) form.set(key, String(fields[key]));
+  form.set("intent", "reorder_overview");
+  const request = new Request("http://portal.internal/portal", { method: "POST", body: form });
+  internalMcpReorderOverviewReads.set(request, portalUserId);
+  const response = await portalAction({ request, params: {}, context: {} } as Parameters<typeof portalAction>[0]);
+  if (!(response instanceof Response) || !response.ok) throw new Error("Reorder overview unavailable for current permissions or portal request failed");
   return response.json();
 }
 

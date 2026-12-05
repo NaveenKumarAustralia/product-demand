@@ -1345,6 +1345,9 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         for(const [grant,expected,packing,permitted] of viewCases){
           await grantCount(grant);
           const before=await viewSnapshot();
+          const catalog=await call("reorder_planner_overview",{since:"2026-01-01",until:"2026-01-02"},bearer);
+          assert.equal(!!catalog.isError,!permitted);
+          if(permitted) assert.deepEqual(catalog.structuredContent,{ok:false,error:"no_session"});
           const result=await call("get_product_production_view",viewArgs,bearer);
           assert.equal(!!result.isError,!permitted);
           if(permitted){
@@ -1368,10 +1371,10 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
           assert.deepEqual(await viewSnapshot(),before);
         }
         // External callers cannot create the in-process read marker with headers or a legacy cookie.
-        for (const headers of [{}, {cookie:"supplier_portal_user=ci-admin; portal_user_id=ci-admin", "x-portal-user-id":"ci-admin", authorization:"Bearer "+bearer}]) {
+        for (const intent of ["reorder_plan","reorder_overview"]) for (const headers of [{}, {cookie:"supplier_portal_user=ci-admin; portal_user_id=ci-admin", "x-portal-user-id":"ci-admin", authorization:"Bearer "+bearer}]) {
           const spoof = await handle(new Request(origin + "/portal", {
             method:"POST", headers:{"content-type":"application/x-www-form-urlencoded", origin, host:new URL(origin).host, ...headers},
-            body:new URLSearchParams({intent:"reorder_plan",productId:viewProductId,since:"2026-01-01",until:"2026-01-02"})
+            body:new URLSearchParams({intent,productId:viewProductId,since:"2026-01-01",until:"2026-01-02"})
           }));
           assert.equal(spoof.status,401,"external request cannot forge internal principal");
           assert.ok(!(await spoof.text()).includes("no_session"),"unauthorized request cannot reach the reorder read");

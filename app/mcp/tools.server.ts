@@ -34,7 +34,7 @@ import prisma from "../db.server";
 import { normalizePortalMessageUsers, taggedUsersFromText, PORTAL_USERS_KEY } from "../portal-messages.server";
 import type { McpPrincipal } from "./oauth-core";
 import { portalUserDirectory } from "./oauth-store.server";
-import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric, readReorderPlan } from "./portal-bridge.server";
+import { appendFabricOrderFromMcp, readFabricOrderSheets, readFabricOrderSheetSnapshot, callPortalIntent, readCostingReport, readProductPrices, ensureMcpPortalUser, MCP_PORTAL_USER_ID, MCP_PORTAL_USER_NAME, readFabric, readReorderPlan, readReorderOverview } from "./portal-bridge.server";
 import {
   appendNote,
   compactForModel,
@@ -772,7 +772,7 @@ const readTools: ToolDef[] = [
   {
     name: "reorder_planner_overview",
     title: "Reorder Planner overview",
-    description: "The portal's Reorder Planner: every active product ranked by weeks of stock cover (most urgent first), with stock, units sold and what's already on order. 50 products per page.",
+    description: "Reorder Planner catalog overview with aggregate reported sales and stock cover, 50 products per page. Requires current Reorder Planner permission. Size sales are not loaded; call get_product_production_view before recommending quantities. Catalog stock completeness and aggregate sales accuracy are not independently verified. On-order quantities are ordered quantities, not necessarily remaining; individual entries are permission-scoped.",
     inputSchema: {
       type: "object",
       properties: {
@@ -788,8 +788,8 @@ const readTools: ToolDef[] = [
     },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
-      const res = await callPortalIntent("reorder_overview", {
+    handler: async (args, ctx) => {
+      const res = await readReorderOverview({
         since: dateArg(args.since, "since", isoDaysAgo(90)),
         until: dateArg(args.until, "until", today()),
         q: str(args.search, "search", { max: 200 }) ?? "",
@@ -797,7 +797,7 @@ const readTools: ToolDef[] = [
         tag: str(args.tag, "tag") ?? "",
         hideSale: args.hide_sale === false ? "" : "1",
         page: int(args.page, "page", { min: 1 }) ?? 1,
-      });
+      }, ctx.principal.portalUserId);
       return { structured: compactForModel(res) };
     },
   },

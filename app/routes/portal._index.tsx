@@ -1,4 +1,5 @@
-import { internalMcpRequests, internalMcpReorderPlanReads } from "../mcp/internal-request.server";
+import { internalMcpRequests, internalMcpReorderPlanReads, internalMcpReorderOverviewReads } from "../mcp/internal-request.server";
+import { projectMcpReorderOverview } from "../mcp/reorder-overview-projection.js";
 import { authorizeThread, authorizeReplyParent } from "../mcp/portal-thread-access.server";
 import { canAccessDesignAction } from "../mcp/design-action-access.js";
 import { loadCollectionWorkbook, getCollectionWorkbookImage } from "../mcp/collection-xlsx-media.js";
@@ -1781,15 +1782,171 @@ async function readProductReorderPlan(form: FormData) {
   return jsonResponse({ ok: true, sizes, salesAvailable: sales !== null });
 }
 
+async function currentMcpCatalogReader(id: string) {
+  const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+  const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === id);
+  return actor?.admin && canReadPortalPage(actor, "reorder") ? actor : null;
+}
+
+async function readCatalogReorderOverview(form: FormData, mcpReader?: string) {
+    const since = String(form.get("since") ?? "").trim();
+    const until = String(form.get("until") ?? "").trim();
+    const q = String(form.get("q") ?? "").trim().toLowerCase();
+    const typeFilter = String(form.get("type") ?? "").trim();
+    const tagFilter = String(form.get("tag") ?? "").trim();
+    const hideSale = String(form.get("hideSale") ?? "") === "1";
+    const pageNum = Math.max(1, parseInt(String(form.get("page") ?? "1"), 10) || 1);
+    const refresh = String(form.get("refresh") ?? "") === "1";
+    const pageSize = 50;
+    if (!since || !until) return jsonResponse({ ok: false, error: "bad_input" });
+    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+    if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
+    // Both heavy inputs are now CACHED per (shop, window): the stock snapshot and
+    // the sell-through reports (product-level sold + selling-days). So the first
+    // load warms them, and every pagination / filter tweak / repeat visit within
+    // the TTL is instant — the client does the per-row arithmetic. `refresh=1`
+    // re-pulls both. Dashboard endpoints stay a fallback inside getReorderReports.
+    const [stockProducts, reports] = await Promise.all([
+      getAllShopifyProductsWithInventory(session.shop, session.accessToken, refresh).catch(error => { if (mcpReader !== undefined) throw error; return [] as ReorderStockProduct[]; }),
+      getReorderReports(session.shop, session.accessToken, since, until, refresh),
+    ]);
+    if (mcpReader !== undefined && !stockProducts.length) return jsonResponse({ ok: false, error: "catalog_empty_or_unavailable" });
+    const soldByProduct = reports.soldByProduct;
+    const sellingDaysByProd = reports.sellingDaysByProd;
+    const sellingDaysDirect = reports.sellingDaysDirect;
+    const lookbackDays = Math.max(1, Math.round((new Date(until).getTime() - new Date(since).getTime()) / 86400000));
+    const numId = (id: string) => id.replace(/[^0-9]/g, "");
+    const enriched = stockProducts.map((p) => {
+      // Product-level sold total (per-size breakdown is loaded lazily on expand).
+      const totalSold = Math.max(0, Math.round(Number(soldByProduct?.[numId(p.id)] ?? 0)) || 0);
+      // Per-size stock is known upfront (cheap); per-size unitsSold is 0 here and
+      // is filled in on the client when the row is expanded.
+      const sizes = p.sizes.map((s) => ({ size: s.size, stock: s.stock, unitsSold: 0 }));
+      const totalStock = sizes.reduce((a, s) => a + s.stock, 0);
+      // Rate denominator = days since the product started selling (its first
+      // sale in the window), so a newly released item isn't divided by the whole
+      // window. Prefer the measured first-sale day; else fall back to the
+      // product's Shopify publish/release date; else the whole window.
+      const daysSincePublish = (() => {
+        const t = p.publishedAt ? new Date(p.publishedAt).getTime() : NaN;
+        if (!Number.isFinite(t)) return null;
+        return Math.max(1, Math.round((new Date(until).getTime() - t) / 86400000) + 1);
+      })();
+      const sellDaysRaw = sellingDaysByProd?.[numId(p.id)] ?? daysSincePublish ?? lookbackDays;
+      const effectiveDays = Math.max(1, Math.min(lookbackDays, sellDaysRaw));
+      const rate = totalSold / effectiveDays;
+      const weeksCover = rate > 0 ? totalStock / (rate * 7) : Infinity;
+      // What the rate divides by, so the user can see it: measured first sale
+      // (best), else the product's release/publish date, else the whole window.
+      const measuredFirstMs = sellingDaysDirect?.[numId(p.id)]?.firstMs ?? null;
+      let firstSoldDate: string | null;
+      let daysSource: "sold" | "release" | "window";
+      if (measuredFirstMs != null) { firstSoldDate = new Date(measuredFirstMs).toISOString(); daysSource = "sold"; }
+      else if (daysSincePublish != null && p.publishedAt) { firstSoldDate = p.publishedAt; daysSource = "release"; }
+      else { firstSoldDate = null; daysSource = "window"; }
+      return { id: p.id, title: p.title, productType: p.productType, vendor: p.vendor, imageUrl: p.imageUrl, shop: session.shop, sizes, totalStock, totalSold, effectiveDays, weeksCover, firstSoldDate, daysSource };
+    });
+    // Distinct product types across the whole catalogue (for the filter dropdown),
+    // computed before the type filter so the list stays stable.
+    const productTypes = Array.from(new Set(enriched.map((p) => p.productType).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+    // Per-product tags (for the tag filter) kept off `enriched`/the slice so the
+    // payload stays lean; filtering uses this map instead.
+    const tagsById = new Map(stockProducts.map((p) => [p.id, (p.tags ?? []).map((t) => t.trim()).filter(Boolean)]));
+    const isNoiseTag = (t: string) => { const s = t.toLowerCase(); return s === "pre-order" || s.startsWith("pre-order: ") || s.startsWith("pre-order ships "); };
+    // Distinct tags across the whole catalogue (drop pre-order plumbing tags).
+    const productTags = Array.from(new Set(Array.from(tagsById.values()).flat().filter((t) => !isNoiseTag(t)))).sort((a, b) => a.localeCompare(b));
+    let filtered = q ? enriched.filter((p) => p.title.toLowerCase().includes(q)) : enriched;
+    if (typeFilter) filtered = filtered.filter((p) => p.productType === typeFilter);
+    if (tagFilter) filtered = filtered.filter((p) => (tagsById.get(p.id) ?? []).includes(tagFilter));
+    // Hide Sale products (never reordered): product type is exactly "Sale", or any
+    // tag contains "sale". Filtered out entirely so ranking + pagination exclude them.
+    if (hideSale) {
+      const saleIds = new Set(stockProducts.filter((p) => p.productType.trim().toLowerCase() === "sale" || (p.tags ?? []).some((t) => t.toLowerCase().includes("sale"))).map((p) => p.id));
+      filtered = filtered.filter((p) => !saleIds.has(p.id));
+    }
+    // Most urgent first: finite weeks-cover ascending, no-sales products last
+    // (broken by more stock sitting = lower priority, so highest stock last).
+    filtered.sort((a, b) => {
+      const av = Number.isFinite(a.weeksCover) ? a.weeksCover : Number.POSITIVE_INFINITY;
+      const bv = Number.isFinite(b.weeksCover) ? b.weeksCover : Number.POSITIVE_INFINITY;
+      if (av !== bv) return av - bv;
+      return b.totalSold - a.totalSold;
+    });
+    const totalProducts = filtered.length;
+    const pageCount = Math.max(1, Math.ceil(totalProducts / pageSize));
+    const clampedPage = Math.min(pageNum, pageCount);
+    const sliceRaw = filtered.slice((clampedPage - 1) * pageSize, clampedPage * pageSize);
+    // Already-on-order: open supplier orders for the products on this page, so the
+    // suggestion nets out what's already coming. One query for the whole page.
+    const pageIds = sliceRaw.map((p) => p.id);
+    const openOrders = pageIds.length
+      ? await prisma.supplierOrder.findMany({
+          where: { productId: { in: pageIds }, status: "open" },
+          select: { id: true, productId: true, supplier: true, supplierStatus: true, priority: true, destination: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
+        }).catch(error => { if (mcpReader !== undefined) throw error; return [] as Array<{ id: number; productId: string | null; supplier: string | null; supplierStatus: string | null; priority: string | null; destination: string | null; lines: Array<{ variantTitle: string | null; qtyOrdered: number }> }>; })
+      : [];
+    const ordersByProduct = new Map<string, typeof openOrders>();
+    for (const o of openOrders) { if (!o.productId) continue; const arr = ordersByProduct.get(o.productId) ?? []; arr.push(o); ordersByProduct.set(o.productId, arr); }
+    const pageLabelFor = (supplier: string | null) => (supplier ?? "").trim().toLowerCase() === "jj" ? "JJ Order" : "Restock";
+    // Per-batch preorder state so the planner can show + toggle a preorder chip
+    // on each on-order row (enabled + whether the Shopify selling plan is live).
+    const preorderOrderIds = openOrders.map((o) => o.id);
+    const [preorderBatchSettings, preorderRegistry] = preorderOrderIds.length
+      ? await Promise.all([
+          prisma.preorderBatchSetting.findMany({ where: { supplierOrderId: { in: preorderOrderIds } }, select: { supplierOrderId: true, enabled: true, shipDate: true } }).catch(() => [] as Array<{ supplierOrderId: number; enabled: boolean; shipDate: Date | null }>),
+          getPreorderSellingPlanRegistryEntries(session.shop).catch(() => [] as Array<{ supplierOrderId: number }>),
+        ])
+      : [[] as Array<{ supplierOrderId: number; enabled: boolean; shipDate: Date | null }>, [] as Array<{ supplierOrderId: number }>];
+    const preorderSettingByOrder = new Map(preorderBatchSettings.map((setting) => [setting.supplierOrderId, setting]));
+    const preorderActivatedIds = new Set(preorderRegistry.map((entry) => entry.supplierOrderId));
+    const slice = sliceRaw.map((p) => {
+      const normToSize = new Map(p.sizes.map((sz) => [normalizeVariantSizeLabel(sz.size), sz.size]));
+      const entries: Array<{ orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number }> = [];
+      const bySize: Record<string, number> = {};
+      for (const o of ordersByProduct.get(p.id) ?? []) {
+        const eBySize: Record<string, number> = {};
+        let total = 0;
+        for (const ln of o.lines ?? []) {
+          const sizeLabel = normToSize.get(normalizeVariantSizeLabel(ln.variantTitle ?? ""));
+          if (!sizeLabel) continue;
+          const qc = Math.max(0, ln.qtyOrdered || 0);
+          if (qc <= 0) continue;
+          eBySize[sizeLabel] = (eBySize[sizeLabel] ?? 0) + qc;
+          bySize[sizeLabel] = (bySize[sizeLabel] ?? 0) + qc;
+          total += qc;
+        }
+        if (total > 0) entries.push({ orderId: o.id, label: pageLabelFor(o.supplier), supplierStatus: o.supplierStatus ?? null, priority: o.priority ?? null, destination: (o.destination ?? "").trim() || null, supplier: o.supplier ?? null, preorderEnabled: preorderSettingByOrder.get(o.id)?.enabled === true, preorderActivated: preorderActivatedIds.has(o.id), preorderShipDate: preorderSettingByOrder.get(o.id)?.shipDate ? preorderSettingByOrder.get(o.id)!.shipDate!.toISOString() : null, bySize: eBySize, total });
+      }
+      return {
+        ...p,
+        weeksCover: Number.isFinite(p.weeksCover) ? Math.round(p.weeksCover * 10) / 10 : null,
+        onOrder: { entries, bySize },
+      };
+    });
+    const result = { ok: true, products: slice, productTypes, productTags, page: clampedPage, pageCount, totalProducts, pageSize, lookbackDays, salesAvailable: soldByProduct !== null };
+    if (mcpReader === undefined) return jsonResponse(result);
+    const actor = await currentMcpCatalogReader(mcpReader);
+    if (!actor) return new Response("Forbidden", { status: 403 });
+    return jsonResponse(projectMcpReorderOverview(result, {
+      restock: canReadPortalPage(actor, "restock"),
+      jjRestock: canReadPortalPage(actor, "jj-restock"),
+    }));
+}
+
 export const action = async ({ request }: ActionFunctionArgs) => {
   try {
   const isInternal = internalMcpRequests.has(request);
   const reorderReader = internalMcpReorderPlanReads.get(request);
-  if (!isInternal && reorderReader === undefined && !isSameOriginPortalMutation(request)) {
+  const overviewReader = internalMcpReorderOverviewReads.get(request);
+  if (!isInternal && reorderReader === undefined && overviewReader === undefined && !isSameOriginPortalMutation(request)) {
     return new Response("Forbidden", { status: 403, headers: { "Cache-Control": "no-store" } });
   }
   const form = await request.formData();
   const intent = String(form.get("intent"));
+  if (overviewReader !== undefined) {
+    if (intent !== "reorder_overview" || !(await currentMcpCatalogReader(overviewReader))) return new Response("Forbidden", { status: 403 });
+    return readCatalogReorderOverview(form, overviewReader);
+  }
   if (reorderReader !== undefined) {
     // A capability for this exact read cannot authorize another intent or any write.
     if (intent !== "reorder_plan") return new Response("Forbidden", { status: 403 });
@@ -3441,142 +3598,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // (most urgent first), paginated. Stock comes from a cached full-catalogue
   // snapshot; sell-through from one bulk dashboard query. The client does the
   // per-row target/lead arithmetic so tweaks are instant.
-  if (intent === "reorder_overview") {
-    const since = String(form.get("since") ?? "").trim();
-    const until = String(form.get("until") ?? "").trim();
-    const q = String(form.get("q") ?? "").trim().toLowerCase();
-    const typeFilter = String(form.get("type") ?? "").trim();
-    const tagFilter = String(form.get("tag") ?? "").trim();
-    const hideSale = String(form.get("hideSale") ?? "") === "1";
-    const pageNum = Math.max(1, parseInt(String(form.get("page") ?? "1"), 10) || 1);
-    const refresh = String(form.get("refresh") ?? "") === "1";
-    const pageSize = 50;
-    if (!since || !until) return jsonResponse({ ok: false, error: "bad_input" });
-    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
-    if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
-    // Both heavy inputs are now CACHED per (shop, window): the stock snapshot and
-    // the sell-through reports (product-level sold + selling-days). So the first
-    // load warms them, and every pagination / filter tweak / repeat visit within
-    // the TTL is instant — the client does the per-row arithmetic. `refresh=1`
-    // re-pulls both. Dashboard endpoints stay a fallback inside getReorderReports.
-    const [stockProducts, reports] = await Promise.all([
-      getAllShopifyProductsWithInventory(session.shop, session.accessToken, refresh).catch(() => [] as ReorderStockProduct[]),
-      getReorderReports(session.shop, session.accessToken, since, until, refresh),
-    ]);
-    const soldByProduct = reports.soldByProduct;
-    const sellingDaysByProd = reports.sellingDaysByProd;
-    const sellingDaysDirect = reports.sellingDaysDirect;
-    const lookbackDays = Math.max(1, Math.round((new Date(until).getTime() - new Date(since).getTime()) / 86400000));
-    const numId = (id: string) => id.replace(/[^0-9]/g, "");
-    const enriched = stockProducts.map((p) => {
-      // Product-level sold total (per-size breakdown is loaded lazily on expand).
-      const totalSold = Math.max(0, Math.round(Number(soldByProduct?.[numId(p.id)] ?? 0)) || 0);
-      // Per-size stock is known upfront (cheap); per-size unitsSold is 0 here and
-      // is filled in on the client when the row is expanded.
-      const sizes = p.sizes.map((s) => ({ size: s.size, stock: s.stock, unitsSold: 0 }));
-      const totalStock = sizes.reduce((a, s) => a + s.stock, 0);
-      // Rate denominator = days since the product started selling (its first
-      // sale in the window), so a newly released item isn't divided by the whole
-      // window. Prefer the measured first-sale day; else fall back to the
-      // product's Shopify publish/release date; else the whole window.
-      const daysSincePublish = (() => {
-        const t = p.publishedAt ? new Date(p.publishedAt).getTime() : NaN;
-        if (!Number.isFinite(t)) return null;
-        return Math.max(1, Math.round((new Date(until).getTime() - t) / 86400000) + 1);
-      })();
-      const sellDaysRaw = sellingDaysByProd?.[numId(p.id)] ?? daysSincePublish ?? lookbackDays;
-      const effectiveDays = Math.max(1, Math.min(lookbackDays, sellDaysRaw));
-      const rate = totalSold / effectiveDays;
-      const weeksCover = rate > 0 ? totalStock / (rate * 7) : Infinity;
-      // What the rate divides by, so the user can see it: measured first sale
-      // (best), else the product's release/publish date, else the whole window.
-      const measuredFirstMs = sellingDaysDirect?.[numId(p.id)]?.firstMs ?? null;
-      let firstSoldDate: string | null;
-      let daysSource: "sold" | "release" | "window";
-      if (measuredFirstMs != null) { firstSoldDate = new Date(measuredFirstMs).toISOString(); daysSource = "sold"; }
-      else if (daysSincePublish != null && p.publishedAt) { firstSoldDate = p.publishedAt; daysSource = "release"; }
-      else { firstSoldDate = null; daysSource = "window"; }
-      return { id: p.id, title: p.title, productType: p.productType, vendor: p.vendor, imageUrl: p.imageUrl, shop: session.shop, sizes, totalStock, totalSold, effectiveDays, weeksCover, firstSoldDate, daysSource };
-    });
-    // Distinct product types across the whole catalogue (for the filter dropdown),
-    // computed before the type filter so the list stays stable.
-    const productTypes = Array.from(new Set(enriched.map((p) => p.productType).filter(Boolean))).sort((a, b) => a.localeCompare(b));
-    // Per-product tags (for the tag filter) kept off `enriched`/the slice so the
-    // payload stays lean; filtering uses this map instead.
-    const tagsById = new Map(stockProducts.map((p) => [p.id, (p.tags ?? []).map((t) => t.trim()).filter(Boolean)]));
-    const isNoiseTag = (t: string) => { const s = t.toLowerCase(); return s === "pre-order" || s.startsWith("pre-order: ") || s.startsWith("pre-order ships "); };
-    // Distinct tags across the whole catalogue (drop pre-order plumbing tags).
-    const productTags = Array.from(new Set(Array.from(tagsById.values()).flat().filter((t) => !isNoiseTag(t)))).sort((a, b) => a.localeCompare(b));
-    let filtered = q ? enriched.filter((p) => p.title.toLowerCase().includes(q)) : enriched;
-    if (typeFilter) filtered = filtered.filter((p) => p.productType === typeFilter);
-    if (tagFilter) filtered = filtered.filter((p) => (tagsById.get(p.id) ?? []).includes(tagFilter));
-    // Hide Sale products (never reordered): product type is exactly "Sale", or any
-    // tag contains "sale". Filtered out entirely so ranking + pagination exclude them.
-    if (hideSale) {
-      const saleIds = new Set(stockProducts.filter((p) => p.productType.trim().toLowerCase() === "sale" || (p.tags ?? []).some((t) => t.toLowerCase().includes("sale"))).map((p) => p.id));
-      filtered = filtered.filter((p) => !saleIds.has(p.id));
-    }
-    // Most urgent first: finite weeks-cover ascending, no-sales products last
-    // (broken by more stock sitting = lower priority, so highest stock last).
-    filtered.sort((a, b) => {
-      const av = Number.isFinite(a.weeksCover) ? a.weeksCover : Number.POSITIVE_INFINITY;
-      const bv = Number.isFinite(b.weeksCover) ? b.weeksCover : Number.POSITIVE_INFINITY;
-      if (av !== bv) return av - bv;
-      return b.totalSold - a.totalSold;
-    });
-    const totalProducts = filtered.length;
-    const pageCount = Math.max(1, Math.ceil(totalProducts / pageSize));
-    const clampedPage = Math.min(pageNum, pageCount);
-    const sliceRaw = filtered.slice((clampedPage - 1) * pageSize, clampedPage * pageSize);
-    // Already-on-order: open supplier orders for the products on this page, so the
-    // suggestion nets out what's already coming. One query for the whole page.
-    const pageIds = sliceRaw.map((p) => p.id);
-    const openOrders = pageIds.length
-      ? await prisma.supplierOrder.findMany({
-          where: { productId: { in: pageIds }, status: "open" },
-          select: { id: true, productId: true, supplier: true, supplierStatus: true, priority: true, destination: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
-        }).catch(() => [] as Array<{ id: number; productId: string | null; supplier: string | null; supplierStatus: string | null; priority: string | null; destination: string | null; lines: Array<{ variantTitle: string | null; qtyOrdered: number }> }>)
-      : [];
-    const ordersByProduct = new Map<string, typeof openOrders>();
-    for (const o of openOrders) { if (!o.productId) continue; const arr = ordersByProduct.get(o.productId) ?? []; arr.push(o); ordersByProduct.set(o.productId, arr); }
-    const pageLabelFor = (supplier: string | null) => (supplier ?? "").trim().toLowerCase() === "jj" ? "JJ Order" : "Restock";
-    // Per-batch preorder state so the planner can show + toggle a preorder chip
-    // on each on-order row (enabled + whether the Shopify selling plan is live).
-    const preorderOrderIds = openOrders.map((o) => o.id);
-    const [preorderBatchSettings, preorderRegistry] = preorderOrderIds.length
-      ? await Promise.all([
-          prisma.preorderBatchSetting.findMany({ where: { supplierOrderId: { in: preorderOrderIds } }, select: { supplierOrderId: true, enabled: true, shipDate: true } }).catch(() => [] as Array<{ supplierOrderId: number; enabled: boolean; shipDate: Date | null }>),
-          getPreorderSellingPlanRegistryEntries(session.shop).catch(() => [] as Array<{ supplierOrderId: number }>),
-        ])
-      : [[] as Array<{ supplierOrderId: number; enabled: boolean; shipDate: Date | null }>, [] as Array<{ supplierOrderId: number }>];
-    const preorderSettingByOrder = new Map(preorderBatchSettings.map((setting) => [setting.supplierOrderId, setting]));
-    const preorderActivatedIds = new Set(preorderRegistry.map((entry) => entry.supplierOrderId));
-    const slice = sliceRaw.map((p) => {
-      const normToSize = new Map(p.sizes.map((sz) => [normalizeVariantSizeLabel(sz.size), sz.size]));
-      const entries: Array<{ orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number }> = [];
-      const bySize: Record<string, number> = {};
-      for (const o of ordersByProduct.get(p.id) ?? []) {
-        const eBySize: Record<string, number> = {};
-        let total = 0;
-        for (const ln of o.lines ?? []) {
-          const sizeLabel = normToSize.get(normalizeVariantSizeLabel(ln.variantTitle ?? ""));
-          if (!sizeLabel) continue;
-          const qc = Math.max(0, ln.qtyOrdered || 0);
-          if (qc <= 0) continue;
-          eBySize[sizeLabel] = (eBySize[sizeLabel] ?? 0) + qc;
-          bySize[sizeLabel] = (bySize[sizeLabel] ?? 0) + qc;
-          total += qc;
-        }
-        if (total > 0) entries.push({ orderId: o.id, label: pageLabelFor(o.supplier), supplierStatus: o.supplierStatus ?? null, priority: o.priority ?? null, destination: (o.destination ?? "").trim() || null, supplier: o.supplier ?? null, preorderEnabled: preorderSettingByOrder.get(o.id)?.enabled === true, preorderActivated: preorderActivatedIds.has(o.id), preorderShipDate: preorderSettingByOrder.get(o.id)?.shipDate ? preorderSettingByOrder.get(o.id)!.shipDate!.toISOString() : null, bySize: eBySize, total });
-      }
-      return {
-        ...p,
-        weeksCover: Number.isFinite(p.weeksCover) ? Math.round(p.weeksCover * 10) / 10 : null,
-        onOrder: { entries, bySize },
-      };
-    });
-    return jsonResponse({ ok: true, products: slice, productTypes, productTags, page: clampedPage, pageCount, totalProducts, pageSize, lookbackDays, salesAvailable: soldByProduct !== null });
-  }
+  if (intent === "reorder_overview") return readCatalogReorderOverview(form);
 
   if (intent === "create_restock_order_from_portal") {
     let product: ShopifySearchProduct;
