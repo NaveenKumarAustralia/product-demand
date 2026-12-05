@@ -768,17 +768,22 @@ const readTools: ToolDef[] = [
   {
     name: "list_shipments",
     title: "List shipments",
-    description: "Packing lists (shipments from the factory): status, dates, shipping method, total pieces and whether they've been loaded into Shopify stock.",
+    description: "Packing lists (shipments from the factory): status, dates, shipping method, total pieces and whether they've been loaded into Shopify stock. Requires current Packing Lists page permission.",
     inputSchema: { type: "object", properties: { include_loaded: { type: "boolean", default: false }, limit: { type: "integer", minimum: 1, maximum: 100, default: 30 } }, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
-      const lists = await prisma.packingList.findMany({
+    handler: async (args, ctx) => {
+      const lists = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "packing")) throw new ToolInputError("Shipment access requires current Packing Lists page permission");
+        return tx.packingList.findMany({
         where: { hiddenAt: null, ...(args.include_loaded ? {} : { masterInventoryLoadedAt: null }) },
         orderBy: { createdAt: "desc" },
         take: int(args.limit, "limit", { min: 1, max: 100 }) ?? 30,
         select: { id: true, title: true, invoiceNumber: true, status: true, shipmentDate: true, expectedLeaveFactoryDate: true, shippingMethod: true, masterInventoryLoadedAt: true, notes: true, lines: { select: { qtys: true } } },
-      });
+        });
+      }, { isolationLevel: "RepeatableRead" });
       return {
         structured: {
           shipments: lists.map((l) => ({
@@ -796,19 +801,24 @@ const readTools: ToolDef[] = [
   {
     name: "get_shipment",
     title: "Get shipment",
-    description: "One packing list in detail: every product line with per-size quantities, box, price in rupees and weight.",
+    description: "One packing list in detail: every product line with per-size quantities, box, price in rupees and weight. Requires current Packing Lists page permission.",
     inputSchema: { type: "object", properties: { shipment_id: { type: "integer" } }, required: ["shipment_id"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const id = int(args.shipment_id, "shipment_id", { required: true, min: 1 })!;
-      const list = await prisma.packingList.findUnique({
+      const list = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "packing")) throw new ToolInputError("Shipment access requires current Packing Lists page permission");
+        return tx.packingList.findUnique({
         where: { id },
         select: {
           id: true, title: true, invoiceNumber: true, status: true, shipmentDate: true, shippingMethod: true, masterInventoryLoadedAt: true, lockedFxRate: true, notes: true,
           lines: { orderBy: { sortOrder: "asc" }, select: { boxNumber: true, productId: true, productTitle: true, sku: true, qtys: true, shopifyLoadedQtys: true, priceRupees: true, weight: true, notes: true } },
         },
-      });
+        });
+      }, { isolationLevel: "RepeatableRead" });
       if (!list) throw new ToolInputError(`Shipment ${id} not found`);
       return { structured: compactForModel(list) };
     },

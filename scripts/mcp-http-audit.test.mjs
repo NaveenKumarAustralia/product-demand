@@ -295,6 +295,41 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         assert.deepEqual(result.missing.map(row=>[row.title,row.pieces]),[["CI unknown",1]]);
         assert.deepEqual(await aislingReport(),result,"Aisling GET and MCP must agree");
         assert.deepEqual({ ...await pricingSnapshot(), shipment: await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}}) },beforeReport);
+        // Packing list read permissions use current page grants, not grant-time role.
+        const setPackingGrant = (pageAccess, role="admin") => db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role,pageAccess}:u)}});
+        const denyShipmentReads = async () => {
+          for (const [name,args] of [["list_shipments",{}],["get_shipment",{shipment_id:shipment.id}],["get_shipment",{shipment_id:2147483647}]]) {
+            const result = await call(name,args,designBearer);
+            assert.equal(result.isError,true,name);
+            assert.deepEqual(result.structuredContent,{error:"Shipment access requires current Packing Lists page permission"});
+          }
+        };
+        const allowShipmentReads = async () => {
+          const before = {...await pricingSnapshot(), shipment:await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}})};
+          const listing = await call("list_shipments",{},designBearer);
+          assert.equal(listing.isError,false);
+          const item = listing.structuredContent.shipments.find(s=>s.shipment_id===shipment.id);
+          assert.equal(item.pieces,8);
+          const detail = await call("get_shipment",{shipment_id:shipment.id},designBearer);
+          assert.equal(detail.isError,false);
+          assert.equal(detail.structuredContent.id,shipment.id);
+          assert.equal(detail.structuredContent.lines.length,4);
+          assert.deepEqual({...await pricingSnapshot(),shipment:await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}})},before);
+        };
+        try {
+          await denyShipmentReads();
+          await setPackingGrant({restock:true});
+          await denyShipmentReads();
+          await setPackingGrant({packing:true});
+          await allowShipmentReads();
+          await setPackingGrant({});
+          await denyShipmentReads();
+          await setPackingGrant({},"superadmin");
+          await allowShipmentReads();
+        } finally {
+          await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+        }
+        console.log("Shipment MCP list and detail: current Packing Lists grant, Super Admin, revocation and preservation verified");
       } finally {
         await db.packingList.delete({where:{id:shipment.id}});
       }
