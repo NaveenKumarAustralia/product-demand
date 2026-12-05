@@ -847,15 +847,27 @@ const readTools: ToolDef[] = [
   {
     name: "costing_report",
     title: "Costing report",
-    description: "For shipments dated between from and to (YYYY-MM-DD; maximum 366 inclusive days): pieces, sales to Karma East (₹) and Aisling's variable cost (fabric + 5% wastage + stitching + zip/buttons + lining/trim), worked out with the same formula as the packing list page, plus the products whose cost can't be worked out and why.",
+    description: "For shipments dated between from and to (YYYY-MM-DD; maximum 366 inclusive days): pieces, sales to Karma East (₹) and Aisling's variable cost (fabric + 5% wastage + stitching + zip/buttons + lining/trim), worked out with the same formula as the packing list page, plus the products whose cost can't be worked out and why. Requires a current active Super Admin.",
     inputSchema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
+      const requireFinancialAccess = async () => {
+        const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || actor.active !== true || actor.role !== "superadmin") {
+          throw new ToolInputError("Costing report access requires an active Super Admin");
+        }
+      };
+      // Financial aggregates include factory variable costs, not only shipment prices.
+      await requireFinancialAccess();
       const error = costingRangeError(args.from, args.to);
       if (error) throw new ToolInputError(error);
       const from = String(args.from), to = String(args.to);
-      return { structured: await readCostingReport(from, to) as Record<string, unknown> };
+      const report = await readCostingReport(from, to) as Record<string, unknown>;
+      // The bridge performs separate reads; check the current role before disclosure.
+      await requireFinancialAccess();
+      return { structured: report };
     },
   },
   {

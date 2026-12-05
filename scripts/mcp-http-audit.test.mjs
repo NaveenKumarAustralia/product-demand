@@ -244,12 +244,29 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         else process.env.AISLING_API_KEY = oldKey;
       }
     };
+    const denyCosting = async () => {
+      const before = await pricingSnapshot();
+      const denied = await call("costing_report",reportRange,read.access_token);
+      assert.equal(denied.isError,true);
+      assert.deepEqual(denied.structuredContent,{error:"Costing report access requires an active Super Admin"});
+      assert.deepEqual(await pricingSnapshot(),before);
+    };
+    await denyCosting(); // Packing Lists access is not financial reporting access.
+    await setPriceGrant({restock:true});
+    await denyCosting();
+    await setPriceGrant({});
+    await denyCosting();
+    await setPriceGrant({},"superadmin");
+    const beforeMissingReport = await pricingSnapshot();
     const missingSnapshotReport = await call("costing_report",reportRange,read.access_token);
     assert.equal(missingSnapshotReport.isError,false);
     assert.equal(missingSnapshotReport.structuredContent.ok,true);
     assert.equal(missingSnapshotReport.structuredContent.pieces,0);
     assert.deepEqual(await aislingReport(),missingSnapshotReport.structuredContent);
-    assert.deepEqual(await pricingSnapshot(),beforeMissingPrice,"costing reads must not initialize fabric storage");
+    assert.deepEqual(await pricingSnapshot(),beforeMissingReport,"costing reads must not initialize fabric storage");
+    await setPriceGrant({packing:true});
+    await denyCosting(); // Same bearer after Super Admin role removal.
+
     await db.portalSetting.create({data:{key:pricingInfoKey,value:{
       categories:[{id:"ci-category",name:"CI category",styles:[
         {id:"ci-dress",name:"CI Dress",averageMeters:1,stitchingCost:50},
@@ -297,6 +314,8 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         ]}
       }});
       try {
+        await denyCosting();
+        await setPriceGrant({},"superadmin");
         const beforeReport = { ...await pricingSnapshot(), shipment: await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}}) };
         const report = await call("costing_report",reportRange,read.access_token);
         assert.equal(report.isError,false);
@@ -314,6 +333,11 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
         assert.deepEqual(result.missing.map(row=>[row.title,row.pieces]),[["CI unknown",1]]);
         assert.deepEqual(await aislingReport(),result,"Aisling GET and MCP must agree");
         assert.deepEqual({ ...await pricingSnapshot(), shipment: await db.packingList.findUnique({where:{id:shipment.id},include:{lines:true}}) },beforeReport);
+        await setPriceGrant({packing:true});
+        await denyCosting();
+        assert.deepEqual(await aislingReport(),result,"Independent Aisling API remains unchanged after portal grant removal");
+        await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+        console.log("Costing report reads: Super Admin, same-token role removal, Aisling API parity and preservation verified");
         // Packing list read permissions use current page grants, not grant-time role.
         const setPackingGrant = (pageAccess, role="admin") => db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role,pageAccess}:u)}});
         const denyShipmentReads = async () => {
