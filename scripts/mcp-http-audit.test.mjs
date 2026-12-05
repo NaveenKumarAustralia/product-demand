@@ -1237,6 +1237,41 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.deepEqual(seen,expected);
     };
     try {
+      // Direct order list and detail must follow the actual supplier department.
+      const orderSnapshot = await db.supplierOrder.findMany({orderBy:{id:"asc"},include:{lines:true}});
+      const queueSnapshot = await db.mcpPendingChange.findMany({orderBy:{id:"asc"}});
+      try {
+        for (const [grant, allowed] of [[{},[]],[{samples:true},[]],[{restock:true},[ordinaryOrder.id]],[{"jj-restock":true},[jjOrder.id]],[{restock:true,"jj-restock":true},[ordinaryOrder.id,jjOrder.id]],[{},[]]]) {
+          await grantCount(grant);
+          const result = await call("list_production_orders",{product:"CI ",include_closed:true},bearer);
+          if (!allowed.length) assert.equal(result.isError,true);
+          else {
+            assert.equal(result.isError,false);
+            const fixtureIds=[ordinaryOrder.id,jjOrder.id];
+            assert.deepEqual(result.structuredContent.orders.filter(o=>fixtureIds.includes(o.order_id)).map(o=>o.order_id).sort((a,b)=>a-b),[...allowed].sort((a,b)=>a-b));
+            for(const order of [ordinaryOrder,jjOrder]){
+              const exact=await call("list_production_orders",{product_id:order.productId,include_closed:true,limit:1},bearer);
+              assert.equal(exact.structuredContent.total_matching,allowed.includes(order.id)?1:0);
+              assert.equal(exact.structuredContent.returned,allowed.includes(order.id)?1:0);
+              if(allowed.includes(order.id))assert.equal(exact.structuredContent.orders[0].order_id,order.id);
+            }
+            const jjOnly=await call("list_production_orders",{supplier:" JJ ",product_id:jjOrder.productId,include_closed:true},bearer);
+            assert.equal(jjOnly.structuredContent.total_matching,allowed.includes(jjOrder.id)?1:0);
+          }
+          for (const id of [ordinaryOrder.id,jjOrder.id,2147483647]) {
+            const detail=await call("get_production_order",{order_id:id},bearer);
+            assert.equal(!!detail.isError,!allowed.includes(id));
+            if(allowed.includes(id)) assert.equal(detail.structuredContent.order_id,id);
+            else assert.deepEqual(detail.structuredContent,{error:"Production order unavailable for current Restock permissions"});
+          }
+        }
+        assert.deepEqual(await db.supplierOrder.findMany({orderBy:{id:"asc"},include:{lines:true}}),orderSnapshot);
+        assert.deepEqual(await db.portalMessage.findMany({orderBy:{id:"asc"}}),beforeCounts);
+        assert.deepEqual(await db.mcpPendingChange.findMany({orderBy:{id:"asc"}}),queueSnapshot);
+        console.log("Direct production order reads: current department, exact supplier, scoped counts, revocation and preservation verified");
+      } finally {
+        await grantCount({});
+      }
       // Preview and stored summary must follow actual current supplier/collection cell.
       // Only disposable previews are staged; no notification or approval is sent.
       const scopedPreviewIds = [];

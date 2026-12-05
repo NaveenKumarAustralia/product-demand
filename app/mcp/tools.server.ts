@@ -607,7 +607,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_production_orders",
     title: "List production orders",
-    description: "Lists production / restock orders in the portal with their production status, sizes and quantities. Filter by product title text, status, supplier or destination. Status 'ready' means ready stock at the factory in India; 'in_shipment' means on the way.",
+    description: "Lists production / restock orders in the portal with their production status, sizes and quantities. Filter by product title text, status, supplier or destination. Status 'ready' means ready stock at the factory in India; 'in_shipment' means on the way. Results and counts include only orders in currently permitted Restock departments; not a complete cross-department reorder total.",
     inputSchema: {
       type: "object",
       properties: {
@@ -623,7 +623,7 @@ const readTools: ToolDef[] = [
     },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const statuses = Array.isArray(args.statuses) ? args.statuses.map(String) : undefined;
       const product = str(args.product, "product", { max: 200 });
       const where = {
@@ -635,10 +635,22 @@ const readTools: ToolDef[] = [
         ...(args.destination ? { destination: String(args.destination) } : {}),
       };
       const limit = int(args.limit, "limit", { min: 1, max: 200 }) ?? 50;
-      const [orders, total] = await Promise.all([
-        prisma.supplierOrder.findMany({ where, select: orderSelect, orderBy: { createdAt: "desc" }, take: limit }),
-        prisma.supplierOrder.count({ where }),
-      ]);
+      const [orders, total] = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        const ordinary = !!actor?.admin && canReadPortalPage(actor, "restock");
+        const jj = !!actor?.admin && canReadPortalPage(actor, "jj-restock");
+        if (!ordinary && !jj) throw new ToolInputError("Production order access requires current Restock or JJ Restock page permission");
+        // Match the existing thread policy (trim + lowercase) before counting or limiting.
+        const suppliers = ordinary && jj ? null : await tx.supplierOrder.findMany({ distinct: ["supplier"], select: { supplier: true } });
+        const scopedWhere = suppliers === null ? where : {
+          AND: [where, { supplier: { in: suppliers.filter(s => typeof s.supplier === "string" && (s.supplier.trim().toLowerCase() === "jj" ? jj : ordinary)).map(s => s.supplier) } }],
+        };
+        return Promise.all([
+          tx.supplierOrder.findMany({ where: scopedWhere, select: orderSelect, orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: limit }),
+          tx.supplierOrder.count({ where: scopedWhere }),
+        ]);
+      }, { isolationLevel: "RepeatableRead" });
       return { structured: { total_matching: total, returned: orders.length, orders: orders.map(presentOrder) } };
     },
   },
@@ -649,16 +661,25 @@ const readTools: ToolDef[] = [
     inputSchema: { type: "object", properties: { order_id: { type: "integer" } }, required: ["order_id"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
       const id = int(args.order_id, "order_id", { required: true, min: 1 })!;
-      const order = await loadOrder(id);
-      if (!order) throw new ToolInputError(`Order ${id} not found`);
-      const [cut, packing, activity, preorder] = await Promise.all([
-        prisma.productionCutRecord.findUnique({ where: { supplierOrderId: id } }),
-        order.packingListId ? prisma.packingList.findUnique({ where: { id: order.packingListId }, select: { id: true, title: true, status: true, shipmentDate: true, shippingMethod: true } }) : null,
-        prisma.activityLog.findMany({ where: { entityId: String(id), entity: "Restock Order" }, orderBy: { createdAt: "desc" }, take: 20 }),
-        prisma.preorderBatchSetting.findUnique({ where: { supplierOrderId: id }, select: { enabled: true } }).catch(() => null),
-      ]);
+      const { order, cut, packing, activity, preorder } = await prisma.$transaction(async tx => {
+        const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        const denied = () => new ToolInputError("Production order unavailable for current Restock permissions");
+        if (!actor?.admin || (!canReadPortalPage(actor, "restock") && !canReadPortalPage(actor, "jj-restock"))) throw denied();
+        const parent = await tx.supplierOrder.findUnique({ where: { id }, select: { supplier: true } });
+        if (!parent || typeof parent.supplier !== "string" || !canReadPortalPage(actor, parent.supplier.trim().toLowerCase() === "jj" ? "jj-restock" : "restock")) throw denied();
+        const order = await tx.supplierOrder.findUnique({ where: { id }, select: orderSelect });
+        if (!order) throw denied();
+        const [cut, packing, activity, preorder] = await Promise.all([
+          tx.productionCutRecord.findUnique({ where: { supplierOrderId: id } }),
+          order.packingListId ? tx.packingList.findUnique({ where: { id: order.packingListId }, select: { id: true, title: true, status: true, shipmentDate: true, shippingMethod: true } }) : null,
+          tx.activityLog.findMany({ where: { entityId: String(id), entity: "Restock Order" }, orderBy: { createdAt: "desc" }, take: 20 }),
+          tx.preorderBatchSetting.findUnique({ where: { supplierOrderId: id }, select: { enabled: true } }),
+        ]);
+        return { order, cut, packing, activity, preorder };
+      }, { isolationLevel: "RepeatableRead" });
       return {
         structured: {
           ...presentOrder(order),
