@@ -1368,8 +1368,14 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
           assert.deepEqual(await viewSnapshot(),before);
         }
         // External callers cannot create the in-process read marker with headers or a legacy cookie.
-        const spoof = await post("/portal",{intent:"reorder_plan",productId:viewProductId,since:"2026-01-01",until:"2026-01-02"});
-        assert.equal(spoof.status,401);
+        for (const headers of [{}, {cookie:"supplier_portal_user=ci-admin; portal_user_id=ci-admin", "x-portal-user-id":"ci-admin", authorization:"Bearer "+bearer}]) {
+          const spoof = await handle(new Request(origin + "/portal", {
+            method:"POST", headers:{"content-type":"application/x-www-form-urlencoded", origin, host:new URL(origin).host, ...headers},
+            body:new URLSearchParams({intent:"reorder_plan",productId:viewProductId,since:"2026-01-01",until:"2026-01-02"})
+          }));
+          assert.equal(spoof.status,401,"external request cannot forge internal principal");
+          assert.ok(!(await spoof.text()).includes("no_session"),"unauthorized request cannot reach the reorder read");
+        }
         console.log("Combined reorder view: authorized internal read, full quantities, scoped details, unavailable stock/sales and preservation verified");
       }finally{
         await db.supplierOrder.deleteMany({where:{id:{in:[viewOrderA.id,viewOrderB.id]}}});
