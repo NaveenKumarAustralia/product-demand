@@ -861,14 +861,23 @@ const readTools: ToolDef[] = [
   {
     name: "get_product_prices",
     title: "Product prices to Karma East",
-    description: "Price to Karma East in rupees per piece for up to 200 product titles — the same value as the packing list's Price ₹ cell (manual override, else fabric + wastage + stitching + factory cost + profit). Products whose price can't be worked out come back with price_rupees null and the reason.",
+    description: "Price to Karma East in rupees per piece for up to 200 product titles — the same value as the packing list's Price ₹ cell (manual override, else fabric + wastage + stitching + factory cost + profit). Products whose price can't be worked out come back with price_rupees null and the reason. Requires current Packing Lists page permission.",
     inputSchema: { type: "object", properties: { titles: { type: "array", items: { type: "string" }, maxItems: 200 } }, required: ["titles"], additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
-    handler: async (args) => {
+    handler: async (args, ctx) => {
+      const requirePacking = async () => {
+        const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+        const actor = normalizePortalAuthUsers(setting?.value).find(u => u.id === ctx.principal.portalUserId);
+        if (!actor?.admin || !canReadPortalPage(actor, "packing")) throw new ToolInputError("Product price access requires current Packing Lists page permission");
+      };
+      await requirePacking();
       const titles = Array.isArray(args.titles) ? args.titles.map((t) => String(t).slice(0, 200)).filter(Boolean) : [];
       if (!titles.length) throw new ToolInputError("titles must list at least one product title");
-      return { structured: await readProductPrices(titles) as Record<string, unknown> };
+      const prices = await readProductPrices(titles) as Record<string, unknown>;
+      // The bridge uses separate reads; recheck the grant before returning data.
+      await requirePacking();
+      return { structured: prices };
     },
   },
   {

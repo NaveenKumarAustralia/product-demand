@@ -210,10 +210,21 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       pending: await db.mcpPendingChange.count(),
       messages: await db.portalMessage.count(),
     });
+    const setPriceGrant = (pageAccess, role="admin") => db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role,pageAccess}:u)}});
+    const priceDenied = async () => {
+      const result = await call("get_product_prices",{titles:["CI Dress Amber"]},read.access_token);
+      assert.equal(result.isError,true);
+      assert.deepEqual(result.structuredContent,{error:"Product price access requires current Packing Lists page permission"});
+    };
+    await priceDenied();
+    await setPriceGrant({restock:true});
+    await priceDenied();
+    await setPriceGrant({packing:true});
     const beforeMissingPrice = await pricingSnapshot();
     assert.equal((await rpc("tools/call", {name:"get_product_prices",arguments:{titles:["CI Dress Amber"]}},null)).status,401);
     const noFabric = await call("get_product_prices", {titles:["CI Dress Amber"]},read.access_token);
     assert.equal(noFabric.isError,true,"read must not initialize missing fabric snapshot");
+    assert.notEqual(noFabric.structuredContent.error,"Product price access requires current Packing Lists page permission");
     assert.deepEqual(await pricingSnapshot(),beforeMissingPrice);
     // Aisling's costing GET and MCP share the same report calculation.
     // With no saved fabric snapshot, neither may initialize legacy storage.
@@ -268,6 +279,14 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
       assert.match(results[6].missing,/stitching cost or average meters/i);
       assert.match(results[7].missing,/No style matched/i);
       assert.deepEqual(await pricingSnapshot(),beforePricing,"read-only pricing must preserve settings and queues");
+      await setPriceGrant({});
+      await priceDenied();
+      await setPriceGrant({},"superadmin");
+      const superPrices = await call("get_product_prices",{titles},read.access_token);
+      assert.equal(superPrices.isError,false);
+      assert.deepEqual(superPrices.structuredContent,prices.structuredContent);
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      console.log("Product price reads: Packing Lists grant, same-token revocation, Super Admin and preservation verified");
       const shipment = await db.packingList.create({data:{
         title:"CI costing shipment",shipmentDate:new Date("2026-01-15T12:00:00Z"),
         lines:{create:[
