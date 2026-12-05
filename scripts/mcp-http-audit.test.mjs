@@ -408,9 +408,17 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.deepEqual(await designSnapshot(),beforeDesign,"design reads must not change any fixture or queue");
     // The two collection spreadsheet pages share a table, but not permissions.
     const collectionSheets = [];
+    const collectionRowMessages = [];
     try {
       for (const kind of ["collection","jj-new","unknown-ci-kind"]) {
-        collectionSheets.push(await db.collection.create({data:{name:"Synthetic "+kind,kind,columns:[{key:"notes"}],rows:[{notes:"Synthetic "+kind+" row"},{notes:"Second row"}]}}));
+        collectionSheets.push(await db.collection.create({data:{name:"Synthetic "+kind,kind,columns:[{key:"notes"}],rows:[{__rowKey:"ci-sheet-row",notes:"Synthetic "+kind+" row"},{notes:"Second row"}]}}));
+      }
+      for (const sheet of collectionSheets) {
+        collectionRowMessages.push(await db.portalMessage.create({data:{orderId:sheet.id,entityType:"collection_row",entityKey:"ci-sheet-row",field:"notes",userId:"ci-staff",userName:"Synthetic Staff",body:"CI collection row scope "+sheet.kind}}));
+      }
+      // Invalid historical references must remain stored but must not leak.
+      for (const invalid of [{entityKey:"missing-ci-row",field:"notes"},{entityKey:"ci-sheet-row",field:"costPrice"}]) {
+        collectionRowMessages.push(await db.portalMessage.create({data:{orderId:collectionSheets[0].id,entityType:"collection_row",...invalid,userId:"ci-staff",userName:"Synthetic Staff",body:"CI collection row scope invalid"}}));
       }
       const setSheetGrant = (pageAccess,role="admin") => db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,role,pageAccess}:u)}});
       const deniedWithoutGrant = async () => {
@@ -434,7 +442,7 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
             assert.equal(detail.isError,false);
             assert.equal(detail.structuredContent.id,sheet.id);
             assert.equal(detail.structuredContent.total_rows,2);
-            assert.deepEqual(detail.structuredContent.rows,[{notes:"Synthetic "+sheet.kind+" row"}]);
+            assert.deepEqual(detail.structuredContent.rows,[{__rowKey:"ci-sheet-row",notes:"Synthetic "+sheet.kind+" row"}]);
           } else {
             assert.ok(!entries.some(c=>c.collection_id===sheet.id));
             assert.equal(detail.isError,true);
@@ -442,22 +450,56 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
           }
         }
       };
+      const checkRowMessages = async (allowedKinds) => {
+        const exact = (sheet, overrides={}) => call("list_staff_messages",{entity_type:"collection_row",order_id:sheet.id,entity_key:"ci-sheet-row",field:"notes",...overrides},designBearer);
+        const denied = await exact(collectionSheets[0],{order_id:2147483647});
+        assert.equal(denied.isError,true);
+        for (const sheet of collectionSheets) {
+          const result = await exact(sheet);
+          if (allowedKinds.includes(sheet.kind)) {
+            assert.equal(result.isError,false);
+            assert.ok(result.structuredContent.messages.some(m=>m.id===collectionRowMessages[collectionSheets.indexOf(sheet)].id));
+          } else {
+            assert.equal(result.isError,true);
+            assert.deepEqual(result.structuredContent,denied.structuredContent);
+          }
+        }
+        for (const overrides of [{entity_key:"missing-ci-row"},{field:"costPrice"},{entity_key:""}]) {
+          const result=await exact(collectionSheets[0],overrides);
+          assert.equal(result.isError,true);
+          assert.deepEqual(result.structuredContent,denied.structuredContent);
+        }
+        for (const filters of [{search:"CI collection row scope"},{recipient_id:"ci-staff",order_id:collectionSheets[0].id}]) {
+          const result=await call("list_staff_messages",filters,designBearer);
+          assert.equal(result.isError,false);
+          assert.ok(result.structuredContent.messages.every(m=>m.entityType!=="collection_row"));
+        }
+      };
       await setSheetGrant({fabric:true});
       await deniedWithoutGrant();
+      await checkRowMessages([]);
       await setSheetGrant({collections:true});
       await checkSheetKinds(["collection"]);
+      await checkRowMessages(["collection"]);
       await setSheetGrant({"jj-new-products":true});
       await checkSheetKinds(["jj-new"]);
+      await checkRowMessages(["jj-new"]);
       await setSheetGrant({collections:true,"jj-new-products":true});
       await checkSheetKinds(["collection","jj-new"]);
+      await checkRowMessages(["collection","jj-new"]);
       await setSheetGrant({},"superadmin");
       await checkSheetKinds(["collection","jj-new"]);
+      await checkRowMessages(["collection","jj-new"]);
       await setSheetGrant({});
       await deniedWithoutGrant();
+      await checkRowMessages([]);
+      for (const message of collectionRowMessages) assert.deepEqual(await db.portalMessage.findUniqueOrThrow({where:{id:message.id}}),message);
+      console.log("Collection row MCP HTTP: exact cell scope, current grants, missing cells and unchanged messages verified");
       for (const sheet of collectionSheets) assert.deepEqual(await db.collection.findUniqueOrThrow({where:{id:sheet.id}}),sheet);
       console.log("Collection sheet MCP HTTP: kind isolation, current grants, hidden IDs and unchanged fixtures verified");
     } finally {
       await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      for (const message of collectionRowMessages) await db.portalMessage.delete({where:{id:message.id}});
       for (const sheet of collectionSheets) await db.collection.delete({where:{id:sheet.id}});
     }
     // Actual built MCP collection checklist reader, using synthetic scoped tasks and unread note.

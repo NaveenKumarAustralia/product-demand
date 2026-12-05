@@ -21,6 +21,7 @@ import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js
 import { findFabricMessageRows } from "./fabric-message-rows.js";
 import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind } from "./portal-session.server.mjs";
 import { listCollectionTasks } from "./collection-task-read.js";
+import { authorizeThread } from "./portal-thread-access.server";
 import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
 import { approvalPageConfig } from "./human-approval-page.js";
@@ -300,7 +301,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_staff_messages",
     title: "Search portal staff messages and replies",
-    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; Fabric row messages require current Fabric page access. Broader searches omit inaccessible rows. One message may have multiple recipient copies. Use next_before_id to continue.",
+    description: "Read existing staff messages, including reply IDs and their cell context, without marking messages read. Filter by recipient, product or fabric title, exact entity cell, or message text. Collection Hub notes and task comments require an active Super Admin; Fabric row messages require current Fabric page access. Collection spreadsheet row messages require an exact collection ID, row key and note field and current access to that cell; other searches omit collection row messages. Broader searches omit inaccessible rows. One message may have multiple recipient copies. Use next_before_id to continue.",
     inputSchema: { type: "object", properties: {
       recipient_id: { type: "string", maxLength: 200 },
       title: { type: "string", maxLength: 200 },
@@ -340,6 +341,17 @@ const readTools: ToolDef[] = [
       }
       const hubEntities = ["collection_group", "collection_sheet", "collection_task"];
       const excludedEntities = actor.role === "superadmin" ? [] : [...hubEntities];
+      // A spreadsheet row is a polymorphic parent reference, not a foreign key.
+      // Do not disclose its notes via a broad scan or an unrelated order ID.
+      // Reuse the browser cell policy inside this same read transaction.
+      if (entityType === "collection_row") {
+        if (orderId === undefined || !entityKey || !field ||
+            !await authorizeThread(tx, actor, { entityType, orderId, entityKey, field })) {
+          throw new ToolInputError("Collection row message cell not found or inaccessible; specify exact collection ID, row key and note field");
+        }
+      } else {
+        excludedEntities.push("collection_row");
+      }
       if (!canReadPortalPage(actor, "fabric")) excludedEntities.push("fabric_row");
       if (entityType && excludedEntities.includes(entityType)) {
         throw new ToolInputError(entityType === "fabric_row" ? "Fabric messages require current Fabric page access" : "Collection Hub messages require an active Super Admin");
