@@ -2105,47 +2105,6 @@ function jsonResponse<T>(body: T): Response {
   });
 }
 
-// Alert the account owner (superadmin) when a live-preorder product's status or
-// destination is changed by anyone else, so they can review reservations. Only
-// the superadmin is notified — not every admin. Never alerts the person who made
-// the change (they already know).
-async function notifyPreorderChange(params: {
-  orderId: number;
-  field: "status" | "destination";
-  oldValue: string | null;
-  newValue: string | null;
-  actor: PortalUser | null;
-  users: PortalUser[];
-  productTitle?: string | null;
-}) {
-  const recipients = params.users.filter((user) =>
-    user.role === "superadmin" && user.active !== false && user.id !== params.actor?.id,
-  );
-  if (!recipients.length) return;
-  const pretty = (value: string | null) => {
-    if (!value) return "none";
-    if (value === "send_to_au") return "AUS";
-    if (value === "send_to_usa") return "USA";
-    return value.replace(/_/g, " ");
-  };
-  const label = params.field === "destination" ? "destination" : "status";
-  const title = params.productTitle ?? `Order #${params.orderId}`;
-  const body = `⚠️ Pre-order ${label} changed: “${title}” ${label} moved from ${pretty(params.oldValue)} to ${pretty(params.newValue)} by ${params.actor?.name ?? "someone"}. This product has a live pre-order — please review it.`;
-  await prisma.$transaction(recipients.map((user) => prisma.portalMessage.create({
-    data: {
-      userId: user.id,
-      userName: user.name,
-      orderId: params.orderId,
-      field: params.field,
-      entityType: "supplier_order",
-      fromName: params.actor?.name ?? "System",
-      productTitle: params.productTitle ?? null,
-      body,
-    },
-    select: { id: true },
-  }))).catch((error) => console.warn("[preorder change alert] failed:", error));
-}
-
 export const action = async ({ request }: ActionFunctionArgs) => {
   try {
   const form = await request.formData();
@@ -7806,18 +7765,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // a real On Order → On Production transition from any other status change.
   let prevSupplierStatusForCut: string | null = null;
   if (intent === "update_status") {
-    // Alert the account owner if the status of a LIVE-preorder product changes.
     const newStatus = String(form.get("value") ?? "") || null;
     // Previous status drives the cut log: a cut is recorded ONLY on the genuine
     // On Order → On Production transition (see the reconcile call below).
     const existingOrder = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { supplierStatus: true, productTitle: true } });
     prevSupplierStatusForCut = existingOrder?.supplierStatus ?? null;
-    const preorderSetting = await prisma.preorderBatchSetting.findUnique({ where: { supplierOrderId: orderId }, select: { enabled: true } });
-    if (preorderSetting?.enabled === true) {
-      if ((existingOrder?.supplierStatus ?? null) !== newStatus) {
-        await notifyPreorderChange({ orderId, field: "status", oldValue: existingOrder?.supplierStatus ?? null, newValue: newStatus, actor: currentUser, users, productTitle: existingOrder?.productTitle });
-      }
-    }
     updates.supplierStatus = form.get("value");
   }
   if (intent === "update_priority")      updates.priority = form.get("value");
@@ -7839,16 +7791,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // string; blank clears the destination back to null.
     const raw = String(form.get("value") ?? "").trim().slice(0, 64);
     const newDestination = raw || null;
-    // If this batch has a LIVE pre-order, moving its destination changes (or
-    // removes) the market customers are pre-ordering against. It's allowed, but
-    // alert the account owner so they can review any existing reservations.
-    const preorderSetting = await prisma.preorderBatchSetting.findUnique({ where: { supplierOrderId: orderId }, select: { enabled: true } });
-    if (preorderSetting?.enabled === true) {
-      const existingOrder = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { destination: true, productTitle: true } });
-      if ((existingOrder?.destination ?? null) !== newDestination) {
-        await notifyPreorderChange({ orderId, field: "destination", oldValue: existingOrder?.destination ?? null, newValue: newDestination, actor: currentUser, users, productTitle: existingOrder?.productTitle });
-      }
-    }
     updates.destination = newDestination;
   }
   if (intent === "update_packing_list_link") {
