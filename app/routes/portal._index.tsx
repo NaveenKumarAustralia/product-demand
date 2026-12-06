@@ -36522,6 +36522,8 @@ function insertStaffTag(value: string, name: string) {
 // button at the bottom-right of the cell opens a small reply
 // popover and stacks every reply directly under the textarea so the
 // conversation reads inside the same cell.
+// Thread the bell already scrolled to, so re-renders don't keep yanking the page.
+let lastAutoScrolledThreadKey: string | null = null;
 function MentionableTextarea({
   value,
   users,
@@ -36598,8 +36600,33 @@ function MentionableTextarea({
   // The autoOpenThread prop is still supported for the bell click
   // flow — when the URL already has ?thread=<this-key>, the drawer
   // opens automatically at the top level (no per-cell action
-  // needed). Nothing else to do here.
-  void autoOpenThread;
+  // needed). This cell also scrolls its row into view and flashes it, so
+  // clicking a message lands on the exact row. Restock rows
+  // (supplier_order) already do this from the page, so they're skipped here.
+  useEffect(() => {
+    if (!autoOpenThread || !threadKey || typeof window === "undefined") return;
+    if (threadKey.startsWith("supplier_order:")) return;
+    if (lastAutoScrolledThreadKey === threadKey) return;
+    let tries = 0;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled) return;
+      const cell = textareaRef.current;
+      const row = (cell?.closest("tr") as HTMLElement | null) ?? cell;
+      if (row && row.getBoundingClientRect().height > 0) {
+        lastAutoScrolledThreadKey = threadKey;
+        row.scrollIntoView({ behavior: "smooth", block: "center" });
+        row.classList.remove("portal-row-flash");
+        void row.offsetWidth; // reflow so the flash re-triggers
+        row.classList.add("portal-row-flash");
+        window.setTimeout(() => row.classList.remove("portal-row-flash"), 2800);
+        return;
+      }
+      if (tries++ < 40) window.setTimeout(run, 150);
+    };
+    const t = window.setTimeout(run, 300);
+    return () => { cancelled = true; window.clearTimeout(t); };
+  }, [autoOpenThread, threadKey]);
   // Wrap fills the entire cell. The "height: 100%" + a definite Td
   // height (passed by the caller) lets the textarea actually grow.
   // Without that table-layout trick the textarea would only ever be
