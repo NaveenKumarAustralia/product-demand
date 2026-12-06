@@ -121,20 +121,26 @@ test("real Postgres: compare-and-swap, read-only preview, atomic rollback and ex
     assert.equal(await db.mcpPendingChange.count(), 0);
     const principal = { grantId: "ci-grant", portalUserId: "ci-user" };
     const now = new Date();
-    const valid = { ...principal, kind: "ci-test", payload: {}, summary: "Synthetic pending claim", expiresAt: new Date(now.getTime() + 60000) };
+    const valid = { ...principal, kind: "create_order", payload: {}, summary: "Synthetic pending claim", expiresAt: new Date(now.getTime() + 60000) };
     await db.mcpPendingChange.createMany({ data: [
       { ...valid, id: "ci-claim-valid" },
       { ...valid, id: "ci-claim-expired", expiresAt: now },
-      { ...valid, id: "ci-claim-cancelled", status: "cancelled" }
+      { ...valid, id: "ci-claim-cancelled", status: "cancelled" },
+      ...["fabric_staff_message", "staff_reply", "first_order_staff_message", "unknown_future_kind"].map(kind => ({ ...valid, id: "ci-claim-blocked-" + kind, kind }))
     ] });
     assert.equal((await claimPendingChange(db, "ci-claim-valid", { ...principal, grantId: "wrong" }, now)).count, 0);
     assert.equal((await claimPendingChange(db, "ci-claim-valid", { ...principal, portalUserId: "wrong" }, now)).count, 0);
     assert.equal((await claimPendingChange(db, "ci-claim-expired", principal, now)).count, 0);
     assert.equal((await claimPendingChange(db, "ci-claim-cancelled", principal, now)).count, 0);
+    for (const kind of ["fabric_staff_message", "staff_reply", "first_order_staff_message", "unknown_future_kind"]) {
+      const id = "ci-claim-blocked-" + kind;
+      assert.equal((await claimPendingChange(db, id, principal, now)).count, 0);
+      assert.equal((await db.mcpPendingChange.findUniqueOrThrow({where:{id}})).status, "pending");
+    }
     const claims = await Promise.all(Array.from({ length: 20 }, () => claimPendingChange(db, "ci-claim-valid", principal, now)));
     assert.equal(claims.reduce((total, result) => total + result.count, 0), 1);
     assert.equal((await claimPendingChange(db, "ci-claim-valid", principal, now)).count, 0);
-    const statuses = await db.mcpPendingChange.findMany({ select: { id: true, status: true }, orderBy: { id: "asc" } });
+    const statuses = await db.mcpPendingChange.findMany({ where: { id: { not: { startsWith: "ci-claim-blocked-" } } }, select: { id: true, status: true }, orderBy: { id: "asc" } });
     assert.deepEqual(statuses, [{ id: "ci-claim-cancelled", status: "cancelled" }, { id: "ci-claim-expired", status: "pending" }, { id: "ci-claim-valid", status: "executing" }]);
 
     // Stored consent prototype, not an authenticated human route. All records synthetic.

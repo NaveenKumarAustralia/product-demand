@@ -17,7 +17,7 @@
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { costingRangeError } from "./costing-range.js";
-import { claimPendingChange } from "./pending-change-claim.js";
+import { claimPendingChange, LEGACY_CHANGE_KINDS } from "./pending-change-claim.js";
 import { getSampleDetail, getVisionBoardDetail } from "./sample-vision-detail.js";
 import { findFabricMessageRows } from "./fabric-message-rows.js";
 import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind, filterPortalSupplierCountGroups } from "./portal-session.server.mjs";
@@ -71,7 +71,7 @@ class ToolInputError extends Error {}
 // Keep their visibility consistent with the current reply authorization policy.
 async function storedReplyVisible(tx: Prisma.TransactionClient, users: unknown, portalUserId: string, change: { kind: string; before: unknown }): Promise<boolean> {
   if (change.kind === "fabric_staff_message") return staffReplyScopeAllowed(users, portalUserId, "fabric_row");
-  if (change.kind !== "staff_reply") return true;
+  if (change.kind !== "staff_reply") return LEGACY_CHANGE_KINDS.includes(change.kind);
   return staffReplyCellAllowed(tx, users, portalUserId, change.before);
 }
 
@@ -1511,6 +1511,8 @@ const confirmTools: ToolDef[] = [
       const change = await prisma.$transaction(async (tx) => {
         const row = await tx.mcpPendingChange.findUnique({ where: { id } });
         if (!row || row.grantId !== ctx.principal.grantId || row.portalUserId !== ctx.principal.portalUserId) throw new ToolInputError("Unknown change_id");
+        // Unwired and unknown kinds have no supported disclosure or execution path.
+        if (!LEGACY_CHANGE_KINDS.includes(row.kind) && row.kind !== "staff_reply" && row.kind !== "fabric_staff_message") throw new ToolInputError("Unknown change_id");
         if ((row.kind === "staff_reply" || row.kind === "fabric_staff_message") && row.status === "done") {
           const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
           if (!await storedReplyVisible(tx, setting?.value, ctx.principal.portalUserId, row)) throw new ToolInputError("Unknown change_id");
