@@ -1924,7 +1924,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const ai = rawNavOrder.indexOf(a);
       const bi = rawNavOrder.indexOf(b);
       return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
-    });
+    })
+    .filter((id) => !NAV_ITEMS_PINNED_LAST.includes(id))
+    .concat(NAV_ITEMS_PINNED_LAST);
 
   perfMarks.build = Date.now();
   const perf = perfOn ? (() => {
@@ -9024,7 +9026,10 @@ const ALL_NAV_ITEMS = [
   { id: "ai", label: "AI Assistant", href: "/portal?page=ai" },
 ] as const;
 type NavItemId = typeof ALL_NAV_ITEMS[number]["id"];
-const DEFAULT_NAV_ORDER: NavItemId[] = ["restock", "jj-restock", "jj-new-products", "reorder", "production-cuts", "factory-ops", "preorders", "fabric", "packing", "productinfo", "samples", "visionboard", "collections", "dropbox", "ai"];
+const DEFAULT_NAV_ORDER: NavItemId[] = ["restock", "reorder", "production-cuts", "factory-ops", "preorders", "fabric", "packing", "productinfo", "samples", "visionboard", "collections", "dropbox", "ai", "jj-restock", "jj-new-products"];
+// Always shown at the very bottom of the sidebar, below everything else,
+// whatever order was saved in Settings → Menu Order.
+const NAV_ITEMS_PINNED_LAST: NavItemId[] = ["jj-restock", "jj-new-products"];
 // Pre-orders sub-tabs — rendered as a dropdown submenu under "Pre-orders" in the
 // sidebar (open while the Pre-orders page is showing). Must match the tab ids in
 // portal-preorders.tsx (PreordersDashboard).
