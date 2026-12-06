@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
 import { approvalPageConfig, humanRequestAllowed, validChangeId, issuePageChallenge,
   verifyPageChallenge, readChallengeCookie, challengeCookie, escapeApprovalHtml as esc,
-  fabricApprovalFields, replyApprovalFields, boundedApprovalForm } from "../mcp/human-approval-page.js";
+  fabricApprovalFields, replyApprovalFields, firstOrderApprovalPresentation, boundedApprovalForm } from "../mcp/human-approval-page.js";
 
 // Review branch only. Disabled unless a dedicated secret and fixed HTTPS
 // origin are explicitly configured. Never accepts MCP bearer authentication.
@@ -57,7 +57,8 @@ export const action = async ({request}: ActionFunctionArgs) => {
     if (!await mayReviewStoredApproval(prisma,id,user.id,approvalPreviewDigest(change))) return denied();
     const fields = fabricApprovalFields(change);
     const reply = replyApprovalFields(change);
-    if (!fields && !reply) return denied();
+    const first = firstOrderApprovalPresentation(change);
+    if (!fields && !reply && !first) return denied();
     if (decision === "approve" && !verifyPageChallenge(c,readChallengeCookie(request.headers.get("cookie")),
       form.get("nonce"),change,user.id)) return denied();
     // Recompute exact text and target using the same read-only validations as
@@ -77,13 +78,18 @@ export const action = async ({request}: ActionFunctionArgs) => {
       // Render every bound parent field, including nullable values and exact body.
       details = "<h1>Approve a staff conversation reply?</h1><p>Exact original message and target:</p><pre>"+
         esc(JSON.stringify(reply.parent,null,2))+"</pre><p>Exact reply text:</p><pre>"+esc(reply.body)+"</pre>";
+    } else if (first) {
+      // mayReviewStoredApproval checks current order identity, note, all existing
+      // messages, current grant and recipient access. recordStoredApproval repeats
+      // those checks under its own transaction before saving the exact digest.
+      details = first.details;
     } else return denied();
     if (decision === "approve") {
       const recorded = await recordStoredApproval(prisma,id,user.id,approvalPreviewDigest(change));
       return recorded ? page("<h1>Approval recorded</h1><p>No message has been sent by this page. This approval expires within five minutes. Execution must use the separately verified confirmation path.</p>") : denied();
     }
     const challenge = issuePageChallenge(c,change);
-    const recipients = fields ? fields.recipients : reply!.recipients;
+    const recipients = fields ? fields.recipients : reply ? reply.recipients : first!.recipients;
     return page(details+"<dl><dt>Change ID</dt><dd>"+esc(id)+
       "</dd><dt>Recipients (name and ID)</dt><dd>"+recipients.map((r:{name:string;id:string})=>esc(r.name)+" ("+esc(r.id)+")").join("; ")+
       "</dd><dt>Expires</dt><dd>"+esc(change.expiresAt.toISOString())+

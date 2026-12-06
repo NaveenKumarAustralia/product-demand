@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
+import { firstOrderApprovalFields } from "./first-order-approval-fields.js";
 
 export const COOKIE_NAME = "__Host-ke_mcp_approval";
 const TTL = 5 * 60 * 1000;
@@ -124,4 +125,22 @@ export async function boundedApprovalForm(request) {
         keys.some(k => !["decision", "username", "password", "nonce"].includes(k))) return null;
     return form;
   } catch { return null; }
+}
+
+// Render only the exact validated snapshot. Authority and consent are checked by
+// the route independently; rendering does not grant access or send a message.
+export function firstOrderApprovalPresentation(change) {
+  const p = firstOrderApprovalFields(change);
+  if (!p) return null;
+  const e = p.expected;
+  const visibility = e.field === "factory_notes" ? "Factory notes (visible to factory)" : "Notes (internal)";
+  const details = "<h1>Approve a new production order message?</h1><dl><dt>Product</dt><dd>"+escapeApprovalHtml(e.productTitle)+
+    "</dd><dt>Product ID</dt><dd>"+escapeApprovalHtml(e.productId)+
+    "</dd><dt>Supplier</dt><dd>"+escapeApprovalHtml(e.supplier)+
+    "</dd><dt>Order ID</dt><dd>"+escapeApprovalHtml(e.id)+
+    "</dd><dt>Target field</dt><dd>"+escapeApprovalHtml(e.field)+" — "+escapeApprovalHtml(visibility)+
+    "</dd><dt>Existing note</dt><dd>"+(e.note === null ? "Empty (null)" : "Empty string")+
+    "</dd></dl><p>Exact requested message:</p><pre>"+escapeApprovalHtml(p.message)+
+    "</pre><p>Exact new note and notification text:</p><pre>"+escapeApprovalHtml(p.postedText)+"</pre>";
+  return {details, recipients:p.recipients};
 }

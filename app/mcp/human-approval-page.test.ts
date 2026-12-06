@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { approvalPageConfig, humanRequestAllowed, issuePageChallenge, verifyPageChallenge,
-  challengeCookie, readChallengeCookie, fabricApprovalFields, replyApprovalFields, escapeApprovalHtml, boundedApprovalForm } from "./human-approval-page.js";
+  challengeCookie, readChallengeCookie, fabricApprovalFields, replyApprovalFields, firstOrderApprovalPresentation, escapeApprovalHtml, boundedApprovalForm } from "./human-approval-page.js";
 
 const config = approvalPageConfig("https://portal.example.test", "A".repeat(43))!;
 const now = Date.parse("2026-11-30T00:00:00Z");
@@ -68,4 +68,24 @@ test("reply approval refuses legacy, incomplete, stale-target and hidden payload
   assert.equal(replyApprovalFields({...reply,status:"done"}),null);
   const c=issuePageChallenge(config,reply,now);
   assert.equal(verifyPageChallenge(config,c.cookie,c.nonce,{...reply,before:{...parent,field:"other"}},"owner",now),false);
+});
+
+test("first-order review shows exact target, visibility, body and recipients; rejects tampering",()=>{
+  const expected={id:42,supplier:"<Supplier>",productId:"gid://shopify/Product/9",productTitle:"Dress & Top",field:"factory_notes",note:null};
+  const message="Check <stock>\nPlease confirm";
+  const recipients=[{id:"staff-1",name:"Staff Name"}];
+  const postedText="@StaffName "+message+" — sent by ChatGPT for Koku";
+  const first={...change,kind:"first_order_staff_message",before:{...expected},payload:{expected,message,recipients,postedText}};
+  const presentation=firstOrderApprovalPresentation(first);
+  assert.ok(presentation);
+  for(const value of ["42","gid://shopify/Product/9","&lt;Supplier&gt;","Dress &amp; Top","factory_notes","visible to factory","Empty (null)","Check &lt;stock&gt;\nPlease confirm","@StaffName","sent by ChatGPT for Koku"]) assert.ok(presentation.details.includes(value),value);
+  assert.deepEqual(presentation.recipients,recipients);
+  assert.ok(!presentation.details.includes("<stock>"));
+  const internal={...expected,field:"notes",note:""};
+  assert.match(firstOrderApprovalPresentation({...first,before:internal,payload:{...first.payload,expected:internal}})!.details,/Notes \(internal\)/);
+  for(const invalid of [{...first,status:"done"},{...first,kind:"unknown"},{...first,before:{...expected,id:43}},
+    {...first,payload:{...first.payload,postedText:"changed"}},{...first,payload:{...first.payload,extra:true}}]) assert.equal(firstOrderApprovalPresentation(invalid),null);
+  const c=issuePageChallenge(config,first,now);
+  assert.equal(verifyPageChallenge(config,c.cookie,c.nonce,first,"owner",now),true);
+  assert.equal(verifyPageChallenge(config,c.cookie,c.nonce,{...first,payload:{...first.payload,postedText:"changed"}},"owner",now),false);
 });
