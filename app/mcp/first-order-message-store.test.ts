@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
-import { executeApprovedFirstOrderMessage } from "./first-order-message-store.js";
+import { executeApprovedFirstOrderMessage, previewFirstOrderMessage, firstOrderReplayVisible } from "./first-order-message-store.js";
 const now=new Date("2026-01-01T00:01:00Z"), createdAt=new Date(now.getTime()-30000), expiresAt=new Date(now.getTime()+30000);
 const principal={grantId:"g",portalUserId:"owner",portalUserName:"Owner",clientId:"client",tokenId:1};
 const expected={id:12,supplier:"Karma East",productId:"gid://shopify/Product/9",productTitle:"Fixture",field:"factory_notes",note:null};
@@ -74,3 +74,29 @@ for(const [opts,error] of [
 ]){
  test("rollback "+Object.keys(opts)[0],async()=>{const db=fake(opts),before=db.state;await assert.rejects(()=>run(db),error);assert.deepEqual(db.state,before);});
 }
+
+test("first-order preview reads only and returns exact independent approval payload", async()=>{
+ const db=fake();
+ const before=db.state;
+ const result=await previewFirstOrderMessage(db,12,"factory_notes","owner",["staff"],"Please check fabric",
+   ()=>({ok:true,users:[{id:"staff",name:"Staff One"}]}),tags);
+ assert.deepEqual(result,change.payload);
+ assert.deepEqual(db.state,before);
+});
+test("first-order preview denies stale conversations, recipient grants, wrong actors and duplicate targets",async()=>{
+ const match=()=>({ok:true,users:[{id:"staff",name:"Staff One"}]});
+ for(const db of [fake({existing:true}),fake({stale:true}),fake({revoked:true})])
+   assert.equal(await previewFirstOrderMessage(db,12,"factory_notes","owner",["staff"],"Please check fabric",match,tags),null);
+ assert.equal(await previewFirstOrderMessage(fake(),12,"factory_notes","staff",["staff"],"Please check fabric",match,tags),null);
+ assert.equal(await previewFirstOrderMessage(fake(),12,"factory_notes","owner",["staff","staff"],"Please check fabric",match,tags),null);
+});
+test("done replay requires current original-order access and returns only a permission boolean",async()=>{
+ const order={...expected,notes:null,factoryNotes:body};
+ const tx={supplierOrder:{findUnique:async()=>order}};
+ const done={...change,status:"done"};
+ assert.equal(await firstOrderReplayVisible(tx,users,"owner",done),true);
+ assert.equal(await firstOrderReplayVisible(tx,users,"staff",done),false);
+ assert.equal(await firstOrderReplayVisible(tx,users.map(u=>u.id==="owner"?{...u,active:false}:u),"owner",done),false);
+ assert.equal(await firstOrderReplayVisible(tx,users,"owner",{...done,status:"pending"}),false);
+ assert.equal(await firstOrderReplayVisible({supplierOrder:{findUnique:async()=>({...order,productTitle:"changed"})}},users,"owner",done),false);
+});

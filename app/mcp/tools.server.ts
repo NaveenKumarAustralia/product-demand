@@ -27,7 +27,8 @@ import { readAllCollectionTasks } from "../collection-tasks.server";
 import { previewNewFabricStaffMessage, executeApprovedFabricMessage } from "./fabric-staff-message-store.js";
 import { approvalPageConfig } from "./human-approval-page.js";
 import { previewAuthorizedReply, executeApprovedReply } from "./staff-reply-store.js";
-import { staffReplyScopeAllowed, staffReplyCellAllowed } from "./human-approval-record.js";
+import { staffReplyScopeAllowed, staffReplyCellAllowed, storedReplyCellAllowed } from "./human-approval-record.js";
+import { previewFirstOrderMessage, executeApprovedFirstOrderMessage, firstOrderReplayVisible } from "./first-order-message-store.js";
 import { selectProductForLookup } from "./product-identity.js";
 import { readStrictPublicSearch } from "./strict-shopify-public-search.js";
 import { orderNoteNotificationError } from "./order-note-notification-guard.js";
@@ -69,7 +70,8 @@ class ToolInputError extends Error {}
 
 // Stored reply snapshots can themselves contain restricted conversation details.
 // Keep their visibility consistent with the current reply authorization policy.
-async function storedReplyVisible(tx: Prisma.TransactionClient, users: unknown, portalUserId: string, change: { kind: string; before: unknown }): Promise<boolean> {
+async function storedReplyVisible(tx: Prisma.TransactionClient, users: unknown, portalUserId: string, change: { kind: string; before: unknown; status: string; payload: unknown; portalUserId: string }): Promise<boolean> {
+  if (change.kind === "first_order_staff_message") return storedReplyCellAllowed(tx, users, portalUserId, change);
   if (change.kind === "fabric_staff_message") return staffReplyScopeAllowed(users, portalUserId, "fabric_row");
   if (change.kind !== "staff_reply") return LEGACY_CHANGE_KINDS.includes(change.kind);
   return staffReplyCellAllowed(tx, users, portalUserId, change.before);
@@ -246,7 +248,7 @@ async function audit(entry: {
 
 // ─── Pending changes ────────────────────────────────────────────────────────
 
-type ChangeKind = "create_order" | "amend_quantities" | "update_order" | "add_note" | "replace_note" | "delete_order" | "staff_reply" | "create_fabric_order" | "fabric_staff_message";
+type ChangeKind = "create_order" | "amend_quantities" | "update_order" | "add_note" | "replace_note" | "delete_order" | "staff_reply" | "create_fabric_order" | "fabric_staff_message" | "first_order_staff_message";
 
 async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: unknown, before: unknown, summary: string, entityId: string | null, preview: unknown): Promise<ToolResult> {
   const id = `chg_${randomUUID()}`;
@@ -255,7 +257,7 @@ async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: u
     data: { id, grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, kind, payload: payload as never, before: (before ?? undefined) as never, summary, expiresAt },
   });
   await audit({ ctx, tool: `preview:${kind}`, outcome: "previewed", kind, changeId: id, entityType: kind === "fabric_staff_message" ? "fabric_row" : kind === "staff_reply" ? "portal_message" : "SupplierOrder", entityId: entityId ?? undefined, input: payload, before });
-  const independent = kind === "fabric_staff_message" || kind === "staff_reply";
+  const independent = kind === "fabric_staff_message" || kind === "staff_reply" || kind === "first_order_staff_message";
   const config = independent ? approvalPageConfig(process.env.MCP_PUBLIC_URL, process.env.MCP_HUMAN_APPROVAL_SECRET) : null;
   const approvalUrl = config ? config.origin + "/mcp-human-approval?change_id=" + encodeURIComponent(id) : null;
   const nextStep = independent
@@ -1029,7 +1031,7 @@ const readTools: ToolDef[] = [
     handler: async (_args, ctx) => {
       const pending = await prisma.$transaction(async (tx) => {
         const rows = await tx.mcpPendingChange.findMany({ where: { grantId: ctx.principal.grantId, portalUserId: ctx.principal.portalUserId, status: "pending", expiresAt: { gt: new Date() } }, orderBy: { createdAt: "desc" }, take: 50 });
-        const setting = rows.some(r => r.kind === "staff_reply" || r.kind === "fabric_staff_message") ? await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } }) : null;
+        const setting = rows.some(r => r.kind === "staff_reply" || r.kind === "fabric_staff_message" || r.kind === "first_order_staff_message") ? await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } }) : null;
         const visible = [];
         for (const r of rows) if (await storedReplyVisible(tx, setting?.value, ctx.principal.portalUserId, r)) visible.push({ change_id: r.id, kind: r.kind, summary: r.summary, expires_at: r.expiresAt.toISOString() });
         return visible;
@@ -1171,36 +1173,20 @@ const previewTools: ToolDef[] = [
     scope: "portal:write",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     handler: async (args, ctx) => {
-      if (!Array.isArray(args.to) || !args.to.length || args.to.some((t) => typeof t !== "string")) throw new ToolInputError("to must be a non-empty array of staff names or ids");
+      if (!Array.isArray(args.to) || args.to.length < 1 || args.to.length > 20 ||
+          args.to.some(t => typeof t !== "string" || !t.trim() || t.length > 120)) throw new ToolInputError("to must contain 1–20 staff names or ids");
+      if (typeof args.message !== "string") throw new ToolInputError("message must be a string");
       const message = str(args.message, "message", { required: true, max: 1500 })!;
-      const orderId = int(args.order_id, "order_id", { required: true, min: 1 })!;
+      const orderId = int(args.order_id, "order_id", { required: true, min: 1, max: 2147483647 })!;
       if (args.field !== undefined && args.field !== "factory_notes" && args.field !== "notes") throw new ToolInputError("field must be factory_notes or notes");
       const field = args.field === "notes" ? "notes" : "factory_notes";
-      const order = await loadOrder(orderId);
-      if (!order) throw new ToolInputError(`Order ${orderId} not found`);
-      const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
-      const users = normalizePortalMessageUsers(setting?.value).filter((u) => u.id !== MCP_PORTAL_USER_ID);
-      const match = matchStaffRecipients(users, args.to as string[]);
-      if (!match.ok) throw new ToolInputError(match.error);
-      // Mention each recipient by their full name with spaces removed, so the
-      // portal's @-tag matcher lands on exactly that person even when two staff
-      // share a first name.
-      const mentions = match.users.map((u) => "@" + u.name.replace(/\s+/g, ""));
-      const noteBody = `${mentions.join(" ")} ${message} — sent by ChatGPT for Koku`;
-      // Verify the composed @-tags resolve to exactly the intended recipients, so
-      // the message can never silently notify the wrong person or nobody.
-      const taggedIds = new Set(taggedUsersFromText(noteBody, users).map((u) => u.id));
-      const wantIds = match.users.map((u) => u.id);
-      if (taggedIds.size !== wantIds.length || wantIds.some((id) => !taggedIds.has(id))) {
-        throw new ToolInputError(`Could not build an unambiguous mention for ${match.users.map((u) => u.name).join(", ")}; two staff may share a name. Use their ids from list_staff_users.`);
-      }
-      const current = field === "factory_notes" ? order.factoryNotes : order.notes;
-      const next = appendNote(current, noteBody);
-      await assertFreshStaffMessage(orderId, field, current ?? null, next, wantIds);
-      const names = match.users.map((u) => u.name).join(", ");
-      const summary = `Message ${names} on order #${orderId} ${order.productTitle} (${field === "factory_notes" ? "factory notes, visible to the factory" : "internal notes"}): "${message}"`;
-      return stagePendingChange(ctx, "add_note", { orderId, field, text: next, recipientIds: wantIds }, { [field]: current ?? null }, summary, String(orderId),
-        { order_id: orderId, field, notify: match.users, message, posted_text: noteBody, before: current ?? null, after: next });
+      const payload = await previewFirstOrderMessage(prisma, orderId, field, ctx.principal.portalUserId,
+        args.to, message, matchStaffRecipients, taggedUsersFromText);
+      if (!payload) throw new ToolInputError("Cannot prepare a new message: check current order and recipient permissions, and use a thread reply if a note or conversation already exists.");
+      const { expected, recipients, postedText } = payload;
+      const summary = `Message ${recipients.map((u: {name:string}) => u.name).join(", ")} on order #${orderId} ${expected.productTitle} (${field === "factory_notes" ? "factory notes, visible to the factory" : "internal notes"}).`;
+      return stagePendingChange(ctx, "first_order_staff_message", payload, expected, summary, String(orderId),
+        { order_id: orderId, product: expected.productTitle, field, notify: recipients, message, posted_text: postedText, before: expected.note, after: postedText });
     },
   },
   {
@@ -1487,6 +1473,7 @@ async function assertFreshStaffMessage(orderId: number, field: string, current: 
 }
 
 async function executeNote(p: { orderId: number; field: string; text: string; recipientIds?: string[] }, before: Record<string, string | null>) {
+  if (p.recipientIds !== undefined) throw new ToolInputError("Legacy staff-message previews cannot be sent. Prepare a fresh message with independent human approval.");
   const order = await loadOrder(p.orderId);
   if (!order) throw new ToolInputError(`Order ${p.orderId} no longer exists`);
   const current = p.field === "factory_notes" ? order.factoryNotes : order.notes;
@@ -1502,7 +1489,7 @@ const confirmTools: ToolDef[] = [
   {
     name: "confirm_change",
     title: "Apply an approved change",
-    description: "Applies a previewed change to the Production Portal. Fabric-row messages and staff conversation replies require separate authenticated approval recorded on the portal; chat consent alone is not sufficient. Other changes still require explicit chat approval. Each change_id works once.",
+    description: "Applies a previewed change to the Production Portal. New order messages, fabric-row messages and staff conversation replies require separate authenticated approval recorded on the portal; chat consent alone is not sufficient. Other changes still require explicit chat approval. Each change_id works once.",
     inputSchema: { type: "object", properties: { change_id: { type: "string" } }, required: ["change_id"], additionalProperties: false },
     scope: "portal:write",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1512,13 +1499,20 @@ const confirmTools: ToolDef[] = [
         const row = await tx.mcpPendingChange.findUnique({ where: { id } });
         if (!row || row.grantId !== ctx.principal.grantId || row.portalUserId !== ctx.principal.portalUserId) throw new ToolInputError("Unknown change_id");
         // Unwired and unknown kinds have no supported disclosure or execution path.
-        if (!LEGACY_CHANGE_KINDS.includes(row.kind) && row.kind !== "staff_reply" && row.kind !== "fabric_staff_message") throw new ToolInputError("Unknown change_id");
+        if (!LEGACY_CHANGE_KINDS.includes(row.kind) && row.kind !== "staff_reply" && row.kind !== "fabric_staff_message" && row.kind !== "first_order_staff_message") throw new ToolInputError("Unknown change_id");
+        if (row.kind === "first_order_staff_message") {
+          const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+          if (row.status === "done") {
+            if (!await firstOrderReplayVisible(tx, setting?.value, ctx.principal.portalUserId, row)) throw new ToolInputError("Unknown change_id");
+          } else if (!await storedReplyVisible(tx, setting?.value, ctx.principal.portalUserId, row)) throw new ToolInputError("Unknown change_id");
+        }
         if ((row.kind === "staff_reply" || row.kind === "fabric_staff_message") && row.status === "done") {
           const setting = await tx.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
           if (!await storedReplyVisible(tx, setting?.value, ctx.principal.portalUserId, row)) throw new ToolInputError("Unknown change_id");
         }
         return row;
       }, { isolationLevel: "Serializable" });
+      if (change.kind === "first_order_staff_message" && change.status === "done") return { structured: { status: "already_applied", change_id: id }, text: "This message was already applied; nothing was sent again. Read the current conversation for details." };
       if (change.status === "done") return { structured: { status: "already_applied", change_id: id, result: change.result }, text: "This change was already applied earlier; nothing was done again." };
       if (change.status !== "pending") throw new ToolInputError(`This change is ${change.status} and can't be applied`);
       if (change.expiresAt.getTime() <= Date.now()) {
@@ -1549,6 +1543,16 @@ const confirmTools: ToolDef[] = [
         }
         if (!result) throw new ToolInputError("A current authenticated human approval is required for this exact staff reply. Nothing was sent by this request.");
         return { structured: { status: "applied", change_id: id, summary: change.summary, staff_reply: result.after }, text: `Done: ${change.summary}` };
+      }
+      if (change.kind === "first_order_staff_message") {
+        let result;
+        try {
+          result = await executeApprovedFirstOrderMessage(prisma, id, ctx.principal, taggedUsersFromText);
+        } catch {
+          throw new ToolInputError("Order message execution could not be verified. Check the change status and current conversation before retrying or creating a new preview.");
+        }
+        if (!result) throw new ToolInputError("A current authenticated human approval is required for this exact order message, or the change is no longer pending. Check its status.");
+        return { structured: { status: "applied", change_id: id, staff_message: result.after }, text: "Approved order message saved." };
       }
       // Claim it: only one confirm can move pending → executing.
       const claimed = await claimPendingChange(prisma, id, ctx.principal);

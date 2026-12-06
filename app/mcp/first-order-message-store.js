@@ -1,13 +1,14 @@
 import { claimStoredApprovalInTransaction } from "./human-approval-claim.js";
 import { firstOrderApprovalFields } from "./first-order-approval-fields.js";
+import { normalizePortalAuthUsers, canReadPortalPage } from "./portal-session.server.mjs";
 import { planFirstOrderStaffMessage } from "./first-order-staff-message.js";
 const KIND = "first_order_staff_message";
 const STAFF_KEY = "supplier-portal-users-v1";
 const NOTE_ID = "__note__";
 
-// Review only: no runtime caller. Requires an authenticated principal and
-// separately recorded consent. Approval disclosure and browser-writer
-// coordination remain release blockers. No side effects outside this tx.
+// Candidate execution: independently recorded consent is required.
+// Browser-writer coordination and real concurrency tests remain release blockers.
+// No side effects outside this tx.
 export async function executeApprovedFirstOrderMessage(db, id, principal, taggedUsers) {
   return db.$transaction(async tx => {
     if (!await claimStoredApprovalInTransaction(tx, id, principal, KIND)) return null;
@@ -62,4 +63,49 @@ export async function executeApprovedFirstOrderMessage(db, id, principal, tagged
     }});
     return result;
   },{isolationLevel:"Serializable",maxWait:10000,timeout:20000});
+}
+
+const identityColumns = {id:true,supplier:true,productId:true,productTitle:true,notes:true,factoryNotes:true};
+
+// Read a consistent snapshot. No note, notification or approval is written here.
+// The caller stages only the validated payload; review/claim recheck authority.
+export async function previewFirstOrderMessage(db, orderId, field, actorId, requested, message, matchRecipients, taggedUsers) {
+  if (!Number.isSafeInteger(orderId) || orderId <= 0 || !["notes","factory_notes"].includes(field) ||
+      !Array.isArray(requested) || requested.length < 1 || requested.length > 20 ||
+      requested.some(x=>typeof x!=="string" || !x.trim() || x.length>120)) return null;
+  return db.$transaction(async tx => {
+    const staff = await tx.portalSetting.findUnique({where:{key:STAFF_KEY},select:{value:true}});
+    const users = normalizePortalAuthUsers(staff?.value);
+    const actor = users.find(u=>u.id===actorId);
+    if (!Array.isArray(staff?.value) || users.length!==staff.value.length || !actor?.admin ||
+        actor.id===NOTE_ID || actor.id==="mcp-chatgpt" ||
+        (!canReadPortalPage(actor,"restock") && !canReadPortalPage(actor,"jj-restock"))) return null;
+    const order = await tx.supplierOrder.findUnique({where:{id:orderId},select:identityColumns});
+    if (!order || typeof order.supplier!=="string" ||
+        !canReadPortalPage(actor,order.supplier.trim().toLowerCase()==="jj"?"jj-restock":"restock")) return null;
+    const match = matchRecipients(users.filter(u=>u.id!==NOTE_ID && u.id!=="mcp-chatgpt"),requested);
+    if (!match.ok || match.users.length!==requested.length) return null;
+    const expected = {id:order.id,supplier:order.supplier,productId:order.productId,productTitle:order.productTitle,
+      field,note:order[field==="notes"?"notes":"factoryNotes"]};
+    const conversationCount = await tx.portalMessage.count({where:{entityType:"supplier_order",orderId,entityKey:null,field}});
+    try {
+      const plan = planFirstOrderStaffMessage({order,expected,field,actorId,rawUsers:staff.value,
+        recipients:match.users,message,conversationCount,taggedUsers});
+      const payload = {expected,message,recipients:match.users,postedText:plan.after};
+      return firstOrderApprovalFields({kind:KIND,status:"pending",payload,before:expected});
+    } catch { return null; }
+  },{isolationLevel:"Serializable"});
+}
+
+// Done replay only exposes a status, never the historical message/recipients.
+// The pending empty-note predicate cannot be reused after a successful send.
+export async function firstOrderReplayVisible(tx, rawUsers, actorId, change) {
+  if (change?.status!=="done" || change.portalUserId!==actorId) return false;
+  const p=firstOrderApprovalFields({...change,status:"pending"});
+  const users=normalizePortalAuthUsers(rawUsers), actor=users.find(u=>u.id===actorId);
+  if (!p || !Array.isArray(rawUsers) || users.length!==rawUsers.length || !actor?.admin ||
+      actor.id===NOTE_ID || actor.id==="mcp-chatgpt") return false;
+  const order=await tx.supplierOrder.findUnique({where:{id:p.expected.id},select:identityColumns});
+  return !!order && ["id","supplier","productId","productTitle"].every(k=>order[k]===p.expected[k]) &&
+    canReadPortalPage(actor,order.supplier.trim().toLowerCase()==="jj"?"jj-restock":"restock");
 }
