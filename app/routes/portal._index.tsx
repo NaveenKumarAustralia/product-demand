@@ -3843,7 +3843,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (measuredFirstMs != null) { firstSoldDate = new Date(measuredFirstMs).toISOString(); daysSource = "sold"; }
       else if (daysSincePublish != null && p.publishedAt) { firstSoldDate = p.publishedAt; daysSource = "release"; }
       else { firstSoldDate = null; daysSource = "window"; }
-      return { id: p.id, title: p.title, productType: p.productType, vendor: p.vendor, imageUrl: p.imageUrl, shop: session.shop, sizes, totalStock, totalSold, effectiveDays, weeksCover, firstSoldDate, daysSource };
+      // Average price paid per piece in the window (incl. GST), vs full price.
+      const paid = reports.paidByProduct?.[numId(p.id)];
+      const avgPrice = totalSold > 0 && paid != null && paid > 0 ? Math.round((paid / totalSold) * 100) / 100 : null;
+      return { id: p.id, title: p.title, productType: p.productType, vendor: p.vendor, imageUrl: p.imageUrl, shop: session.shop, sizes, totalStock, totalSold, effectiveDays, weeksCover, firstSoldDate, daysSource, avgPrice, fullPrice: p.fullPrice ?? null };
     });
     // Distinct product types across the whole catalogue (for the filter dropdown),
     // computed before the type filter so the list stays stable.
@@ -11798,17 +11801,23 @@ async function fetchReorderSalesAllVariantsDirect(shop: string, token: string, s
 // ranking loads fast. The per-size breakdown is fetched lazily on row expand
 // (via /api/reorder-country-sales), not here. Returns { "<numericProductId>":
 // totalUnitsSold } or null on failure.
-async function fetchReorderSalesByProductDirect(shop: string, token: string, since: string, until: string): Promise<Record<string, number> | null> {
+async function fetchReorderSalesByProductDirect(shop: string, token: string, since: string, until: string): Promise<{ units: Record<string, number>; paid: Record<string, number> } | null> {
   try {
-    const rows = await runReorderShopifyQL(shop, token, `FROM sales SHOW net_items_sold GROUP BY product_id SINCE ${since} UNTIL ${until} LIMIT 100000`);
+    // net_sales is after discounts & returns but WITHOUT tax; the store's prices
+    // include GST, so add taxes back to get what customers actually paid — the
+    // number that compares with the price on the site.
+    const rows = await runReorderShopifyQL(shop, token, `FROM sales SHOW net_items_sold, net_sales, taxes GROUP BY product_id SINCE ${since} UNTIL ${until} LIMIT 100000`);
     const out: Record<string, number> = {};
+    const paid: Record<string, number> = {};
     for (const r of rows) {
       const pid = (r.product_id || "").replace(/[^0-9]/g, "");
       const units = Math.max(0, parseInt(r.net_items_sold || "0", 10) || 0);
       if (!pid || units <= 0) continue;
       out[pid] = (out[pid] ?? 0) + units;
+      const money = (parseFloat(r.net_sales || "0") || 0) + (parseFloat(r.taxes || "0") || 0);
+      paid[pid] = (paid[pid] ?? 0) + money;
     }
-    return out;
+    return { units: out, paid };
   } catch (e) {
     console.warn("[reorder sold-by-product direct]", e);
     return null;
@@ -11880,6 +11889,9 @@ async function fetchReorderSellingDaysDirect(shop: string, token: string, since:
 // (or a new date window) bypasses the cache.
 type ReorderReports = {
   soldByProduct: Record<string, number> | null;
+  // Money customers paid per product in the window (net sales + GST), for the
+  // "Avg price" column. null when the direct query failed.
+  paidByProduct: Record<string, number> | null;
   sellingDaysByProd: Record<string, number> | null;
   sellingDaysDirect: Record<string, { days: number; firstMs: number }> | null;
 };
@@ -11896,13 +11908,14 @@ async function getReorderReports(shop: string, token: string, since: string, unt
     fetchReorderSalesByProductDirect(shop, token, since, until),
     fetchReorderSellingDaysDirect(shop, token, since, until),
   ]);
-  let soldByProduct: Record<string, number> | null = soldDirect;
+  let soldByProduct: Record<string, number> | null = soldDirect?.units ?? null;
+  const paidByProduct: Record<string, number> | null = soldDirect?.paid ?? null;
   if (soldByProduct === null) soldByProduct = sumVariantMapToProduct(await fetchReorderSalesAllVariants(since, until));
   let sellingDaysByProd: Record<string, number> | null = sellingDaysDirect
     ? Object.fromEntries(Object.entries(sellingDaysDirect).map(([k, v]) => [k, v.days]))
     : null;
   if (sellingDaysByProd === null) sellingDaysByProd = await fetchReorderSellingDays(since, until);
-  const data: ReorderReports = { soldByProduct, sellingDaysByProd, sellingDaysDirect };
+  const data: ReorderReports = { soldByProduct, paidByProduct, sellingDaysByProd, sellingDaysDirect };
   // Don't cache a total failure (both null) — let the next load retry.
   if (soldByProduct || sellingDaysByProd) _reorderReportCache = { at: Date.now(), shop, since, until, data };
   return data;
@@ -11913,7 +11926,7 @@ async function getReorderReports(shop: string, token: string, since: string, unt
 // and caches it, so ranking every product by weeks-of-cover doesn't cost one
 // Shopify call per product. Size labels reuse the same logic as the packing
 // list so they line up with the sell-through variant labels.
-type ReorderStockProduct = { id: string; title: string; imageUrl: string | null; productType: string; vendor: string; tags: string[]; publishedAt: string | null; sizes: Array<{ size: string; stock: number }> };
+type ReorderStockProduct = { id: string; title: string; imageUrl: string | null; productType: string; vendor: string; tags: string[]; publishedAt: string | null; sizes: Array<{ size: string; stock: number }>; fullPrice: number | null };
 let _reorderStockCache: { at: number; shop: string; products: ReorderStockProduct[] } | null = null;
 const REORDER_STOCK_TTL_MS = 10 * 60 * 1000;
 async function getAllShopifyProductsWithInventory(shop: string, accessToken: string, force = false): Promise<ReorderStockProduct[]> {
@@ -11935,7 +11948,7 @@ async function getAllShopifyProductsWithInventory(shop: string, accessToken: str
             createdAt
             featuredImage { url }
             variants(first: 100) {
-              nodes { title sku inventoryQuantity selectedOptions { name value } }
+              nodes { title sku inventoryQuantity price compareAtPrice selectedOptions { name value } }
             }
           }
         }
@@ -11962,7 +11975,13 @@ async function getAllShopifyProductsWithInventory(shop: string, accessToken: str
         sizes.push({ size, stock: Math.max(0, Number(v.inventoryQuantity ?? 0) || 0) });
       }
       if (!sizes.length) continue;   // no size-bearing variants → not reorder-planned here
-      products.push({ id: String(node.id), title: String(node.title ?? ""), productType: String(node.productType ?? "").trim(), vendor: String(node.vendor ?? "").trim(), tags: Array.isArray(node.tags) ? node.tags.map((t: unknown) => String(t)) : [], publishedAt: node.publishedAt ?? node.createdAt ?? null, imageUrl: node.featuredImage?.url ?? null, sizes });
+      // Full (regular) price: the higher of price / compare-at across variants.
+      let fullPrice: number | null = null;
+      for (const v of variantNodes) {
+        const pr = Math.max(Number(v.price) || 0, Number(v.compareAtPrice) || 0);
+        if (pr > 0 && (fullPrice == null || pr > fullPrice)) fullPrice = pr;
+      }
+      products.push({ fullPrice, id: String(node.id), title: String(node.title ?? ""), productType: String(node.productType ?? "").trim(), vendor: String(node.vendor ?? "").trim(), tags: Array.isArray(node.tags) ? node.tags.map((t: unknown) => String(t)) : [], publishedAt: node.publishedAt ?? node.createdAt ?? null, imageUrl: node.featuredImage?.url ?? null, sizes });
     }
     if (!conn.pageInfo?.hasNextPage) break;
     cursor = conn.pageInfo.endCursor ?? null;
@@ -39241,7 +39260,7 @@ function UsaStockPanel({ orders, shopDomain, search = "" }: { orders: Order[]; s
 // Products Restock or JJ On Order based on the product's vendor. Stock is live
 // Shopify; sell-through comes from the analytics dashboard.
 type ReorderOnOrderEntry = { orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number };
-type ReorderOverviewProduct = { id: string; title: string; productType?: string; vendor?: string; imageUrl: string | null; shop: string; sizes: Array<{ size: string; stock: number; unitsSold: number }>; totalStock: number; totalSold: number; effectiveDays?: number; weeksCover: number | null; firstSoldDate?: string | null; daysSource?: "sold" | "release" | "window"; onOrder?: { entries: ReorderOnOrderEntry[]; bySize: Record<string, number> } };
+type ReorderOverviewProduct = { id: string; title: string; productType?: string; vendor?: string; imageUrl: string | null; shop: string; sizes: Array<{ size: string; stock: number; unitsSold: number }>; totalStock: number; totalSold: number; effectiveDays?: number; weeksCover: number | null; firstSoldDate?: string | null; daysSource?: "sold" | "release" | "window"; avgPrice?: number | null; fullPrice?: number | null; onOrder?: { entries: ReorderOnOrderEntry[]; bySize: Record<string, number> } };
 function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = false }: { search?: string; restockSettings: RestockSettings; canManagePreorder?: boolean }) {
   const overviewFetcher = useFetcher<{ ok?: boolean; products?: ReorderOverviewProduct[]; productTypes?: string[]; productTags?: string[]; page?: number; pageCount?: number; totalProducts?: number; pageSize?: number; lookbackDays?: number; salesAvailable?: boolean }>();
   const pushFetcher = useFetcher<{ success?: boolean; orderId?: number } & Record<string, unknown>>();
@@ -39271,7 +39290,7 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
   const [manualQty, setManualQty] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // Click a column header to sort ("" = default server order, most urgent first).
-  const [sortCol, setSortCol] = useState<"" | "product" | "type" | "daysStock" | "inStock" | "sold" | "rate">("");
+  const [sortCol, setSortCol] = useState<"" | "product" | "type" | "daysStock" | "inStock" | "sold" | "avgPrice" | "rate">("");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   // Per-country sold breakdown, fetched lazily when a product row is expanded.
   const [countrySales, setCountrySales] = useState<Record<string, { loading?: boolean; rows?: Array<{ variant: string; country: string; units: number }>; countries?: string[] }>>({});
@@ -39549,6 +39568,7 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
         case "type": return (p.productType || "").toLowerCase();
         case "inStock": return p.totalStock;
         case "sold": return p.totalSold;
+        case "avgPrice": return p.avgPrice ?? (sortDir === "asc" ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY); // no sales → always last
         case "rate": return rateOfP(p);
         case "daysStock": { const r = rateOfP(p); return r > 0 ? p.totalStock / r : Number.POSITIVE_INFINITY; }
         default: return 0;
@@ -39684,6 +39704,7 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
                 <th style={{ ...th, cursor: "pointer", userSelect: "none" }} onClick={() => clickSort("inStock")} title="Sort by in stock">In stock{sortArrow("inStock")}</th>
                 <th style={{ ...th, minWidth: 180 }} title="Stock per size">Variants</th>
                 <th style={{ ...th, cursor: "pointer", userSelect: "none" }} onClick={() => clickSort("sold")} title="Sort by units sold">Sold{sortArrow("sold")}</th>
+                <th style={{ ...th, cursor: "pointer", userSelect: "none" }} onClick={() => clickSort("avgPrice")} title="Average price customers paid per piece in this time frame (after discounts and returns, incl. GST), vs the full price. Sort by it.">Avg price{sortArrow("avgPrice")}</th>
                 <th style={{ ...th, cursor: "pointer", userSelect: "none" }} onClick={() => clickSort("rate")} title="Sort by sold per day">Sold/day{sortArrow("rate")}</th>
                 <th style={th}>Days cover</th>
                 <th style={th}>Sell until</th>
@@ -39693,8 +39714,8 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
               </tr>
             </thead>
             <tbody>
-              {firstLoad && <tr><td colSpan={12} style={{ ...cell, color: "#94a3b8", padding: "28px 10px" }}>Loading products…</td></tr>}
-              {!firstLoad && products.length === 0 && <tr><td colSpan={12} style={{ ...cell, color: "#94a3b8", padding: "28px 10px" }}>No products match.</td></tr>}
+              {firstLoad && <tr><td colSpan={13} style={{ ...cell, color: "#94a3b8", padding: "28px 10px" }}>Loading products…</td></tr>}
+              {!firstLoad && products.length === 0 && <tr><td colSpan={13} style={{ ...cell, color: "#94a3b8", padding: "28px 10px" }}>No products match.</td></tr>}
               {sortedProducts.map((p) => {
                 const isOpen = expanded.has(p.id);
                 // Per-size sold is only fetched (and only needed) once a row is
@@ -39736,6 +39757,21 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
                         </div>
                       </td>
                       <td style={cell}>{p.totalSold}</td>
+                      <td style={{ ...cell, whiteSpace: "nowrap" }} title={p.avgPrice != null ? `Paid on average per piece over ${lookbackDays} days (after discounts and returns, incl. GST)${p.fullPrice ? ` · full price $${p.fullPrice.toFixed(2)}` : ""}` : "No sales in this time frame"}>
+                        {p.avgPrice != null ? (() => {
+                          const off = p.fullPrice && p.fullPrice > 0 ? Math.round((1 - p.avgPrice / p.fullPrice) * 100) : null;
+                          return (
+                            <>
+                              <div style={{ fontWeight: 700 }}>${p.avgPrice.toFixed(2)}</div>
+                              {p.fullPrice ? (
+                                <div style={{ fontSize: 11, color: off != null && off >= 15 ? "#b91c1c" : "#64748b", fontWeight: 600 }}>
+                                  of ${p.fullPrice.toFixed(0)}{off != null && off > 0 ? ` · −${off}%` : ""}
+                                </div>
+                              ) : null}
+                            </>
+                          );
+                        })() : <span style={{ color: "#cbd5e1" }}>—</span>}
+                      </td>
                       <td
                         style={{ ...cell, color: "#0f766e", cursor: "pointer", textDecoration: "underline dotted", textUnderlineOffset: 3 }}
                         title="Click to see the first-sold date and how many days this rate divides by"
@@ -39771,7 +39807,7 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
                     </tr>
                     {isOpen && (
                       <tr>
-                        <td colSpan={12} style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0", padding: "10px 16px 14px 38px" }}>
+                        <td colSpan={13} style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0", padding: "10px 16px 14px 38px" }}>
                           {!calc.haveSizes ? (
                             <div style={{ padding: "8px 2px 4px", fontSize: 12.5, color: "#94a3b8" }}>Loading size breakdown…</div>
                           ) : (
