@@ -7,7 +7,7 @@
  * WRITE tools never change anything directly. Each write is two steps:
  *   1. preview_*  → validates, checks for duplicates, snapshots the current
  *                   values and stores a pending change. Nothing is written.
- *   2. confirm_change(change_id) → only after Koku explicitly approves in chat.
+ *   2. confirm_change(change_id) → only after the user explicitly approves in chat.
  *      Re-checks that nothing changed since the preview, executes through the
  *      portal's own action handler, and records before/after in McpAuditLog.
  * A change id can be confirmed once only, which is also what stops a retried
@@ -241,9 +241,9 @@ async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: u
       expires_at: expiresAt.toISOString(),
       summary,
       preview,
-      next_step: "Show this preview to Koku and ask for an explicit yes. Only after he approves, call confirm_change with this change_id. Do not confirm on your own.",
+      next_step: "Show this preview to the user and ask for an explicit yes. Only after they approve, call confirm_change with this change_id. Do not confirm on your own.",
     },
-    text: `${summary}\n\nNothing has been changed yet. Ask Koku to approve, then call confirm_change with change_id ${id}.`,
+    text: `${summary}\n\nNothing has been changed yet. Ask the user to approve, then call confirm_change with change_id ${id}.`,
   };
 }
 
@@ -742,7 +742,7 @@ const readTools: ToolDef[] = [
   {
     name: "list_pending_changes",
     title: "Pending changes",
-    description: "Previewed changes still waiting for Koku's approval.",
+    description: "Previewed changes still waiting for the user's approval.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     scope: "portal:read",
     annotations: { readOnlyHint: true, openWorldHint: false },
@@ -755,7 +755,7 @@ const readTools: ToolDef[] = [
 
 // ─── Preview (write step 1) ─────────────────────────────────────────────────
 
-const PREVIEW_NOTE = "Nothing is changed by this tool. It returns a change_id that needs Koku's explicit approval and a confirm_change call.";
+const PREVIEW_NOTE = "Nothing is changed by this tool. It returns a change_id that needs the user's explicit approval and a confirm_change call.";
 
 async function deletableOrderSnapshot(id: number) {
   const order = await loadOrder(id);
@@ -827,7 +827,7 @@ const previewTools: ToolDef[] = [
   {
     name: "preview_send_staff_message",
     title: "Send a message to portal staff",
-    description: `Prepares a NEW message to one or more staff members (e.g. "ask Girish when the Olive fabric arrives"). Resolve names with list_staff_users first. The message is posted on the given order so it rings each recipient's in-portal notification bell, and is clearly tagged as sent by ChatGPT for Koku. Posts to factory notes (which the factory sees) by default. To reply inside an existing conversation, use preview_staff_thread_reply instead. ${PREVIEW_NOTE}`,
+    description: `Prepares a NEW message to one or more staff members (e.g. "ask Girish when the Olive fabric arrives"). Resolve names with list_staff_users first. The message is posted on the given order so it rings each recipient's in-portal notification bell, and is clearly tagged as sent by AI for the signed-in portal user. Posts to factory notes (which the factory sees) by default. To reply inside an existing conversation, use preview_staff_thread_reply instead. ${PREVIEW_NOTE}`,
     inputSchema: {
       type: "object",
       properties: {
@@ -857,7 +857,7 @@ const previewTools: ToolDef[] = [
       // portal's @-tag matcher lands on exactly that person even when two staff
       // share a first name.
       const mentions = match.users.map((u) => "@" + u.name.replace(/\s+/g, ""));
-      const noteBody = `${mentions.join(" ")} ${message} — sent by ChatGPT for Koku`;
+      const noteBody = `${mentions.join(" ")} ${message} — sent by AI for ${ctx.principal.portalUserName || "Koku"}`;
       // Verify the composed @-tags resolve to exactly the intended recipients, so
       // the message can never silently notify the wrong person or nobody.
       const taggedIds = new Set(taggedUsersFromText(noteBody, users).map((u) => u.id));
@@ -934,9 +934,9 @@ const previewTools: ToolDef[] = [
             status: "blocked_possible_duplicate",
             product: product.title,
             existing_open_orders: dups.map((d) => ({ order_id: d.id, production_status: d.supplierStatus, total_qty: d.totalQty })),
-            advice: "This product already has an open order on order / in production. Prefer preview_amend_order_quantities on that order. Only if Koku explicitly wants a separate order, call again with allow_duplicate: true.",
+            advice: "This product already has an open order on order / in production. Prefer preview_amend_order_quantities on that order. Only if the user explicitly wants a separate order, call again with allow_duplicate: true.",
           },
-          text: `Blocked: ${product.title} already has open order(s) ${dups.map((d) => `#${d.id} (${d.supplierStatus}, ${d.totalQty} pcs)`).join(", ")}. Amend instead, or ask Koku whether he really wants a second order.`,
+          text: `Blocked: ${product.title} already has open order(s) ${dups.map((d) => `#${d.id} (${d.supplierStatus}, ${d.totalQty} pcs)`).join(", ")}. Amend instead, or ask the user whether they really want a second order.`,
         };
       }
       const payload = { productId: product.id, productTitle: product.title, shop: product.shop ?? null, imageUrl: product.imageUrl, variants: product.variants, qtys: q.qtys, supplier, priority: priority ?? null, eta: eta ?? null, destination: destination ?? null, notes: notes ?? null, allowDuplicate: args.allow_duplicate === true };
@@ -1117,7 +1117,7 @@ const previewTools: ToolDef[] = [
       if (!rows.length) throw new ToolInputError(`"${fabric}" is not on that sheet/row`);
       if (rows.length > 1) {
         const list = rows.map((r) => `sheet_id ${r.sheet_id} row_index ${r.row_index} (${r.sheet}${r.fabric_type ? `, ${r.fabric_type}` : ""})`).join("; ");
-        throw new ToolInputError(`"${fabric}" is on ${rows.length} rows: ${list}. Ask Koku which one, then call again with sheet_id and row_index.`);
+        throw new ToolInputError(`"${fabric}" is on ${rows.length} rows: ${list}. Ask the user which one, then call again with sheet_id and row_index.`);
       }
       const row = rows[0];
       const next = appendNote(row.notes, note);
@@ -1195,7 +1195,7 @@ const confirmTools: ToolDef[] = [
   {
     name: "confirm_change",
     title: "Apply an approved change",
-    description: "Applies a previewed change to the Production Portal. ONLY call this after Koku has seen the preview in this conversation and explicitly said yes to it. Each change_id works once.",
+    description: "Applies a previewed change to the Production Portal. ONLY call this after the user has seen the preview in this conversation and explicitly said yes to it. Each change_id works once.",
     inputSchema: { type: "object", properties: { change_id: { type: "string" } }, required: ["change_id"], additionalProperties: false },
     scope: "portal:write",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1268,7 +1268,7 @@ const confirmTools: ToolDef[] = [
   {
     name: "cancel_change",
     title: "Discard a previewed change",
-    description: "Discards a previewed change Koku did not approve.",
+    description: "Discards a previewed change the user did not approve.",
     inputSchema: { type: "object", properties: { change_id: { type: "string" } }, required: ["change_id"], additionalProperties: false },
     scope: "portal:write",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },

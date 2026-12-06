@@ -216,7 +216,7 @@ describe("MCP JSON-RPC", () => {
     const result = r!.result as Record<string, any>;
     assert.equal(result.protocolVersion, "2025-06-18");
     assert.ok(result.capabilities.tools);
-    assert.match(result.instructions, /confirm_change only after Koku/);
+    assert.match(result.instructions, /confirm_change only after the user/);
   });
 
   test("unknown protocol version falls back to the newest", async () => {

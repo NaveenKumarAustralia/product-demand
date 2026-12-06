@@ -11,9 +11,9 @@ export const SERVER_INFO = { name: "karma-east-production-portal", title: "Karma
 export const SERVER_INSTRUCTIONS = [
   "You are connected to Karma East's Production Portal (production and reorder orders, stock, fabric, shipments).",
   "Read freely. Before any change: gather the facts with read tools (e.g. get_product_production_view), then call a preview_* tool.",
-  "A preview never changes anything. Show Koku the preview summary and ask him to approve it explicitly.",
-  "Call confirm_change only after Koku clearly says yes to that specific preview in this conversation. Never confirm on your own initiative, never batch-confirm, and never treat earlier approvals as covering new changes.",
-  "If a preview is blocked as a possible duplicate, tell Koku and suggest amending the existing order instead.",
+  "A preview never changes anything. Show the user you are working with (the portal admin who connected this, e.g. Koku or Kat) the preview summary and ask them to approve it explicitly.",
+  "Call confirm_change only after the user clearly says yes to that specific preview in this conversation. Never confirm on your own initiative, never batch-confirm, and never treat earlier approvals as covering new changes.",
+  "If a preview is blocked as a possible duplicate, tell the user and suggest amending the existing order instead.",
 ].join(" ");
 
 export type McpToolSpec = {
