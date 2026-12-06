@@ -1,3 +1,4 @@
+import { firstOrderApprovalFields } from "./first-order-approval-fields.js";
 import { approvalPreviewDigest } from "./approval-preview-binding.js";
 import { normalizePortalAuthUsers, canReadPortalPage, canReadPortalCollectionKind, canReadPortalSupplierOrderParent, canReadPortalSampleNoteParent } from "./portal-session.server.mjs";
 
@@ -55,6 +56,26 @@ export async function staffReplyCellAllowed(tx, users, portalUserId, snapshot) {
 }
 
 export async function storedReplyCellAllowed(tx, users, portalUserId, change) {
+  if (change.kind === "first_order_staff_message") {
+    const p = firstOrderApprovalFields(change);
+    if (!p || !Array.isArray(users) || change.portalUserId !== portalUserId) return false;
+    const directory = normalizePortalAuthUsers(users);
+    if (directory.length !== users.length) return false;
+    const order = await tx.supplierOrder.findUnique({where:{id:p.expected.id},select:{
+      id:true,supplier:true,productId:true,productTitle:true,notes:true,factoryNotes:true
+    }});
+    if (!order || ["id","supplier","productId","productTitle"].some(k => order[k] !== p.expected[k])) return false;
+    const column = p.expected.field === "notes" ? "notes" : "factoryNotes";
+    if (order[column] !== p.expected.note) return false;
+    const page = order.supplier.trim().toLowerCase() === "jj" ? "jj-restock" : "restock";
+    const actor = directory.find(u => u.id === portalUserId);
+    if (!actor?.admin || actor.id === "mcp-chatgpt" || !canReadPortalPage(actor,page)) return false;
+    if (p.recipients.some(r => {
+      const user = directory.find(u => u.id === r.id);
+      return !user || user.id === "__note__" || user.name !== r.name || !canReadPortalPage(user,page);
+    })) return false;
+    return await tx.portalMessage.count({where:{entityType:"supplier_order",orderId:order.id,entityKey:null,field:p.expected.field}}) === 0;
+  }
   return change.kind !== "staff_reply" || await staffReplyCellAllowed(tx, users, portalUserId, change.before);
 }
 

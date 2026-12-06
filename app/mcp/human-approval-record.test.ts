@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { approvalAuthorityMatches, recordStoredApproval, staffReplyScopeAllowed } from "./human-approval-record.js";
+import { approvalAuthorityMatches, recordStoredApproval, staffReplyScopeAllowed, storedReplyCellAllowed } from "./human-approval-record.js";
 
 test("human approval authority rejects stale, ambiguous or unauthorized grants", () => {
   const now = new Date("2026-11-29T00:00:00Z");
@@ -52,4 +52,28 @@ test("fabric reply permission follows current Fabric page grant", () => {
   assert.equal(approvalAuthorityMatches([allowed], [token], newMessage, "owner", now), true);
   assert.equal(approvalAuthorityMatches([user], [token], newMessage, "owner", now), false);
   assert.equal(approvalAuthorityMatches([{ ...user, role: "superadmin" }], [token], newMessage, "owner", now), true);
+});
+
+test("first order approval disclosure uses current exact order, note, staff and department", async () => {
+  const expected = {id:12,supplier:"JJ",productId:"product",productTitle:"Fixture",field:"notes",note:null};
+  const change = {kind:"first_order_staff_message",status:"pending",portalUserId:"owner",before:expected,
+    payload:{expected,message:"Check",recipients:[{id:"staff",name:"Staff One"}],
+      postedText:"@StaffOne Check — sent by ChatGPT for Koku"}};
+  const owner = {id:"owner",name:"Owner",role:"admin",active:true,pageAccess:{"jj-restock":true}};
+  const staff = {id:"staff",name:"Staff One",role:"user",active:true,pageAccess:{"jj-restock":true}};
+  const order = {...expected,notes:null,factoryNotes:"keep"};
+  const check = (users, current=order, count=0, preview=change) => storedReplyCellAllowed({
+    supplierOrder:{findUnique:async()=>current},portalMessage:{count:async()=>count}
+  },users,"owner",preview);
+  assert.equal(await check([owner,staff]),true);
+  assert.equal(await check([{...owner,pageAccess:{restock:true}},staff]),false);
+  assert.equal(await check([owner,{...staff,pageAccess:{restock:true}}]),false);
+  assert.equal(await check([owner,{...staff,active:false}]),false);
+  assert.equal(await check([owner,{...staff,name:"Renamed"}]),false);
+  assert.equal(await check([owner,staff,staff]),false);
+  assert.equal(await check([owner,staff],{...order,productId:"different"}),false);
+  assert.equal(await check([owner,staff],{...order,notes:"existing"}),false);
+  assert.equal(await check([owner,staff],order,1),false);
+  assert.equal(await check([owner,staff],order,0,{...change,portalUserId:"other"}),false);
+  assert.equal(await check([owner,staff],order,0,{...change,payload:{...change.payload,postedText:"tampered"}}),false);
 });

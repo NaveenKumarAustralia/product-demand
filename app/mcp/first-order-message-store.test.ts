@@ -65,11 +65,10 @@ test("approved order message saves canonical read note, unread bell, activity, a
  assert.equal(db.options.isolationLevel,"Serializable");
  const before=db.state;assert.equal(await run(db),null);assert.deepEqual(db.state,before);
 });
-for(const opts of [{noConsent:true},{tampered:true}]){
+for(const opts of [{noConsent:true},{tampered:true},{existing:true},{stale:true},{revoked:true}]){
  test("invalid consent blocks all writes "+Object.keys(opts)[0],async()=>{const db=fake(opts),before=db.state;assert.equal(await run(db),null);assert.deepEqual(db.state,before);});
 }
 for(const [opts,error] of [
- [{existing:true},/Existing/],[{stale:true},/Note changed/],[{revoked:true},/Recipient/],
  [{conflict:true},/Order changed/],[{notifyFail:true},/notification failure/],[{partial:true},/Incomplete/],
  [{activityFail:true},/activity failure/],[{finishFail:true},/outcome persistence/],[{auditFail:true},/audit failure/]
 ]){
