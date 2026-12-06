@@ -190,9 +190,37 @@ test("built OAuth/MCP routes enforce real DB grant scope, revocation, replay and
     assert.ok(staff.structuredContent.staff.some(u => u.id === "ci-staff"));
     assert.ok(staff.structuredContent.staff.every(u => Object.keys(u).every(k => ["id","name"].includes(k))));
     const args = { to: ["ci-staff"], message: "Synthetic only", order_id: 2147483647 };
-    const write = await call("preview_send_staff_message", args, tokens.access_token);
-    assert.equal(write.isError, true);
-    assert.match(write.structuredContent.error, /not found/i);
+    // Missing, inaccessible and unsafe targets deliberately have one public
+    // denial; do not disclose whether an order exists to an ungranted caller.
+    const firstMessageDenial = "Cannot prepare a new message: check current order and recipient permissions, and use a thread reply if a note or conversation already exists.";
+    const denialOrder = await db.supplierOrder.create({data:{
+      shop:"ci-test",supplier:"Karma East",productId:"ci-first-message-denial",productTitle:"CI private first-message fixture"
+    }});
+    try {
+      const snapshot = async () => ({
+        order: await db.supplierOrder.findUniqueOrThrow({where:{id:denialOrder.id}}),
+        pending: await db.mcpPendingChange.count(),
+        messages: await db.portalMessage.count()
+      });
+      const before = await snapshot();
+      const expectDenial = async input => {
+        const denied = await call("preview_send_staff_message", input, tokens.access_token);
+        assert.equal(denied.isError, true);
+        assert.equal(denied.structuredContent.error, firstMessageDenial);
+        assert.deepEqual(await snapshot(),before,"denied preview must not stage or send anything");
+      };
+      // Same response for a missing and an existing but inaccessible order.
+      await expectDenial(args);
+      await expectDenial({...args,order_id:denialOrder.id});
+      // With sender access, missing targets and recipients without the
+      // relevant department grant still cannot create previews.
+      await db.portalSetting.update({where:{key:userKey},data:{value:users.map(u=>u.id==="ci-admin"?{...u,pageAccess:{restock:true}}:u)}});
+      await expectDenial(args);
+      await expectDenial({...args,order_id:denialOrder.id});
+    } finally {
+      await db.portalSetting.update({where:{key:userKey},data:{value:users}});
+      await db.supplierOrder.delete({where:{id:denialOrder.id}});
+    }
     const narrowed = await refresh(client, tokens.refresh_token, "portal:read");
     assert.equal(narrowed.status, 200);
     const read = await narrowed.json();
