@@ -1199,11 +1199,12 @@ async function executeNote(p: { orderId: number; field: string; text: string }, 
 // Limits: destination only; never On Order / In Shipment / closed orders;
 // never send_to_us; never overwrites a destination a person set (only an
 // empty one, or one the AI itself set last). Every change is audited.
+const isJJ = (supplier: string | null | undefined) => (supplier ?? "").trim().toUpperCase() === "JJ";
 const AUTO_DEST_BLOCKED_STATUSES = new Set(["on_order", "in_shipment", "arrived_in_au", "cancelled"]);
 
 async function lastAiDestination(orderId: number): Promise<string | null | undefined> {
   const rows = await prisma.mcpAuditLog.findMany({
-    where: { entityId: String(orderId), outcome: "applied", tool: { in: ["confirm_change", "auto_set_destination"] } },
+    where: { entityId: String(orderId), outcome: "applied", tool: { in: ["confirm_change", "auto_set_destination", "auto_split_order"] } },
     orderBy: { createdAt: "desc" },
     take: 10,
   });
@@ -1239,6 +1240,7 @@ const autoTools: ToolDef[] = [
       const order = await loadOrder(id);
       if (!order) throw new ToolInputError(`Order ${id} not found`);
       if (AUTO_DEST_BLOCKED_STATUSES.has(order.supplierStatus)) throw new ToolInputError(`Order #${id} is ${order.supplierStatus}; auto marking skips it`);
+      if (isJJ(order.supplier)) throw new ToolInputError(`Order #${id} is a JJ order; auto marking skips JJ orders`);
       const opts = await restockOptions();
       const d = String(args.destination ?? "").trim().slice(0, 64);
       if (d === "send_to_us") throw new ToolInputError("send_to_us is never set automatically");
@@ -1256,6 +1258,53 @@ const autoTools: ToolDef[] = [
       return { structured: { status: "applied", order_id: id, product: order.productTitle, before: current, after: d || null }, text: `Done: order #${id} ${order.productTitle} destination ${current ?? "(none)"} → ${d || "(cleared)"}` };
     },
   },
+  {
+    name: "auto_split_order",
+    title: "Split an order: Australia part + factory part (standing approval)",
+    description: "Splits ONE order under Koku's standing approval for destination marking: the given per-size factory quantities move to a new order (same product and status) marked keep_at_factory, and the original order keeps the rest and is marked send_to_au. Uses the portal's own 'Split to destination' action (no fabric is deducted again). Same limits as auto_set_destination: switch must be on; refuses On Order / In Shipment / closed / JJ orders, send_to_us, and orders whose destination a person set.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        order_id: { type: "integer" },
+        factory_qtys: { type: "object", description: "Per-size pieces to keep at the factory, e.g. {\"XS\":5,\"S\":10}", additionalProperties: { type: "integer", minimum: 0 } },
+        reason: { type: "string", maxLength: 500 },
+      },
+      required: ["order_id", "factory_qtys"],
+      additionalProperties: false,
+    },
+    scope: "portal:write",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    handler: async (args, ctx) => {
+      if ((process.env.MCP_AUTO_DESTINATION ?? "").toLowerCase() !== "on") throw new ToolInputError("Auto destination marking is switched off in the portal (MCP_AUTO_DESTINATION).");
+      const id = int(args.order_id, "order_id", { required: true, min: 1 })!;
+      const order = await loadOrder(id);
+      if (!order) throw new ToolInputError(`Order ${id} not found`);
+      if (AUTO_DEST_BLOCKED_STATUSES.has(order.supplierStatus)) throw new ToolInputError(`Order #${id} is ${order.supplierStatus}; auto split skips it`);
+      if (isJJ(order.supplier)) throw new ToolInputError(`Order #${id} is a JJ order; auto split skips JJ orders`);
+      const current = order.destination ?? null;
+      if (current) {
+        const ai = await lastAiDestination(id);
+        if (ai === undefined || ai !== current) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
+      }
+      const raw = (args.factory_qtys ?? {}) as Record<string, unknown>;
+      const qtys: Record<string, number> = {};
+      for (const [k, v] of Object.entries(raw)) { const n = Math.floor(Number(v) || 0); if (n > 0) qtys[k] = n; }
+      if (!Object.keys(qtys).length) throw new ToolInputError("factory_qtys is empty");
+      const moving = Object.values(qtys).reduce((a, b) => a + b, 0);
+      if (moving >= order.totalQty) throw new ToolInputError("That would move the whole order; use auto_set_destination keep_at_factory instead");
+      const beforeLines = order.lines.map((l: { variantTitle: string; qtyOrdered: number }) => ({ size: l.variantTitle, ordered: l.qtyOrdered }));
+      const res = (await callPortalIntent("split_order_to_destination", { orderId: id, destination: "keep_at_factory", qtys: JSON.stringify(qtys) })) as { ok?: boolean; newOrderId?: number; error?: string } | null;
+      if (!res?.ok || !res.newOrderId) throw new Error(res?.error ?? "Portal did not split the order");
+      if (current !== "send_to_au") await callPortalIntent("update_destination", { orderId: id, value: "send_to_au" });
+      const src = await loadOrder(id);
+      const created = await loadOrder(res.newOrderId);
+      const reason = typeof args.reason === "string" ? args.reason.slice(0, 500) : undefined;
+      await audit({ ctx, tool: "auto_split_order", outcome: "applied", kind: "update_order", entityType: "SupplierOrder", entityId: String(id), input: { factory_qtys: qtys, reason }, before: { destination: current, lines: beforeLines }, after: { destination: "send_to_au", order: src ? presentOrder(src) : null, new_order_id: res.newOrderId } });
+      await audit({ ctx, tool: "auto_split_order", outcome: "applied", kind: "create_order", entityType: "SupplierOrder", entityId: String(res.newOrderId), input: { split_from: id, factory_qtys: qtys, reason }, after: { destination: "keep_at_factory", order: created ? presentOrder(created) : null } });
+      return { structured: { status: "applied", order_id: id, au_qty: src?.totalQty ?? null, new_factory_order_id: res.newOrderId, factory_qty: moving }, text: `Done: #${id} ${order.productTitle} split — ${src?.totalQty ?? "?"} pcs send_to_au, new order #${res.newOrderId} with ${moving} pcs keep_at_factory` };
+    },
+  },
+
 ];
 
 const confirmTools: ToolDef[] = [
