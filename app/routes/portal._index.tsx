@@ -296,12 +296,21 @@ type FactoryAiRank = { key: string; reason: string };
 type FactoryQtyChange = { id: string; size: string; from: number; to: number; reason: string; by: string; at: string };
 type FactoryQtyChangeMap = Record<string, FactoryQtyChange[]>;
 const FACTORY_QTY_CHANGES_KEY = "factory-qty-changes-v1";
+// FO's own Notes column (one note per order). Kept only in FO — never copied to
+// the restock order's notes. @-tags, replies and resolve work like every other
+// note cell: threads hang off entityType "factory_order", orderId 0, and the
+// order key with ":" swapped for "~" (thread keys are ":"-separated).
+const FACTORY_NOTES_KEY = "factory-notes-v1";
+const FACTORY_NOTE_ENTITY = "factory_order";
+const factoryNoteEntityKey = (orderKey: string) => orderKey.replace(/:/g, "~");
+const factoryNoteThreadKey = (orderKey: string) => `${FACTORY_NOTE_ENTITY}:0:${factoryNoteEntityKey(orderKey)}:notes`;
 type FactoryOpsData = {
   orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>;
   mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>;
   overrides: Record<string, FactoryPrioOverride>;
   manualOrder: Record<string, string[]>;
   qtyChanges: FactoryQtyChangeMap;
+  notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
 };
 
@@ -368,6 +377,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     return out;
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
+  const notesPromise = loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const qtyChangesPromise = loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
   const stagesPromise = Promise.all(FACTORY_STAGES.map((st) => loadFactoryCutting(st)))
@@ -502,7 +512,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, qtyChanges: await qtyChangesPromise, aiPlan: await aiPlanPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
 
 type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number; sale: boolean };
@@ -4321,6 +4331,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_set_note") {
+    // FO Notes column. Saved only in FO (not on the restock order).
+    if (!currentUser) return Response.json({ ok: false, error: "Not signed in" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    const value = String(form.get("value") ?? "");
+    if (!orderKey) return jsonResponse({ ok: false, error: "Missing order" });
+    const entityKey = factoryNoteEntityKey(orderKey);
+    const cur = await loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {});
+    const map: Record<string, string> = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+    if (value.trim()) map[entityKey] = value; else delete map[entityKey];
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_NOTES_KEY }, create: { key: FACTORY_NOTES_KEY, value: map }, update: { value: map } });
+    await syncEntityNoteMessages({
+      entityType: FACTORY_NOTE_ENTITY, orderId: 0, entityKey, field: "notes", text: value,
+      fromName: currentUser.name, productTitle: String(form.get("productTitle") ?? "") || null,
+    }).catch((e) => console.warn("[factory note sync] failed:", e));
+    return jsonResponse({ ok: true });
+  }
+
   if (intent === "factory_set_qty") {
     // FO → change one size's ORDER quantity (e.g. the master cut 2 extra / 2
     // less). Saved straight onto the same record the other pages read — the
@@ -4592,6 +4620,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         });
       } else {
         await syncFabricRowNote(entityKey, body, currentUser.name, title);
+      }
+      return jsonResponse({ ok: true });
+    }
+    if (entityType === FACTORY_NOTE_ENTITY) {
+      const cur = await loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {});
+      const map: Record<string, string> = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+      if (body.trim()) map[entityKey] = body; else delete map[entityKey];
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_NOTES_KEY }, create: { key: FACTORY_NOTES_KEY, value: map }, update: { value: map } });
+      if (isDelete) {
+        await prisma.portalMessage.deleteMany({ where: { entityType: FACTORY_NOTE_ENTITY, entityKey, field } });
+      } else {
+        const prev = await prisma.portalMessage.findFirst({ where: { entityType: FACTORY_NOTE_ENTITY, entityKey, field, parentMessageId: null }, select: { productTitle: true } }).catch(() => null);
+        await syncEntityNoteMessages({ entityType: FACTORY_NOTE_ENTITY, orderId: 0, entityKey, field, text: body, fromName: currentUser.name, productTitle: prev?.productTitle ?? null });
       }
       return jsonResponse({ ok: true });
     }
@@ -8092,7 +8133,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   // local state, @mention fan-out runs server-side in the action, and thread
   // count badges refresh via their own fetcher — so these edits don't need the
   // heavy loader re-run either. (This was a source of "Load failed" on save.)
-  if (intent === "update_notes" || intent === "update_factory_notes") return false;
+  if (intent === "update_notes" || intent === "update_factory_notes" || intent === "factory_set_note") return false;
   // Status is now a controlled chip (statusLocal) and ETA is an uncontrolled
   // text input — both keep their displayed value without a loader refresh.
   if (intent === "update_status" || intent === "update_eta") return false;
@@ -16214,7 +16255,7 @@ export default function PortalDashboard() {
             inboxCollectionId={jjInboxCollectionId}
           />
         ) : page === "factory-ops" ? (
-          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} search={factorySearch} />
+          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} search={factorySearch} users={users} />
         ) : !isRestockPage ? (
           <div style={s.empty}>{activePageTitle} will be set up here.</div>
         ) : (
@@ -17682,6 +17723,7 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
     const page = entityType === "collection_row" ? "collections"
       : entityType === "sample_iteration" ? "samples"
       : entityType === "fabric_row" ? "fabric"
+      : entityType === "factory_order" ? "factory-ops"
       : "restock";
     const params = new URLSearchParams({ page, thread: threadKey });
     if (entityType === "collection_row") params.set("collectionId", String(m.orderId));
@@ -17787,6 +17829,7 @@ function noteThreadHref(n: AllNoteItem): string {
   const page = entityType === "collection_row" ? "collections"
     : entityType === "sample_iteration" ? "samples"
     : entityType === "fabric_row" ? "fabric"
+    : entityType === "factory_order" ? "factory-ops"
     : "restock";
   const params = new URLSearchParams({ page, thread: threadKey });
   if (entityType === "collection_row") params.set("collectionId", String(n.orderId));
@@ -38526,6 +38569,26 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
   );
 }
 
+// FO Notes cell — same MentionableTextarea as the restock Notes column (tag with
+// @, 💬 thread drawer to reply / resolve). Saved only in FO.
+function FactoryNotesCell({ order, notes }: { order: FactoryOpsOrder; notes: { users: PortalUser[]; value: (o: FactoryOpsOrder) => string; counts: (o: FactoryOpsOrder) => { total: number; unread: number } | undefined; commit: (o: FactoryOpsOrder, next: string) => void } }) {
+  const [searchParams] = useSearchParams();
+  const threadKey = factoryNoteThreadKey(order.key);
+  const c = notes.counts(order);
+  return (
+    <MentionableTextarea
+      value={notes.value(order)}
+      users={notes.users}
+      onCommit={(next) => notes.commit(order, next)}
+      threadKey={threadKey}
+      threadCount={c?.total ?? 0}
+      threadUnread={c?.unread ?? 0}
+      autoOpenThread={searchParams.get("thread") === threadKey}
+      fillCell
+    />
+  );
+}
+
 // Cutting tab → size popup: change this size's ORDER quantity (e.g. the master
 // cut 2 extra or 2 less). Saves onto the restock order / collection row itself,
 // so Existing Products Restock and Collections show the same number. Guards
@@ -38616,8 +38679,10 @@ function FactoryQtyEdit({ order, size, current, givenOut, changes }: { order: Fa
 }
 
 function FactoryOrderTable({
-  orders, restockSettings, emptyText, cutting, urgency, pins, reorder,
+  orders, restockSettings, emptyText, cutting, urgency, pins, reorder, notes,
 }: {
+  // FO-only Notes column (next to Product): @-tag, reply, resolve.
+  notes?: { users: PortalUser[]; value: (o: FactoryOpsOrder) => string; counts: (o: FactoryOpsOrder) => { total: number; unread: number } | undefined; commit: (o: FactoryOpsOrder, next: string) => void };
   // Number column with drag / tick + move, like the Collections sheet.
   // save(keys) gets the full new top-to-bottom order; reset() goes back to the
   // AI / rule order. Left out (Ready tab) → plain numbers, no moving.
@@ -38791,6 +38856,7 @@ function FactoryOrderTable({
             <th style={{ ...fo.gth, width: 124 }}>Picture</th>
             <th style={{ ...fo.gth, width: 124 }}>Fabric</th>
             <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
+            {notes ? <th style={{ ...fo.gth, width: 200, minWidth: 200 }}>Notes</th> : null}
             <th style={fo.gth}>SKU</th>
             <th style={fo.gth}>Barcode</th>
             {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 60, fontSize: 14, color: "#111827" }}>{k}</th>)}
@@ -38911,6 +38977,11 @@ function FactoryOrderTable({
                     </button>
                   ) : null}
                 </td>
+                {notes ? (
+                  <td style={{ ...fo.gtd, height: 1, padding: 0, position: "relative", verticalAlign: "top", overflow: "visible", width: 200, minWidth: 200 }}>
+                    <FactoryNotesCell order={o} notes={notes} />
+                  </td>
+                ) : null}
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.skus.length ? "#111827" : "#cbd5e1" }}>{o.skus.length ? o.skus.join("\n") : "—"}</td>
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.barcodes.length ? "#111827" : "#cbd5e1" }}>{o.barcodes.length ? o.barcodes.join("\n") : "—"}</td>
                 {sizeCols.map((k) => {
@@ -39132,13 +39203,47 @@ function applyFactoryManualOrder(auto: FactoryOpsOrder[], saved: string[] | unde
 }
 
 function FactoryOperationsPanel({
-  data, restockSettings, shopDomain, search = "",
+  data, restockSettings, shopDomain, search = "", users = [],
 }: {
   data: FactoryOpsData | null;
   restockSettings: RestockSettings;
   shopDomain: string | null;
   search?: string;
+  users?: PortalUser[];
 }) {
+  // ── FO Notes column (FO-only; never copied to the restock order) ──
+  const [noteMap, setNoteMap] = useState<Record<string, string>>(() => data?.notes ?? {});
+  useEffect(() => { if (data?.notes) setNoteMap(data.notes); }, [data?.notes]);
+  const noteFetcher = useFetcher();
+  const threadCountsFetcher = useFetcher<{ counts: Array<{ key: string; total: number; unread: number }> }>();
+  const loadThreadCounts = () => threadCountsFetcher.load(`/api/portal-thread-counts?entityType=${FACTORY_NOTE_ENTITY}`);
+  useEffect(() => { loadThreadCounts(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const key = (event as CustomEvent<{ threadKey?: string }>).detail?.threadKey ?? "";
+      if (key.startsWith(`${FACTORY_NOTE_ENTITY}:`)) loadThreadCounts();
+    };
+    document.addEventListener("portal-thread-content-changed", handler);
+    return () => document.removeEventListener("portal-thread-content-changed", handler);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Reload the 💬 counts shortly after a note save (the server fans out tags).
+  useEffect(() => { if (noteFetcher.state === "idle" && noteFetcher.data) loadThreadCounts(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [noteFetcher.state, noteFetcher.data]);
+  const threadCounts = useMemo(() => {
+    const m = new Map<string, { total: number; unread: number }>();
+    for (const c of threadCountsFetcher.data?.counts ?? []) m.set(c.key, { total: c.total, unread: c.unread });
+    return m;
+  }, [threadCountsFetcher.data]);
+  const notesProp = {
+    users,
+    value: (o: FactoryOpsOrder) => noteMap[factoryNoteEntityKey(o.key)] ?? "",
+    counts: (o: FactoryOpsOrder) => threadCounts.get(factoryNoteThreadKey(o.key)),
+    commit: (o: FactoryOpsOrder, next: string) => {
+      const ek = factoryNoteEntityKey(o.key);
+      setNoteMap((cur) => { const n = { ...cur }; if (next.trim()) n[ek] = next; else delete n[ek]; return n; });
+      submitPortalCell(noteFetcher, { intent: "factory_set_note", orderKey: o.key, productTitle: o.productTitle, value: next });
+    },
+  };
   // Header search: an order matches on product, collection, fabric, SKU,
   // barcode, or the name of anyone it was given to at this stage.
   const q = search.trim().toLowerCase();
@@ -39244,6 +39349,20 @@ function FactoryOperationsPanel({
     const prev = FACTORY_STAGES[i - 1];
     return { orders: prioritySort(readyFor(prev), st), capacity: doneAt(prev) };
   };
+  // Opened from the bell / All Notes (?thread=factory_order:0:<key>:notes):
+  // switch to the tab where that order is, so its note cell can open.
+  const threadParam = searchParams.get("thread") ?? "";
+  useEffect(() => {
+    if (!data || !threadParam.startsWith(`${FACTORY_NOTE_ENTITY}:`)) return;
+    const orderKey = (threadParam.split(":")[2] ?? "").replace(/~/g, ":");
+    if (!orderKey) return;
+    const has = (list: FactoryOpsOrder[]) => list.some((o) => o.key === orderKey);
+    let want: FactoryTabId | null = null;
+    for (const st of [...FACTORY_STAGES].reverse()) if (has(stageView(st).orders)) { want = st; break; }
+    if (!want && has(readyFor("packing"))) want = "ready";
+    if (want && want !== tab) setTab(want);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadParam, data]);
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
   }
@@ -39276,7 +39395,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
             <p style={fo.sectionNote}><strong>Your own order:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen &mdash; same as Collections. Each tab keeps its own order; new orders slot in where the AI would put them. <strong>Reset to AI order</strong> undoes it.</p>
           </FactoryHelp>
-          <FactoryOrderTable orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
+          <FactoryOrderTable notes={notesProp} orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
@@ -39287,6 +39406,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Next they go into a shipment; once the shipment is loaded on Shopify they drop off this page.</p>
           </FactoryHelp>
           <FactoryOrderTable
+            notes={notesProp}
             orders={searchOrders(readyFor("packing"), data.stages.packing)}
             restockSettings={restockSettings}
             shopDomain={shopDomain}
@@ -39308,6 +39428,7 @@ function FactoryOperationsPanel({
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
             </FactoryHelp>
             <FactoryOrderTable
+              notes={notesProp}
               orders={searchOrders(view.orders, data.stages[st])}
               restockSettings={restockSettings}
               shopDomain={shopDomain}
