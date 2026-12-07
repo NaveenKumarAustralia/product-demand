@@ -159,6 +159,50 @@ async function getPhysicalAvailable(shop: string, accessToken: string, variantId
   return Math.max(0, Math.floor(available));
 }
 
+// Gift vouchers / gift cards are digital and legitimately "out of stock"
+// forever, so the storefront must never show the pre-order or back-in-stock
+// (notify me) box on them. Cached per variant to avoid an extra Admin API call
+// on every product-page view.
+const GIFT_TITLE_RE = /gift\s*(voucher|card)|e-?gift/i;
+const giftCardCache = new Map<string, { value: boolean; at: number }>();
+const GIFT_CACHE_MS = 6 * 60 * 60 * 1000;
+
+async function isGiftCardVariant(shop: string, variantId: string): Promise<boolean> {
+  const key = `${shop}|${variantId.replace(/[^0-9]/g, "") || variantId}`;
+  const cached = giftCardCache.get(key);
+  if (cached && Date.now() - cached.at < GIFT_CACHE_MS) return cached.value;
+  try {
+    const accessToken = await getOfflineSession(shop);
+    const response = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": accessToken },
+      body: JSON.stringify({
+        query: `#graphql
+          query PreorderGiftCardCheck($id: ID!) {
+            productVariant(id: $id) { product { isGiftCard title productType } }
+          }
+        `,
+        variables: { id: variantGid(variantId) },
+      }),
+    });
+    if (!response.ok) return false;
+    const json = await response.json() as {
+      data?: { productVariant?: { product?: { isGiftCard?: boolean; title?: string; productType?: string } } };
+    };
+    const product = json.data?.productVariant?.product;
+    const value = Boolean(
+      product?.isGiftCard ||
+      GIFT_TITLE_RE.test(String(product?.title ?? "")) ||
+      GIFT_TITLE_RE.test(String(product?.productType ?? "")),
+    );
+    giftCardCache.set(key, { value, at: Date.now() });
+    return value;
+  } catch (error) {
+    console.warn("[preorder storefront] gift card check failed:", error);
+    return false;
+  }
+}
+
 export async function getStorefrontPreorderState(input: {
   shop: string;
   variantId: string;
@@ -167,6 +211,17 @@ export async function getStorefrontPreorderState(input: {
   const shop = String(input.shop ?? "").trim();
   const variantId = String(input.variantId ?? "").trim();
   if (!shop || !variantId) throw new Error("Shop and variant are required.");
+
+  // Never show pre-order / back-in-stock on gift vouchers.
+  if (await isGiftCardVariant(shop, variantId)) {
+    return {
+      ok: true as const,
+      market: input.market,
+      variantId,
+      locationId: null,
+      state: { state: "in_stock" as const, physicalAvailable: 0 },
+    };
+  }
 
   // OrderLine.variantId is stored as a Shopify GID (gid://shopify/ProductVariant/N)
   // because it comes from the Admin GraphQL API, but the storefront sends the bare
