@@ -1191,6 +1191,73 @@ async function executeNote(p: { orderId: number; field: string; text: string }, 
   return { entityId: String(p.orderId), after: presentOrder(after) };
 }
 
+
+// ─── Standing approval: destination marking ─────────────────────────────────
+// Koku gave a standing approval (7 Dec 2026) for the AI to set restock
+// destinations by itself, so the Mon/Wed/Fri marking can run unattended.
+// It is OFF unless the Railway variable MCP_AUTO_DESTINATION is "on".
+// Limits: destination only; never On Order / In Shipment / closed orders;
+// never send_to_us; never overwrites a destination a person set (only an
+// empty one, or one the AI itself set last). Every change is audited.
+const AUTO_DEST_BLOCKED_STATUSES = new Set(["on_order", "in_shipment", "arrived_in_au", "cancelled"]);
+
+async function lastAiDestination(orderId: number): Promise<string | null | undefined> {
+  const rows = await prisma.mcpAuditLog.findMany({
+    where: { entityId: String(orderId), outcome: "applied", tool: { in: ["confirm_change", "auto_set_destination"] } },
+    orderBy: { createdAt: "desc" },
+    take: 10,
+  });
+  for (const r of rows) {
+    const after = r.after as Record<string, unknown> | null;
+    if (after && Object.prototype.hasOwnProperty.call(after, "destination")) return (after.destination as string | null) ?? null;
+  }
+  return undefined;
+}
+
+const autoTools: ToolDef[] = [
+  {
+    name: "auto_set_destination",
+    title: "Set a restock destination (standing approval)",
+    description: "Sets ONE order's destination immediately, without a preview, under Koku's standing approval for destination marking. Only works when the portal's auto-destination switch is on. Refuses On Order / In Shipment / closed orders, send_to_us, and any order whose current destination was set by a person. Use only for the restock destination-marking job; everything else still needs preview + confirm_change.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        order_id: { type: "integer" },
+        destination: { type: "string", description: "send_to_au, keep_at_factory, send_to_aus_sea or aus_sea_jan; empty string clears an AI-set destination" },
+        reason: { type: "string", maxLength: 500 },
+      },
+      required: ["order_id", "destination"],
+      additionalProperties: false,
+    },
+    scope: "portal:write",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    handler: async (args, ctx) => {
+      if ((process.env.MCP_AUTO_DESTINATION ?? "").toLowerCase() !== "on") {
+        throw new ToolInputError("Auto destination marking is switched off in the portal (MCP_AUTO_DESTINATION). Use preview_update_order + confirm_change instead.");
+      }
+      const id = int(args.order_id, "order_id", { required: true, min: 1 })!;
+      const order = await loadOrder(id);
+      if (!order) throw new ToolInputError(`Order ${id} not found`);
+      if (AUTO_DEST_BLOCKED_STATUSES.has(order.supplierStatus)) throw new ToolInputError(`Order #${id} is ${order.supplierStatus}; auto marking skips it`);
+      const opts = await restockOptions();
+      const d = String(args.destination ?? "").trim().slice(0, 64);
+      if (d === "send_to_us") throw new ToolInputError("send_to_us is never set automatically");
+      if (d && opts.destinations.length && !opts.destinations.includes(d)) throw new ToolInputError(`destination must be one of ${opts.destinations.join(", ")}`);
+      const current = order.destination ?? null;
+      if (current === "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
+      if (current) {
+        const ai = await lastAiDestination(id);
+        if (ai === undefined || ai !== current) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
+      }
+      if ((d || null) === current) return { structured: { status: "unchanged", order_id: id, destination: current }, text: `Order #${id} already ${current ?? "(none)"}` };
+      const reason = typeof args.reason === "string" ? args.reason.slice(0, 500) : undefined;
+      const result = await executeUpdate({ orderId: id, set: { destination: d } }, { destination: current });
+      await audit({ ctx, tool: "auto_set_destination", outcome: "applied", kind: "update_order", entityType: "SupplierOrder", entityId: String(id), input: { destination: d, reason }, before: { destination: current }, after: { destination: d || null, order: result.after } });
+      return { structured: { status: "applied", order_id: id, product: order.productTitle, before: current, after: d || null }, text: `Done: order #${id} ${order.productTitle} destination ${current ?? "(none)"} → ${d || "(cleared)"}` };
+    },
+  },
+];
+
 const confirmTools: ToolDef[] = [
   {
     name: "confirm_change",
@@ -1281,7 +1348,7 @@ const confirmTools: ToolDef[] = [
   },
 ];
 
-export const TOOLS: ToolDef[] = [...readTools, ...previewTools, ...confirmTools];
+export const TOOLS: ToolDef[] = [...readTools, ...previewTools, ...autoTools, ...confirmTools];
 
 export async function runTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
   const tool = TOOLS.find((t) => t.name === name);
