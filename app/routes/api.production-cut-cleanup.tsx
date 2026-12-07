@@ -17,7 +17,8 @@ import { requirePreorderPortalUser } from "../preorder/preorder-portal-auth.serv
 //       (start the log clean; re-flip genuinely-cut orders to repopulate).
 //
 // Admin only. Dry-run changes nothing.
-const PRODUCTION_STATUSES = new Set(["on_production", "ready", "in_shipment"]);
+// Same list as CUT_LOG_STATUSES in portal._index.tsx (factory stages count as cut).
+const PRODUCTION_STATUSES = new Set(["on_production", "ready", "in_shipment", "on_cutting", "on_stitching", "on_finishing", "on_checking", "on_ironing", "on_packing", "arrived", "arrived_in_au"]);
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const actor = await requirePreorderPortalUser(request);

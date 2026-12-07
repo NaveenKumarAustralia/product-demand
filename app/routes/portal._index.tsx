@@ -4479,7 +4479,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         if (!order || order.status !== "open" || !canMove(order.supplierStatus ?? "on_order", false)) return;
         await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
         await reconcileOrderFabricConsumption(orderId);
-        await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+        // Leaving On Order logs the cut today in Production Cuts.
+        await reconcileProductionCutRecord(orderId, userName, { allowCreate: !CUT_LOG_STATUSES.has(order.supplierStatus ?? "on_order") });
         await logActivity(userName, "Updated", "Restock Order", { entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: `Status (${label} given in Factory Operations)`, toValue: target });
       } else if (orderKey.startsWith("c:")) {
         const [, cidRaw, ...rest] = orderKey.split(":");
@@ -6136,7 +6137,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
               // Production / Ready / In Shipment) from a non-production one — so a
               // collection product moved to production here records the cut, even if
               // it skips straight to Ready. Already-in-production re-saves don't.
-              const enteringProduction = FABRIC_CONSUMED_STATUSES.has(statusNow) && !FABRIC_CONSUMED_STATUSES.has(prevOrderStatus ?? "");
+              const enteringProduction = CUT_LOG_STATUSES.has(statusNow) && !CUT_LOG_STATUSES.has(prevOrderStatus ?? "");
               await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { allowCreate: enteringProduction });
             }
           }
@@ -8131,7 +8132,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // Log a cut when the order ENTERS a production stage (On Production / Ready /
       // In Shipment) from a non-production one — not only on the exact On Order →
       // On Production step, so a product sent straight to Ready is still counted.
-      const enteringProduction = FABRIC_CONSUMED_STATUSES.has(newStatusForCut) && !FABRIC_CONSUMED_STATUSES.has(prevSupplierStatusForCut ?? "");
+      const enteringProduction = CUT_LOG_STATUSES.has(newStatusForCut) && !CUT_LOG_STATUSES.has(prevSupplierStatusForCut ?? "");
       await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { allowCreate: enteringProduction });
       // NOTE: entering "In Shipment" does NOT auto-select a packing list — the
       // user picks the shipment manually via the Status-cell dropdown (an order
@@ -31362,6 +31363,12 @@ function computeFabricPinAssignments(productInfo: ProductInfo): Map<string, Arra
 // deducted from PHYSICAL stock. on_order/cancelled keep it in stock (reserved
 // only). Entering a consumed status deducts; leaving it restores.
 const FABRIC_CONSUMED_STATUSES = new Set(["on_production", "ready", "in_shipment"]);
+// Statuses that count as "cut / production started" for the Production Cuts
+// log. Leaving On Order for ANY of these logs the cut that day (Koku, Dec
+// 2026): the new factory stages (On Cutting … On Packing) as well as the old
+// On Production / Ready / In Shipment, and Arrived so an arrived order keeps
+// its cut. Fabric is NOT tied to this (fabric stock is manual).
+const CUT_LOG_STATUSES = new Set(["on_production", "ready", "in_shipment", "on_cutting", "on_stitching", "on_finishing", "on_checking", "on_ironing", "on_packing", "arrived", "arrived_in_au"]);
 
 // Adjust the "Meters in Stock" of the fabric row identified by fabricKey by
 // deltaMeters (negative deducts, positive restores). Only real stock rows (with
@@ -31461,7 +31468,8 @@ async function reconcileOrderFabricConsumption(_orderId: number): Promise<void> 
 // removed because it overwrote staff-entered quantities.)
 
 // Keep the permanent cut log (ProductionCutRecord) and the order's editable
-// productionDate in step with the order's status. A cut is recorded ONLY on the
+// productionDate in step with the order's status (CUT_LOG_STATUSES: any move
+// out of On Order into a cut / factory stage counts). A cut is recorded ONLY on the
 // "On Order → On Production" transition (opts.allowCreate), NOT for any other
 // status change — so jumping straight to Ready / In Shipment, or re-saving a
 // status, never logs a new cut.
@@ -31480,7 +31488,7 @@ async function reconcileProductionCutRecord(orderId: number, actorName: string |
       select: { id: true, shop: true, productId: true, productTitle: true, supplier: true, productType: true, totalQty: true, supplierStatus: true, productionDate: true, lines: { select: { qtyOrdered: true } } },
     });
     if (!order) return;
-    const inProduction = FABRIC_CONSUMED_STATUSES.has(order.supplierStatus);
+    const inProduction = CUT_LOG_STATUSES.has(order.supplierStatus);
     const qty = (order.totalQty ?? 0) > 0 ? order.totalQty : (order.lines ?? []).reduce((s, l) => s + (l.qtyOrdered || 0), 0);
     if (inProduction) {
       const existing = await prisma.productionCutRecord.findUnique({ where: { supplierOrderId: orderId }, select: { id: true } });
@@ -35255,7 +35263,7 @@ function OrderRow({
   const [cutDate, setCutDate] = useState<string>(formatPortalDate(order.productionDate));
   useEffect(() => { setCutDate(formatPortalDate(order.productionDate)); }, [order.productionDate]);
   const onStatusCommit = (next: string) => {
-    if (FABRIC_CONSUMED_STATUSES.has(next)) setCutDate((cur) => cur || formatPortalDate(new Date()));
+    if (CUT_LOG_STATUSES.has(next)) setCutDate((cur) => cur || formatPortalDate(new Date()));
     else setCutDate("");
   };
   const inventoryTotal = fetchedInventory ? (inventoryFetcher.data?.total ?? 0) : 0;
