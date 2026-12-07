@@ -4456,6 +4456,47 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true, changed: done });
   }
 
+  // Giving cutting moves the order On Order → On Cutting by itself. Only from
+  // On Order (or a blank collection status) — an order already further along
+  // is never moved back. Same paths a hand status change uses (activity log,
+  // fabric / cut-record reconcile), so nothing else on the portal drifts.
+  const factoryMarkOnCutting = async (orderKey: string, userName: string) => {
+    try {
+      if (orderKey.startsWith("r:")) {
+        const orderId = Number(orderKey.slice(2));
+        if (!orderId) return;
+        const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true, productTitle: true } });
+        if (!order || order.status !== "open" || (order.supplierStatus ?? "on_order") !== "on_order") return;
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: "on_cutting" } });
+        await reconcileOrderFabricConsumption(orderId);
+        await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+        await logActivity(userName, "Updated", "Restock Order", { entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Status (cutting given in Factory Operations)", toValue: "on_cutting" });
+      } else if (orderKey.startsWith("c:")) {
+        const [, cidRaw, ...rest] = orderKey.split(":");
+        const cid = Number(cidRaw);
+        const rowRef = rest.join(":");
+        if (!cid || !rowRef) return;
+        const res = await withCollectionLock(cid, async () => {
+          const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
+          if (!existing) return null;
+          const rows = normalizeCollectionRows(existing.rows);
+          let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+          if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+          if (idx < 0 || !rows[idx]) return null;
+          const cur = (rows[idx].status ?? "").trim();
+          if (cur && cur !== "on_order") return null;
+          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, "factory-on-cutting");
+          const next = rows.map((r, i) => (i === idx ? { ...r, status: "on_cutting" } : r));
+          await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
+          return { title: rows[idx].name ?? "" };
+        });
+        if (res) await logActivity(userName, "Updated", "Collection", { entityId: String(cid), entityName: res.title || "Collection row", field: "Status (cutting given in Factory Operations)", toValue: "on_cutting" });
+      }
+    } catch (e) {
+      console.warn("[factory on-cutting status] skipped:", e);
+    }
+  };
+
   if (intent === "factory_cut_assign_all") {
     // Give the whole order (every size's remaining pieces) to one master.
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
@@ -4476,6 +4517,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     map[orderKey] = byOrder;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
+    if (stage === "cutting" && Object.values(sizes).some((v) => Math.floor(Number(v)) > 0)) await factoryMarkOnCutting(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -4513,6 +4555,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!list.length) delete map[orderKey][size];
     if (!Object.keys(map[orderKey]).length) delete map[orderKey];
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
+    if (intent === "factory_cut_assign" && stage === "cutting") await factoryMarkOnCutting(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -38437,7 +38480,9 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const leftOf = (sz: string) => Math.max(0, (capacity[sz] ?? 0) - givenOf(sz));
   const totals = sizes.reduce((t, sz) => ({ ordered: t.ordered + (capacity[sz] ?? 0), given: t.given + givenOf(sz), left: t.left + leftOf(sz) }), { ordered: 0, given: 0, left: 0 });
   // ── Part 1: give pieces to someone ──
-  const [picked, setPicked] = useState<Set<string>>(() => new Set(size ? (leftOf(size) > 0 ? [size] : []) : sizes.filter((sz) => leftOf(sz) > 0)));
+  // Opens with EVERY size that still has pieces selected (the Total card lit).
+  void size;
+  const [picked, setPicked] = useState<Set<string>>(() => new Set(sizes.filter((sz) => leftOf(sz) > 0)));
   const [giveQty, setGiveQty] = useState<Record<string, string>>(() => Object.fromEntries(sizes.map((sz) => [sz, String(leftOf(sz) || "")])));
   // Keep the "give now" numbers in step after a save / reload.
   const leftSig = sizes.map((sz) => `${sz}:${leftOf(sz)}`).join("|");
@@ -38448,7 +38493,16 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   }, [leftSig]);
   const openSizes = sizes.filter((sz) => leftOf(sz) > 0);
   const allPicked = openSizes.length > 0 && openSizes.every((sz) => picked.has(sz));
-  const togglePick = (sz: string) => setPicked((cur) => { const n = new Set(cur); if (n.has(sz)) n.delete(sz); else n.add(sz); return n; });
+  // While everything is selected (Total), tapping a size picks ONLY that size.
+  // After that, taps add / remove sizes one by one. Total selects all again.
+  const togglePick = (sz: string) => setPicked((cur) => {
+    const everything = openSizes.length > 1 && openSizes.every((s) => cur.has(s));
+    if (everything) return new Set([sz]);
+    const n = new Set(cur);
+    if (n.has(sz)) n.delete(sz); else n.add(sz);
+    return n;
+  });
+  const pickAll = () => setPicked(new Set(openSizes));
   const giveMap: Record<string, number> = {};
   for (const sz of picked) {
     const n = Math.floor(Number(giveQty[sz]));
@@ -38555,16 +38609,13 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
               <span style={{ fontSize: 15, fontWeight: 700, color: editQty ? "#92400e" : "#111827" }}>{editQty ? "Change the order quantity" : "Tap the sizes to give"}</span>
               <div style={{ display: "flex", gap: 8 }}>
-                {!editQty ? (
-                  <button type="button" disabled={!openSizes.length} onClick={() => setPicked(allPicked ? new Set() : new Set(openSizes))} style={btnLight}>{allPicked ? "Clear" : "Select all"}</button>
-                ) : null}
                 {canChangeQty && !editQty ? (
                   <button type="button" onClick={startEdit} style={{ ...btnLight, border: "1px solid #b45309", color: "#b45309" }} title="Same number as on Existing Products Restock / Collections">Change order quantity</button>
                 ) : null}
               </div>
             </div>
             {/* One card per size. Tap = give everything left; the number can be changed. */}
-            <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(Math.max(sizes.length, 4), 7)}, minmax(0, 1fr))`, gap: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(Math.max(sizes.length + (editQty ? 0 : 1), 4), 8)}, minmax(0, 1fr))`, gap: 10 }}>
               {sizes.map((sz) => {
                 const left = leftOf(sz);
                 const on = picked.has(sz);
@@ -38594,14 +38645,27 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                       {was != null && was !== (capacity[sz] ?? 0) ? <span style={{ fontSize: 11, fontWeight: 800, color: "#b45309" }}>✎ was {was}</span> : null}
                     </button>
                     {on ? (
-                      <label style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6, marginTop: 6, fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
-                        Give
-                        <input type="number" min={1} max={left} value={giveQty[sz] ?? ""} onChange={(e) => { const v = e.currentTarget.value; setGiveQty((cur) => ({ ...cur, [sz]: v })); }} style={{ width: 56, minHeight: 34, textAlign: "center", border: "1px solid #0d9488", borderRadius: 8, fontSize: 15, fontWeight: 800 }} />
+                      <label style={{ display: "flex", flexDirection: "column", alignItems: "stretch", gap: 4, marginTop: 8, fontSize: 13, fontWeight: 800, color: "#0f766e", textAlign: "center" }}>
+                        Give pcs
+                        <input type="number" inputMode="numeric" min={1} max={left} aria-label={`Pieces to give ${sz}`} value={giveQty[sz] ?? ""} onFocus={(e) => e.currentTarget.select()} onChange={(e) => { const v = e.currentTarget.value; setGiveQty((cur) => ({ ...cur, [sz]: v })); }} style={{ width: "100%", boxSizing: "border-box", minHeight: 56, textAlign: "center", border: "2px solid #0d9488", borderRadius: 10, fontSize: 26, fontWeight: 800, color: "#111827" }} />
                       </label>
                     ) : null}
                   </div>
                 );
               })}
+              {/* Total: lit while every size is selected; tap to select all again. */}
+              {!editQty && openSizes.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={pickAll}
+                  aria-pressed={allPicked}
+                  style={{ width: "100%", minHeight: 124, borderRadius: 14, border: `2px solid ${allPicked ? "#0f766e" : "#cbd5e1"}`, background: allPicked ? "#0f766e" : "#f8fafc", color: allPicked ? "#fff" : "#111827", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, cursor: "pointer", padding: "8px 4px", alignSelf: "start" }}
+                >
+                  <span style={{ fontSize: 20, fontWeight: 800 }}>Total</span>
+                  <span style={{ fontSize: 30, fontWeight: 800 }}>{totals.left}</span>
+                  <span style={{ fontSize: 12, opacity: 0.85 }}>{allPicked ? "all sizes" : "tap for all sizes"}</span>
+                </button>
+              ) : null}
             </div>
 
             {/* Change order quantity: reason required, big jumps need a tick. */}
@@ -38635,9 +38699,9 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
               <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 700, color: "#111827" }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 15, fontWeight: 800, color: "#111827" }}>
                   Who gets it
-                  <input type="search" value={search} placeholder="Search by name…" onChange={(e) => setSearch(e.currentTarget.value)} style={{ minHeight: 44, padding: "0 12px", border: "1px solid #cbd5e1", borderRadius: 10, fontSize: 14 }} />
+                  <input type="search" value={search} placeholder="Search by name…" onChange={(e) => setSearch(e.currentTarget.value)} style={{ minHeight: 52, padding: "0 14px", border: "1px solid #cbd5e1", borderRadius: 10, fontSize: 17 }} />
                 </label>
                 {(() => {
                   const q = search.trim().toLowerCase();
@@ -38648,13 +38712,13 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                     const on = String(m.id) === staffId;
                     const n = inHand[m.id] ?? 0;
                     return (
-                      <button key={m.id} type="button" onClick={() => setStaffId(on ? "" : String(m.id))} title={m.position || ""} style={{ minHeight: 44, padding: "0 16px", borderRadius: 999, border: `1px solid ${on ? "#0f766e" : "#cbd5e1"}`, background: on ? "#0f766e" : "#fff", color: on ? "#fff" : "#111827", fontSize: 14, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}>
-                        {m.full_name}{n ? <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.85 }}>{n} in hand</span> : null}
+                      <button key={m.id} type="button" onClick={() => setStaffId(on ? "" : String(m.id))} title={m.position || ""} style={{ minHeight: 56, padding: "0 20px", borderRadius: 999, border: `2px solid ${on ? "#0f766e" : "#cbd5e1"}`, background: on ? "#0f766e" : "#fff", color: on ? "#fff" : "#111827", fontSize: 18, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}>
+                        {m.full_name}{n ? <span style={{ fontSize: 12, fontWeight: 600, opacity: 0.85 }}>{n} in hand</span> : null}
                       </button>
                     );
                   };
                   return (
-                    <div style={{ maxHeight: 220, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ maxHeight: 280, overflowY: "auto", display: "flex", flexDirection: "column", gap: 10 }}>
                       {primary.length > 0 && (
                         <div>
                           <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 6 }}>{primaryLabel}</div>
@@ -38675,7 +38739,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                   <span style={{ fontSize: 14, color: "#4b5563" }}>
                     {givePcs ? <>Giving <strong style={{ color: "#111827" }}>{Object.entries(giveMap).map(([sz, n]) => `${sz} ${n}`).join(" · ")}</strong> = <strong style={{ color: "#111827" }}>{givePcs} pcs</strong></> : "Tap a size above"}
                   </span>
-                  <button type="button" disabled={busy || !chosen || !givePcs} onClick={give} style={{ minHeight: 48, padding: "0 22px", border: "none", borderRadius: 10, background: chosen && givePcs ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 15, fontWeight: 700, cursor: chosen && givePcs ? "pointer" : "default" }}>
+                  <button type="button" disabled={busy || !chosen || !givePcs} onClick={give} style={{ minHeight: 60, padding: "0 28px", border: "none", borderRadius: 12, background: chosen && givePcs ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 19, fontWeight: 800, cursor: chosen && givePcs ? "pointer" : "default" }}>
                     {busy ? "Saving…" : !givePcs ? "Tap the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : `Give ${givePcs} pcs to ${chosen.full_name}`}
                   </button>
                 </div>
