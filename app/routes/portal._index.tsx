@@ -15160,6 +15160,9 @@ export default function PortalDashboard() {
     setLiveGroupNames(Object.fromEntries(gs.map((g) => [g.id, g.name])));
   }, []);
   const [reorderSearch, setReorderSearch] = useState("");
+  // Factory Operations: one search box, always in the header, that searches
+  // whatever the open tab shows (orders on stage tabs, people on Staff).
+  const [factorySearch, setFactorySearch] = useState("");
   const [preorderSearch, setPreorderSearch] = useState("");
   useEffect(() => {
     const handler = (e: Event) => {
@@ -15898,6 +15901,18 @@ export default function PortalDashboard() {
                   />
                 </label>
               )}
+              {page === "factory-ops" && (
+                <label style={s.filterLabel}>
+                  Search
+                  <input
+                    type="search"
+                    value={factorySearch}
+                    onChange={(event) => setFactorySearch(event.currentTarget.value)}
+                    style={s.searchInput}
+                    placeholder={searchParams.get("factoryTab") === "staff" ? "Name, role, department" : "Product, SKU, barcode, fabric, person"}
+                  />
+                </label>
+              )}
               {page === "preorders" && (
                 <label style={s.filterLabel}>
                   Search
@@ -16199,7 +16214,7 @@ export default function PortalDashboard() {
             inboxCollectionId={jjInboxCollectionId}
           />
         ) : page === "factory-ops" ? (
-          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} />
+          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} search={factorySearch} />
         ) : !isRestockPage ? (
           <div style={s.empty}>{activePageTitle} will be set up here.</div>
         ) : (
@@ -38167,7 +38182,7 @@ function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, li
   );
 }
 
-function FactoryStaffPage({ result, stages, mistakes, orders, logs, tasks, links }: { result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> }) {
+function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs, tasks, links }: { search?: string; result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> }) {
   const [editTasks, setEditTasks] = useState(false);
   const [group, setGroup] = useState<"fixed" | "tailors">("fixed");
   const [showInactive, setShowInactive] = useState(false);
@@ -38176,7 +38191,9 @@ function FactoryStaffPage({ result, stages, mistakes, orders, logs, tasks, links
   const opened = openId != null ? result.staff.find((m) => m.id === openId) : undefined;
   if (opened) return <FactoryPersonReport member={opened} stages={stages} mistakes={mistakes} orders={orders} logs={logs} tasks={tasks} linkToken={links[String(opened.id)]} onBack={() => setOpenId(null)} />;
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
-  const visible = result.staff.filter((m) => showInactive || (m.status || "Active") === "Active");
+  const visible = result.staff
+    .filter((m) => showInactive || (m.status || "Active") === "Active")
+    .filter((m) => !search || [m.full_name, m.position, m.department, m.employee_type].some((t) => String(t ?? "").toLowerCase().includes(search)));
   const fixed = visible.filter((m) => !isContractor(m)).sort((a, b) => a.full_name.localeCompare(b.full_name));
   const tailors = visible.filter(isContractor).sort((a, b) => a.full_name.localeCompare(b.full_name));
   const members = group === "fixed" ? fixed : tailors;
@@ -38200,7 +38217,7 @@ function FactoryStaffPage({ result, stages, mistakes, orders, logs, tasks, links
       {result.error ? (
         <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
       ) : members.length === 0 ? (
-        <div style={fo.empty}>{group === "fixed" ? "No fixed staff in Aisling yet." : "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators."}</div>
+        <div style={fo.empty}>{search ? `Nobody matches “${search}”.` : group === "fixed" ? "No fixed staff in Aisling yet." : "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators."}</div>
       ) : (
         <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 300px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
           <table style={fo.gtable}>
@@ -39115,12 +39132,27 @@ function applyFactoryManualOrder(auto: FactoryOpsOrder[], saved: string[] | unde
 }
 
 function FactoryOperationsPanel({
-  data, restockSettings, shopDomain,
+  data, restockSettings, shopDomain, search = "",
 }: {
   data: FactoryOpsData | null;
   restockSettings: RestockSettings;
   shopDomain: string | null;
+  search?: string;
 }) {
+  // Header search: an order matches on product, collection, fabric, SKU,
+  // barcode, or the name of anyone it was given to at this stage.
+  const q = search.trim().toLowerCase();
+  const searchOrders = (list: FactoryOpsOrder[], map?: FactoryCutMap) => {
+    if (!q) return list;
+    return list.filter((o) => {
+      const people = Object.values(map?.[o.key] ?? {}).flat().map((e) => e.name);
+      return [o.productTitle, o.collectionName ?? "", o.fabricName ?? "", ...o.skus, ...o.barcodes, ...people]
+        .some((t) => String(t).toLowerCase().includes(q));
+    });
+  };
+  // While searching, row moving is off (a filtered list must not overwrite the
+  // saved order of the full list).
+  const reorderUnlessSearching = (st: FactoryStage) => (q ? undefined : reorderFor(st));
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get("factoryTab") ?? "cutting";
   const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "cutting") as FactoryTabId;
@@ -39244,10 +39276,10 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
             <p style={fo.sectionNote}><strong>Your own order:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen &mdash; same as Collections. Each tab keeps its own order; new orders slot in where the AI would put them. <strong>Reset to AI order</strong> undoes it.</p>
           </FactoryHelp>
-          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
+          <FactoryOrderTable orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
         </div>
       ) : tab === "staff" ? (
-        <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
+        <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
@@ -39255,10 +39287,10 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Next they go into a shipment; once the shipment is loaded on Shopify they drop off this page.</p>
           </FactoryHelp>
           <FactoryOrderTable
-            orders={readyFor("packing")}
+            orders={searchOrders(readyFor("packing"), data.stages.packing)}
             restockSettings={restockSettings}
             shopDomain={shopDomain}
-            emptyText="Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."
+            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."}
             cutting={{ stage: "packing", map: data.stages.packing, staff: data.staff.staff, capacity: doneAt("packing"), readOnly: true }}
           />
         </div>
@@ -39276,13 +39308,13 @@ function FactoryOperationsPanel({
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
             </FactoryHelp>
             <FactoryOrderTable
-              orders={view.orders}
+              orders={searchOrders(view.orders, data.stages[st])}
               restockSettings={restockSettings}
               shopDomain={shopDomain}
-              emptyText={`Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
+              emptyText={q ? `Nothing matches “${search.trim()}”.` : `Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
               urgency={urgency}
               pins={pinsFor(st)}
-              reorder={reorderFor(st)}
+              reorder={reorderUnlessSearching(st)}
               cutting={{ stage: st, map: data.stages[st], staff: data.staff.staff, capacity: view.capacity, history: data.stages, mistakes: data.mistakes }}
             />
           </div>
