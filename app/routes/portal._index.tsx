@@ -16999,6 +16999,13 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   const [originalDraft, setOriginalDraft] = useState("");
   const [pendingDelete, setPendingDelete] = useState(false);
   const originalFetcher = useFetcher<{ ok?: boolean }>();
+  // Which thread the edit/delete of the original note was sent for. A delete
+  // closes the drawer straight away (threadKey → null), so the "changed"
+  // broadcast must not depend on threadKey or the page never hears about it
+  // and the cell keeps showing the deleted note.
+  const originalFor = useRef<{ key: string; deleted: boolean } | null>(null);
+  // Replies deleted here — hidden at once, before the server round-trip.
+  const [deletedIds, setDeletedIds] = useState<Set<number>>(new Set());
   // Which thread the last resolve-toggle was for, so a stale resolve result
   // doesn't bleed onto a different thread after switching.
   const [resolveFor, setResolveFor] = useState<string | null>(null);
@@ -17026,11 +17033,13 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   // CollectionSpreadsheetPage owns the row state via its own
   // fetcher, so we have to nudge it.
   useEffect(() => {
-    if (!threadKey) return;
     if (originalFetcher.state === "idle" && originalFetcher.data?.ok) {
-      if (typeof document !== "undefined") {
-        document.dispatchEvent(new CustomEvent("portal-thread-content-changed", { detail: { threadKey } }));
+      const sent = originalFor.current;
+      originalFor.current = null;
+      if (typeof document !== "undefined" && sent) {
+        document.dispatchEvent(new CustomEvent("portal-thread-content-changed", { detail: { threadKey: sent.key, deleted: sent.deleted } }));
       }
+      if (!threadKey) return;
       if (pendingDelete) {
         setPendingDelete(false);
         // Drawer was already closed when the user clicked Delete;
@@ -17089,7 +17098,7 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   // Real replies first, then any optimistic-still-pending ones so they
   // appear at the bottom of the conversation.
   const displayedReplies: ThreadMessage[] = [
-    ...messages.filter((m) => m.parentMessageId !== null),
+    ...messages.filter((m) => m.parentMessageId !== null && !deletedIds.has(m.id)),
     ...optimisticReplies,
   ];
   // Header context: the product/sheet this thread hangs off, plus the field.
@@ -17185,6 +17194,7 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   const deleteMessage = (id: number) => {
     if (!window.confirm("Delete this message?")) return;
     setOpenMenuId(null);
+    setDeletedIds((cur) => new Set(cur).add(id));
     deleteFetcher.submit(
       { intent: "delete_thread_message", messageId: String(id) },
       { method: "post", action: "/portal" },
@@ -17219,7 +17229,7 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
       const setDraft = original ? setOriginalDraft : setEditDraft;
       const saving = original && originalFetcher.state !== "idle";
       const onSave = original
-        ? () => originalFetcher.submit({ intent: "update_thread_original", threadKey, body: originalDraft }, { method: "post", action: "/portal" })
+        ? () => { originalFor.current = { key: threadKey, deleted: !originalDraft.trim() }; originalFetcher.submit({ intent: "update_thread_original", threadKey, body: originalDraft }, { method: "post", action: "/portal" }); }
         : submitEdit;
       const onCancel = original ? () => setEditingOriginal(false) : () => setEditingId(null);
       return (
@@ -17279,7 +17289,12 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
                     if (original) {
                       if (!window.confirm("Delete this note? This will clear the cell text and remove all replies.")) return;
                       const t = threadKey; close();
-                      if (t) originalFetcher.submit({ intent: "update_thread_original", threadKey: t, body: "" }, { method: "post", action: "/portal" });
+                      if (t) {
+                        originalFor.current = { key: t, deleted: true };
+                        // Clear the cell on screen right away (pages listen for this).
+                        document.dispatchEvent(new CustomEvent("portal-thread-content-changed", { detail: { threadKey: t, deleted: true } }));
+                        originalFetcher.submit({ intent: "update_thread_original", threadKey: t, body: "" }, { method: "post", action: "/portal" });
+                      }
                     } else {
                       deleteMessage(m.id);
                     }
@@ -36914,6 +36929,17 @@ function MentionableTextarea({
 }) {
   const [text, setText] = useState(value);
   useEffect(() => { setText(value); }, [value]);
+  // Note deleted from the 💬 side drawer → empty this cell straight away, on
+  // every page (the server clears it too; this just doesn't wait for a reload).
+  useEffect(() => {
+    if (!threadKey) return;
+    const handler = (event: Event) => {
+      const d = (event as CustomEvent<{ threadKey?: string; deleted?: boolean }>).detail;
+      if (d?.deleted && d.threadKey === threadKey) setText("");
+    };
+    document.addEventListener("portal-thread-content-changed", handler);
+    return () => document.removeEventListener("portal-thread-content-changed", handler);
+  }, [threadKey]);
   const [focused, setFocused] = useState(false);
   const tagQuery = currentTagQuery(text);
   const suggestions = tagQuery == null
@@ -39533,8 +39559,14 @@ function FactoryOperationsPanel({
   useEffect(() => { loadThreadCounts(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
   useEffect(() => {
     const handler = (event: Event) => {
-      const key = (event as CustomEvent<{ threadKey?: string }>).detail?.threadKey ?? "";
-      if (key.startsWith(`${FACTORY_NOTE_ENTITY}:`)) loadThreadCounts();
+      const detail = (event as CustomEvent<{ threadKey?: string; deleted?: boolean }>).detail;
+      const key = detail?.threadKey ?? "";
+      if (!key.startsWith(`${FACTORY_NOTE_ENTITY}:`)) return;
+      if (detail?.deleted) {
+        const ek = key.split(":")[2] ?? "";
+        if (ek) setNoteMap((cur) => { const n = { ...cur }; delete n[ek]; return n; });
+      }
+      loadThreadCounts();
     };
     document.addEventListener("portal-thread-content-changed", handler);
     return () => document.removeEventListener("portal-thread-content-changed", handler);
