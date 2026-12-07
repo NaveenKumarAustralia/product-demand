@@ -16,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import { VisionBoardV2Panel } from "../portal-vision-board";
 import { PreordersDashboard } from "../portal-preorders";
 import { CollectionCalendarPanel } from "../portal-collection-calendar";
-import { collectionCalendarData, saveCollectionRelease, deleteCollectionRelease } from "../collection-calendar.server";
+import { collectionCalendarPageData, saveCollectionRelease, deleteCollectionRelease } from "../collection-calendar.server";
 import { ProductionCutsPanel } from "../portal-production-cuts";
 import { pullShopifyProductFields } from "../collections-sync.server";
 import AiChat from "../ai/AiChat";
@@ -1320,7 +1320,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const factoryOps = page === "factory-ops" && canViewFactoryOps ? await buildFactoryOpsData() : null;
   // Collections → Yearly overview: same access as the Collections page.
   const canViewCollectionCalendar = Boolean(currentUser && (currentUser.role === "superadmin" || currentUser.pageAccess?.collections));
-  const collectionCalendar = page === "collections-yearly" && canViewCollectionCalendar ? await collectionCalendarData() : null;
+  const collectionCalendar = page === "collections-yearly" && canViewCollectionCalendar ? await collectionCalendarPageData() : null;
   // JJ-only supplier lockdown: a non-admin user whose ONLY granted page is
   // "jj-restock" can never leave that page (nav already hides everything
   // else; this blocks direct-URL access too). Deliberately narrow so it
@@ -16383,6 +16383,7 @@ export default function PortalDashboard() {
             <CollectionCalendarPanel
               releases={collectionCalendar.releases}
               collections={collectionCalendar.collections}
+              releaseProducts={collectionCalendar.releaseProducts}
               canEdit
             />
           ) : (
@@ -16396,6 +16397,13 @@ export default function PortalDashboard() {
           />
         ) : (page === "collections" || page === "jj-new-products") ? (
           <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, gap: 12 }}>
+            {page === "collections" && searchParams.get("from") === "yearly" && (
+              <div>
+                <a href="/portal?page=collections-yearly" style={{ display: "inline-block", padding: "6px 12px", borderRadius: 7, border: "1px solid #d1d5db", background: "#fff", color: "#374151", fontSize: 13, fontWeight: 600, textDecoration: "none" }}>
+                  ← Back to Yearly overview
+                </a>
+              </div>
+            )}
             {/* The Collections/Photo Shoot toggle is rendered INSIDE the panel
                 (landing) and the detail page, so the fabric-meters summary can
                 sit beside it when a collection is open. */}

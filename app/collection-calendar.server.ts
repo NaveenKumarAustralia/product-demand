@@ -81,6 +81,34 @@ export async function deleteCollectionRelease(id: string): Promise<void> {
   await write(releases.filter((r) => r.id !== id));
 }
 
+// "1", "One", "R1", "Release 1" → "1", so a release number matches the sheet's Release column.
+const WORDS: Record<string, string> = { one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9", ten: "10", eleven: "11", twelve: "12" };
+export function releaseKey(v: unknown): string {
+  const t = String(v ?? "").trim().toLowerCase();
+  if (!t) return "";
+  for (const [w, n] of Object.entries(WORDS)) if (new RegExp(`\\b${w}\\b`).test(t)) return n;
+  const d = t.match(/\d+/);
+  return d ? String(Number(d[0])) : t;
+}
+
+// Product names in each sheet, grouped by its Release column. Read straight
+// from the rows JSON in the database (names and release only, no images).
+async function productsByRelease(): Promise<Record<number, Record<string, string[]>>> {
+  const rows: Array<{ id: number; release: string | null; name: string | null }> = await prisma.$queryRawUnsafe(
+    `SELECT c."id" AS id, r->>'release' AS release, r->>'name' AS name
+       FROM "Collection" c, jsonb_array_elements(CASE WHEN jsonb_typeof(c."rows") = 'array' THEN c."rows" ELSE '[]'::jsonb END) AS r
+      WHERE c."kind" = 'collection'`,
+  );
+  const out: Record<number, Record<string, string[]>> = {};
+  for (const r of rows) {
+    const key = releaseKey(r.release);
+    const name = String(r.name ?? "").trim();
+    if (!key || !name) continue;
+    ((out[r.id] ??= {})[key] ??= []).push(name);
+  }
+  return out;
+}
+
 // For the page and the growth engine: releases plus linked collection names.
 export async function collectionCalendarData() {
   const [releases, collections] = await Promise.all([
@@ -94,4 +122,10 @@ export async function collectionCalendarData() {
     releases: sorted.map((r) => ({ ...r, collectionName: r.collectionId ? names.get(r.collectionId) ?? null : null })),
     collections,
   };
+}
+
+// The page also needs each sheet's products by release (for auto-fill).
+export async function collectionCalendarPageData() {
+  const [base, releaseProducts] = await Promise.all([collectionCalendarData(), productsByRelease().catch(() => ({}))]);
+  return { ...base, releaseProducts };
 }
