@@ -39022,7 +39022,7 @@ function FactoryOrderTable({
             <th style={fo.gth}>SKU</th>
             <th style={fo.gth}>Barcode</th>
             {/* Every size column the same width so the grid looks even. */}
-            {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 76, minWidth: 76, maxWidth: 76, fontSize: 14, color: "#111827" }}>{k}</th>)}
+            {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, ...FO_SIZE_COL, textAlign: "center", padding: "8px 2px", fontSize: 13, color: "#111827" }}>{k}</th>)}
             <th style={{ ...fo.gth, textAlign: "center", width: 96, fontSize: 14, color: "#111827" }}>Total</th>
             <th style={fo.gth}>Priority</th>
             <th style={fo.gth}>Stage</th>
@@ -39147,7 +39147,7 @@ function FactoryOrderTable({
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.barcodes.length ? "#111827" : "#cbd5e1" }}>{o.barcodes.length ? o.barcodes.join("\n") : "—"}</td>
                 {sizeCols.map((k) => {
                   const qty = cutting?.capacity ? (cutting.capacity(o)[k] ?? 0) : (o.bySize[k] ?? 0);
-                  if (!cutting || cutting.readOnly || !qty) return <td key={k} style={{ ...qtyStyle, width: 76, minWidth: 76, maxWidth: 76 }}>{qty ? qty : ""}</td>;
+                  if (!cutting || cutting.readOnly || !qty) return <td key={k} style={{ ...qtyStyle, ...FO_SIZE_COL, padding: "6px 2px" }}>{qty ? qty : ""}</td>;
                   const given = cutting.map[o.key]?.[k] ?? [];
                   const givenQty = given.reduce((sum, e) => sum + e.qty, 0);
                   const done = givenQty >= qty;
@@ -39156,7 +39156,7 @@ function FactoryOrderTable({
                       key={k}
                       onClick={() => setCutTarget({ key: o.key, size: k })}
                       title={given.length ? given.map((e) => `${e.name}: ${e.qty} pcs · ${new Date(e.at).toLocaleString()}${e.returnedAt ? ` · done ${new Date(e.returnedAt).toLocaleString()}` : ""}`).join("\n") + "\nClick to give more, mark done or change" : (cutting.stage === "stitching" ? "Click to give this size to a tailor" : cutting.stage && cutting.stage !== "cutting" ? `Click to give this size for ${FACTORY_STAGE_META[cutting.stage].label.toLowerCase()}` : "Click to give this size to a master for cutting")}
-                      style={{ ...qtyStyle, width: 76, minWidth: 76, maxWidth: 76, verticalAlign: "middle", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
+                      style={{ ...qtyStyle, ...FO_SIZE_COL, verticalAlign: "middle", padding: "6px 2px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
                     >
                       <div>{qty}</div>
                       {(() => {
@@ -39171,7 +39171,7 @@ function FactoryOrderTable({
                       {given.length ? (
                         <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
                           {given.map((e) => (
-                            <span key={e.id} style={{ fontSize: 10.5, fontWeight: 700, color: e.returnedAt ? "#166534" : "#0f766e", background: e.returnedAt ? "#bbf7d0" : "#ccfbf1", borderRadius: 999, padding: "0 6px", whiteSpace: "nowrap", maxWidth: 70, overflow: "hidden", textOverflow: "ellipsis" }}>
+                            <span key={e.id} style={{ fontSize: 9.5, fontWeight: 700, color: e.returnedAt ? "#166534" : "#0f766e", background: e.returnedAt ? "#bbf7d0" : "#ccfbf1", borderRadius: 999, padding: "0 3px", whiteSpace: "nowrap", maxWidth: 44, overflow: "hidden", textOverflow: "ellipsis" }}>
                               {e.returnedAt ? "✓ " : ""}{e.name.split(" ")[0]} {e.qty}
                             </span>
                           ))}
@@ -39241,8 +39241,10 @@ function FactoryHelp({ children }: { children: React.ReactNode }) {
 // Factory Operations: #, Picture, Fabric and Product stay frozen on the left
 // while Notes, SKU, sizes … scroll (same idea as Existing Products Restock).
 // Exact border-box widths so the sticky offsets line up.
+// Size columns: all the same, half the old width (Koku, Dec 2026).
+const FO_SIZE_COL: React.CSSProperties = { boxSizing: "border-box", width: 48, minWidth: 48, maxWidth: 48 };
 const FO_FREEZE_LEFT = [0, 48, 172, 296];
-const FO_FREEZE_W = [48, 124, 124, 140];
+const FO_FREEZE_W = [48, 124, 124, 168];
 function foFreeze(i: number, head = false): React.CSSProperties {
   const w = FO_FREEZE_W[i];
   return {
@@ -39303,7 +39305,7 @@ function FactoryStockRows({
         <td style={blank} />
         <td style={label}>Shopify</td>
         {sizeCols.map((k) => (
-          <td key={k} style={cell}>{stockLoading ? "…" : stockData ? (stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0) : "—"}</td>
+          <td key={k} style={{ ...cell, ...FO_SIZE_COL, padding: "8px 2px" }}>{stockLoading ? "…" : stockData ? (stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0) : "—"}</td>
         ))}
         <td style={cell}>{stockLoading ? "…" : stockData ? (inventoryFetcher.data?.total ?? 0) : "—"}</td>
         <td style={{ ...label, fontWeight: 800 }}>{stockLoading ? "Loading…" : "Available"}</td>
@@ -39328,7 +39330,7 @@ function FactoryStockRows({
           </select>
         </td>
         {sizeCols.map((k) => (
-          <td key={k} style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (soldData[normalizeVariantSizeLabel(k)] ?? 0)}</td>
+          <td key={k} style={{ ...cell, ...FO_SIZE_COL, padding: "8px 2px", color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (soldData[normalizeVariantSizeLabel(k)] ?? 0)}</td>
         ))}
         <td style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</td>
         <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed || !productId ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
