@@ -39241,7 +39241,7 @@ function FactoryOrderTable({
                       {given.length ? (
                         <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
                           {given.map((e) => (
-                            <span key={e.id} style={{ fontSize: 9.5, fontWeight: 700, color: e.returnedAt ? "#166534" : "#0f766e", background: e.returnedAt ? "#bbf7d0" : "#ccfbf1", borderRadius: 999, padding: "0 3px", whiteSpace: "nowrap", maxWidth: 44, overflow: "hidden", textOverflow: "ellipsis" }}>
+                            <span key={e.id} style={{ fontSize: 9.5, fontWeight: 700, color: e.returnedAt ? "#166534" : "#0f766e", background: e.returnedAt ? "#bbf7d0" : "#ccfbf1", borderRadius: 999, padding: "0 3px", whiteSpace: "nowrap", maxWidth: 54, overflow: "hidden", textOverflow: "ellipsis" }}>
                               {e.returnedAt ? "✓ " : ""}{e.name.split(" ")[0]} {e.qty}
                             </span>
                           ))}
@@ -39312,7 +39312,7 @@ function FactoryHelp({ children }: { children: React.ReactNode }) {
 // while Notes, SKU, sizes … scroll (same idea as Existing Products Restock).
 // Exact border-box widths so the sticky offsets line up.
 // Size columns: all the same, half the old width (Koku, Dec 2026).
-const FO_SIZE_COL: React.CSSProperties = { boxSizing: "border-box", width: 48, minWidth: 48, maxWidth: 48 };
+const FO_SIZE_COL: React.CSSProperties = { boxSizing: "border-box", width: 58, minWidth: 58, maxWidth: 58 };
 const FO_FREEZE_LEFT = [0, 48, 172, 296];
 const FO_FREEZE_W = [48, 124, 124, 168];
 function foFreeze(i: number, head = false): React.CSSProperties {
