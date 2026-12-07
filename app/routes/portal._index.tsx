@@ -15617,7 +15617,8 @@ export default function PortalDashboard() {
     : page === "preorders" ? "Pre-orders"
     : page === "usa-stock" ? "USA Stock"
     : page === "production-cuts" ? "Production Cuts"
-    : page === "factory-ops" ? "Factory Operations"
+    // FO: the heading is the stage you're on (Cutting, Stitching …), not "Factory Operations".
+    : page === "factory-ops" ? (() => { const t = searchParams.get("factoryTab") ?? "cutting"; const f = FACTORY_TABS.find((x) => x.id === t) ?? FACTORY_TABS[0]; return f.id === "staff" ? "Staff" : f.label; })()
     : page === "notes" ? "All Notes"
     : page === "search" ? "Search"
     : page === "dropbox" ? "Dropbox"
@@ -15931,6 +15932,8 @@ export default function PortalDashboard() {
               }
               return activePageTitle;
             })()}</h1>
+            {/* FO: rows + pieces on this tab, filled in by the Factory Operations panel. */}
+            {page === "factory-ops" ? <span id="fo-title-count" style={{ fontSize: 15, fontWeight: 700, opacity: 0.9 }} /> : null}
             {page === "preorders" && preorderTab === "waitlist" && (
               <div style={{ display: "inline-flex", gap: 4, padding: 3, borderRadius: 9, background: "rgba(255,255,255,0.18)" }}>
                 {(["ALL", "AU", "USA"] as const).map((m) => (
@@ -39604,12 +39607,24 @@ function FactoryOperationsPanel({
     if (want && want !== tab) setTab(want);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadParam, data]);
+  // "N rows · X pcs" next to the page heading (Cutting, Stitching …).
+  const [titleSlot, setTitleSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => { setTitleSlot(document.getElementById("fo-title-count")); }, []);
+  const titleCount = (() => {
+    if (!data || tab === "staff") return null;
+    const list = tab === "ready" ? readyFor("packing") : stageView(tab as FactoryStage).orders;
+    const capOf = tab === "ready" ? doneAt("packing") : stageView(tab as FactoryStage).capacity;
+    const pcs = list.reduce((sum, o) => sum + (capOf ? Object.values(capOf(o)).reduce((a, b) => a + b, 0) : o.total), 0);
+    return `${list.length} ${list.length === 1 ? "row" : "rows"} · ${pcs.toLocaleString()} pcs`;
+  })();
+  const titleCountNode = titleSlot && titleCount ? createPortal(titleCount, titleSlot) : null;
   if (!data) {
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
   }
 
   return (
     <div style={fo.wrap}>
+      {titleCountNode}
       <div style={fo.tabBar} role="tablist">
         {FACTORY_TABS.map((t) => {
           const active = t.id === tab;
