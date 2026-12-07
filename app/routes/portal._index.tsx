@@ -38731,6 +38731,12 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                       <span style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{sz}</span>
                       <span style={{ fontSize: 30, fontWeight: 800, color: on ? "#0f766e" : left ? "#b45309" : "#166534" }}>{left || "✓"}</span>
                       <span style={{ fontSize: 12, color: "#6b7280" }}>{left ? `left of ${capacity[sz] ?? 0}` : "all given"}</span>
+                      {(allEntries[sz] ?? []).length ? (
+                        // Who has this size (the table only shows a ✓).
+                        <span style={{ fontSize: 12, fontWeight: 700, color: "#0f766e", lineHeight: 1.25, textAlign: "center", overflowWrap: "anywhere" }}>
+                          {(allEntries[sz] ?? []).map((e) => `${e.returnedAt ? "✓ " : ""}${e.name} ${e.qty}`).join(", ")}
+                        </span>
+                      ) : null}
                       {was != null && was !== (capacity[sz] ?? 0) ? <span style={{ fontSize: 11, fontWeight: 800, color: "#b45309" }}>✎ was {was}</span> : null}
                     </button>
                     {on ? (
@@ -39239,13 +39245,9 @@ function FactoryOrderTable({
                         return n ? <div title="Mistakes recorded for this size" style={{ fontSize: 10.5, fontWeight: 800, color: "#b91c1c" }}>⚠ {n}</div> : null;
                       })()}
                       {given.length ? (
-                        <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
-                          {given.map((e) => (
-                            <span key={e.id} style={{ fontSize: 9.5, fontWeight: 700, color: e.returnedAt ? "#166534" : "#0f766e", background: e.returnedAt ? "#bbf7d0" : "#ccfbf1", borderRadius: 999, padding: "0 3px", whiteSpace: "nowrap", maxWidth: 54, overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {e.returnedAt ? "✓ " : ""}{e.name.split(" ")[0]} {e.qty}
-                            </span>
-                          ))}
-                        </div>
+                        // Just a tick (names live in the popup / hover): green = all of
+                        // this size given out, amber = part given.
+                        <div style={{ marginTop: 3, fontSize: 15, fontWeight: 900, lineHeight: 1, color: done ? "#16a34a" : "#d97706" }} aria-label={done ? "All given" : `${givenQty} given`}>✓</div>
                       ) : (
                         <div style={{ marginTop: 2, fontSize: 11, color: "#cbd5e1" }}>{FACTORY_STAGE_META[cutting.stage ?? "cutting"].icon}</div>
                       )}
