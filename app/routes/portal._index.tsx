@@ -15,6 +15,8 @@ import {
 import { randomUUID } from "node:crypto";
 import { VisionBoardV2Panel } from "../portal-vision-board";
 import { PreordersDashboard } from "../portal-preorders";
+import { CollectionCalendarPanel } from "../portal-collection-calendar";
+import { collectionCalendarData, saveCollectionRelease, deleteCollectionRelease } from "../collection-calendar.server";
 import { ProductionCutsPanel } from "../portal-production-cuts";
 import { pullShopifyProductFields } from "../collections-sync.server";
 import AiChat from "../ai/AiChat";
@@ -1319,6 +1321,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     return new Response(null, { status: 302, headers: { Location: fallbackHref } });
   }
   const factoryOps = page === "factory-ops" && canViewFactoryOps ? await buildFactoryOpsData() : null;
+  // Collections → Yearly overview: same access as the Collections page.
+  const canViewCollectionCalendar = Boolean(currentUser && (currentUser.role === "superadmin" || currentUser.pageAccess?.collections));
+  const collectionCalendar = page === "collections-yearly" && canViewCollectionCalendar ? await collectionCalendarData() : null;
   // JJ-only supplier lockdown: a non-admin user whose ONLY granted page is
   // "jj-restock" can never leave that page (nav already hides everything
   // else; this blocks direct-URL access too). Deliberately narrow so it
@@ -2042,6 +2047,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     orders,
     productionCuts,
     factoryOps,
+    collectionCalendar,
     preorderByOrderId,
     sizes: allSizes,
     productGroups,
@@ -2170,6 +2176,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
 
   const updates: Record<string, unknown> = {};
+
+  // ─── Collections → Yearly overview (collection release calendar) ─────────
+  if (intent === "cc_save_release" || intent === "cc_delete_release") {
+    const allowed = Boolean(currentUser && (currentUser.role === "superadmin" || currentUser.pageAccess?.collections));
+    if (!allowed) return Response.json({ ok: false, error: "No access to Collections." }, { status: 403 });
+    try {
+      if (intent === "cc_delete_release") await deleteCollectionRelease(String(form.get("id") ?? ""));
+      else {
+        let input: unknown = {};
+        try { input = JSON.parse(String(form.get("release") ?? "{}")); } catch { input = {}; }
+        await saveCollectionRelease(input, currentUser?.name ?? null);
+      }
+      return jsonResponse({ ok: true });
+    } catch (e) {
+      return Response.json({ ok: false, error: e instanceof Error ? e.message : String(e) }, { status: 400 });
+    }
+  }
 
   if (intent === "portal_login") {
     const username = String(form.get("username") ?? "").trim().toLowerCase();
@@ -15101,6 +15124,7 @@ export default function PortalDashboard() {
     perf,
     orders,
     factoryOps,
+    collectionCalendar,
     sizes,
     productGroups,
     selectedProductGroup,
@@ -15612,6 +15636,7 @@ export default function PortalDashboard() {
     : page === "samples" ? "Samples"
     : page === "visionboard" ? "Vision Board"
     : page === "collections" ? "Collections"
+    : page === "collections-yearly" ? "Collections – Yearly overview"
     : page === "jj-new-products" ? "JJ New Products"
     : page === "reorder" ? "Reorder Planner"
     : page === "preorders" ? "Pre-orders"
@@ -15839,6 +15864,27 @@ export default function PortalDashboard() {
             // Pre-orders gets a dropdown submenu (its former horizontal tabs),
             // open while the Pre-orders page is showing. Sub-tabs switch the view
             // client-side via ?preorderTab= (no full reload).
+            // Collections gets a dropdown: Yearly overview + Collections – Current.
+            if (item.id === "collections") {
+              const inCollections = page === "collections" || page === "collections-yearly";
+              return (
+                <div key={item.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <a href={item.href} style={{ ...s.navItem, ...(inCollections ? s.navItemActive : {}), display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span>{item.label}</span>
+                    <span aria-hidden style={{ fontSize: 10, opacity: 0.8 }}>▾</span>
+                  </a>
+                  {(
+                    <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                      {[{ id: "collections-yearly", label: "Yearly overview" }, { id: "collections", label: "Collections – Current" }].map((sub) => (
+                        <a key={sub.id} href={`/portal?page=${sub.id}`}
+                          style={{ ...s.navSubItem, textAlign: "left", background: page === sub.id ? "rgba(255,255,255,0.15)" : "transparent", color: "inherit", opacity: page === sub.id ? 1 : 0.82, textDecoration: "none", display: "block", boxSizing: "border-box" }}
+                        >{sub.label}</a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            }
             if (item.id === "preorders") {
               return (
                 <div key={item.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
@@ -16335,6 +16381,16 @@ export default function PortalDashboard() {
             users={users}
             currentUser={currentUser}
           />
+        ) : page === "collections-yearly" ? (
+          collectionCalendar ? (
+            <CollectionCalendarPanel
+              releases={collectionCalendar.releases}
+              collections={collectionCalendar.collections}
+              canEdit
+            />
+          ) : (
+            <p style={{ color: "#6b7280" }}>You don't have access to Collections.</p>
+          )
         ) : page === "visionboard" ? (
           <VisionBoardV2Panel
             boards={visionBoardData.boards}
