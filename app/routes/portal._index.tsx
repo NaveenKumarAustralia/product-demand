@@ -38415,7 +38415,9 @@ function FactoryMistakeBox({ stage, order, size, history, mistakes }: {
   );
 }
 
-function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries, staff, history, mistakes = [], qtyChanges, onClose }: {
+function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries, staff, history, mistakes = [], qtyChanges, stageMap, onClose }: {
+  // The whole stage's hand-overs (every order): "N in hand" next to each name.
+  stageMap?: FactoryCutMap;
   // Every size of the order opens; `size` is just the one ticked to start
   // with ("" = Give all → every size with pieces left is ticked).
   stage?: FactoryStage;
@@ -38517,213 +38519,213 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const chip = (on: boolean): React.CSSProperties => ({ border: `1px solid ${on ? "#b45309" : "#cbd5e1"}`, background: on ? "#b45309" : "#fff", color: on ? "#fff" : "#374151", borderRadius: 999, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" });
   const prevDone = stage === "cutting" ? "Ordered" : FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].done;
   const allGiven = Object.entries(allEntries).flatMap(([sz, list]) => list.map((e) => ({ ...e, sz })));
+  // How many open (not yet Done) hand-overs each person has at this stage, all orders.
+  const inHand: Record<number, number> = {};
+  for (const bySz of Object.values(stageMap ?? {})) for (const list of Object.values(bySz)) for (const e of list) if (!e.returnedAt && e.staffId) inHand[e.staffId] = (inHand[e.staffId] ?? 0) + 1;
+  const photos = [{ url: order.productImageUrl, alt: order.productTitle, label: "Product" }, { url: order.fabricImageUrl, alt: order.fabricName || "Fabric", label: "Fabric" }];
+  const openBig = (url: string, alt: string) => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url, alt } }));
+  const btnLight: React.CSSProperties = { minHeight: 40, padding: "0 14px", borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer", color: "#111827" };
   return createPortal(
     <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={onClose}>
-      <div style={{ background: "#fff", borderRadius: 12, width: 820, maxWidth: "100%", maxHeight: "92vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "14px 18px", borderBottom: "1px solid #e5e7eb" }}>
-          <div style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
-            {/* Product + fabric photos — click to open big. */}
-            {[{ url: order.productImageUrl, alt: order.productTitle, label: "Product" }, { url: order.fabricImageUrl, alt: order.fabricName || "Fabric", label: "Fabric" }].filter((x) => x.url).map((x) => (
-              <div key={x.label} style={{ textAlign: "center" }}>
-                <img
-                  src={x.url as string}
-                  alt={x.alt}
-                  title="Click to enlarge"
-                  onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: x.url, alt: x.alt } }))}
-                  style={{ width: 120, height: 160, objectFit: "cover", borderRadius: 8, border: "1px solid #e5e7eb", cursor: "zoom-in", display: "block" }}
-                />
-                <div style={{ fontSize: 10.5, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", marginTop: 3 }}>{x.label}</div>
-              </div>
-            ))}
-            <div>
-              <div style={{ fontWeight: 800, fontSize: 18, color: "#111827" }}>{meta.icon} Give for {meta.label.toLowerCase()}</div>
-              <div style={{ fontSize: 15, color: "#374151", marginTop: 4, fontWeight: 700 }}>{order.productTitle}</div>
-              {order.collectionName ? <div style={{ fontSize: 12, color: "#7c3aed", fontWeight: 700, marginTop: 2 }}>Collection · {order.collectionName}</div> : null}
-              {order.fabricName ? <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>Fabric: {order.fabricName}</div> : null}
-            </div>
-          </div>
-          <button type="button" onClick={onClose} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 22, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
-        </div>
-        <div style={{ padding: "14px 18px", display: "flex", flexDirection: "column", gap: 14 }}>
-          {/* All sizes: tick the ones to give, and how many of each. */}
+      <div style={{ background: "#fff", borderRadius: 14, width: 1240, maxWidth: "96vw", maxHeight: "94vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
+        {/* Header: stage, product, collection / fabric. */}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "22px 28px 6px" }}>
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-              <div style={{ fontSize: 12, fontWeight: 800, color: "#374151", flex: 1 }}>Sizes</div>
-              {canChangeQty && !editQty ? (
-                <button type="button" onClick={startEdit} style={{ border: "1px solid #b45309", background: "#fff", color: "#b45309", borderRadius: 7, padding: "3px 10px", fontSize: 12, fontWeight: 800, cursor: "pointer" }} title="Change the ORDER quantity (same number as on Existing Products Restock / Collections)">✎ Change order quantity</button>
-              ) : null}
+            <div style={{ fontSize: 13, fontWeight: 700, color: "#0f766e", letterSpacing: "0.04em", textTransform: "uppercase" }}>{meta.icon} Give for {meta.label.toLowerCase()}</div>
+            <div style={{ fontSize: 26, fontWeight: 800, color: "#111827", marginTop: 2 }}>{order.productTitle}</div>
+            <div style={{ fontSize: 13, color: "#4b5563", marginTop: 2 }}>
+              {[order.collectionName ? `Collection · ${order.collectionName}` : "", order.fabricName ? `Fabric: ${order.fabricName}` : ""].filter(Boolean).join(" · ")}
             </div>
-            <table style={{ width: "100%", borderCollapse: "collapse" }}>
-              <thead>
-                <tr>
-                  {!editQty ? (
-                    <th style={{ ...th, width: 34 }}>
-                      <input type="checkbox" checked={allPicked} disabled={!openSizes.length} onChange={() => setPicked(allPicked ? new Set() : new Set(openSizes))} title="Tick all sizes" />
-                    </th>
-                  ) : null}
-                  <th style={{ ...th, textAlign: "left" }}>Size</th>
-                  <th style={th}>{prevDone}</th>
-                  <th style={th}>Given</th>
-                  <th style={th}>Left</th>
-                  {!editQty ? <th style={{ ...th, width: 90 }}>Give now</th> : null}
-                </tr>
-              </thead>
-              <tbody>
-                {sizes.map((sz) => {
-                  const left = leftOf(sz);
-                  const on = picked.has(sz);
-                  const was = firstFrom(sz);
-                  return (
-                    <tr key={sz} style={{ background: !editQty && on ? "#f0fdfa" : undefined }}>
-                      {!editQty ? (
-                        <td style={td}><input type="checkbox" checked={on} disabled={!left} onChange={() => togglePick(sz)} /></td>
-                      ) : null}
-                      <td style={{ ...td, textAlign: "left", fontWeight: 800 }}>{sz}</td>
-                      <td style={td}>
-                        {editQty ? (
-                          <input type="number" min={givenOf(sz)} max={5000} value={newQty[sz] ?? ""} onChange={(e) => { const v = e.currentTarget.value; setNewQty((cur) => ({ ...cur, [sz]: v })); setSure(false); }} style={{ ...box, width: 70, padding: "4px 6px", textAlign: "center", fontWeight: 800, background: qtyChangesMap[sz] != null ? "#fef3c7" : "#fff" }} />
-                        ) : (
-                          <>
-                            {capacity[sz] ?? 0}
-                            {was != null && was !== (capacity[sz] ?? 0) ? <div style={{ fontSize: 10.5, color: "#b45309", fontWeight: 800 }}>✎ was {was}</div> : null}
-                          </>
-                        )}
-                      </td>
-                      <td style={{ ...td, color: "#0f766e" }}>{givenOf(sz) || "—"}</td>
-                      <td style={{ ...td, color: left ? "#b45309" : "#166534" }}>{left || "✓"}</td>
-                      {!editQty ? (
-                        <td style={td}>
-                          {left ? (
-                            <input type="number" min={1} max={left} value={giveQty[sz] ?? ""} disabled={!on} onChange={(e) => { const v = e.currentTarget.value; setGiveQty((cur) => ({ ...cur, [sz]: v })); }} style={{ ...box, width: 64, padding: "4px 6px", textAlign: "center", fontWeight: 800, opacity: on ? 1 : 0.4 }} />
-                          ) : null}
-                        </td>
-                      ) : null}
-                    </tr>
-                  );
-                })}
-                <tr>
-                  {!editQty ? <td /> : null}
-                  <td style={{ ...td, textAlign: "left", color: "#6b7280", fontSize: 12 }}>Total</td>
-                  <td style={td}>{totals.ordered}</td>
-                  <td style={{ ...td, color: "#0f766e" }}>{totals.given}</td>
-                  <td style={{ ...td, color: totals.left ? "#b45309" : "#166534" }}>{totals.left}</td>
-                  {!editQty ? <td style={{ ...td, color: "#0d9488" }}>{givePcs || ""}</td> : null}
-                </tr>
-              </tbody>
-            </table>
           </div>
-
-          {/* ✎ Change order quantity: reason required, big jumps need a tick. */}
-          {editQty ? (
-            <div style={{ border: "1px solid #fde68a", background: "#fffbeb", borderRadius: 10, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ fontSize: 12, color: "#92400e" }}>Changing the <strong>order quantity</strong>. Same number as on {order.source === "collection" ? "Collections" : "Existing Products Restock"}, so it changes there too.</div>
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 4 }}>Why? (required)</div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {FACTORY_QTY_REASONS.map((r) => <button key={r} type="button" onClick={() => setReason(reason === r ? "" : r)} style={chip(reason === r)}>{r}</button>)}
-                </div>
-                {reason === "Other" ? <input type="text" value={other} onChange={(e) => setOther(e.currentTarget.value)} placeholder="Type the reason…" maxLength={200} style={{ ...box, width: "100%", marginTop: 6, boxSizing: "border-box" }} /> : null}
-              </div>
-              {qtyTooLow ? <div style={{ fontSize: 12.5, color: "#b91c1c", fontWeight: 700 }}>{qtyTooLow}</div> : null}
-              {qtyBig && !qtyTooLow ? (
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#92400e", fontWeight: 700 }}>
-                  <input type="checkbox" checked={sure} onChange={(e) => setSure(e.currentTarget.checked)} />
-                  Big change. Tick to confirm it&rsquo;s right.
-                </label>
-              ) : null}
+          <button type="button" onClick={onClose} aria-label="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 28, lineHeight: 1, color: "#6b7280", width: 44, height: 44 }}>×</button>
+        </div>
+        <div style={{ display: "flex", gap: 28, padding: "14px 28px 24px", alignItems: "flex-start" }}>
+          {/* Left: product photo (+ fabric), click to open big. */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: "none" }}>
+            {photos.map((x) => x.url ? (
+              <button key={x.label} type="button" onClick={() => openBig(x.url as string, x.alt)} title="Click to open big" style={{ border: "1px solid #e5e7eb", borderRadius: 12, padding: 0, background: "#f8fafc", cursor: "zoom-in", overflow: "hidden" }}>
+                <img src={x.url} alt={x.alt} style={{ width: 280, height: x.label === "Product" ? 380 : 120, objectFit: "cover", display: "block" }} />
+              </button>
+            ) : x.label === "Product" ? (
+              <div key={x.label} style={{ width: 280, height: 380, borderRadius: 12, background: "#f1f5f9", color: "#9ca3af", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 600 }}>No photo</div>
+            ) : null)}
+          </div>
+          {/* Right: size cards, who, give. */}
+          <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 18 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 15, fontWeight: 700, color: editQty ? "#92400e" : "#111827" }}>{editQty ? "Change the order quantity" : "Tap the sizes to give"}</span>
               <div style={{ display: "flex", gap: 8 }}>
-                <button type="button" disabled={!canSaveQty} onClick={saveQty} style={{ background: canSaveQty ? "#b45309" : "#d1d5db", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 800, cursor: canSaveQty ? "pointer" : "default" }}>{qtyBusy ? "Saving…" : "Save order quantity"}</button>
-                <button type="button" onClick={() => setEditQty(false)} style={{ background: "transparent", border: "none", color: "#6b7280", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
+                {!editQty ? (
+                  <button type="button" disabled={!openSizes.length} onClick={() => setPicked(allPicked ? new Set() : new Set(openSizes))} style={btnLight}>{allPicked ? "Clear" : "Select all"}</button>
+                ) : null}
+                {canChangeQty && !editQty ? (
+                  <button type="button" onClick={startEdit} style={{ ...btnLight, border: "1px solid #b45309", color: "#b45309" }} title="Same number as on Existing Products Restock / Collections">Change order quantity</button>
+                ) : null}
               </div>
-              {qtyFetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 12.5, fontWeight: 700 }}>{qtyFetcher.data.error}</div> : null}
             </div>
-          ) : null}
-
-          {/* Who gets it — hidden while changing the order quantity. */}
-          {!editQty ? (people.length === 0 ? (
-            <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>Who gets it</div>
-              <input type="search" value={search} placeholder="Search by name…" onChange={(e) => setSearch(e.currentTarget.value)} style={box} />
-              {(() => {
-                const q = search.trim().toLowerCase();
-                const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
-                const primary = people.filter((m) => isPrimary(m) && match(m));
-                const others = people.filter((m) => !isPrimary(m) && match(m));
-                const pill = (m: FactoryStaffMember) => {
-                  const on = String(m.id) === staffId;
+            {/* One card per size. Tap = give everything left; the number can be changed. */}
+            <div style={{ display: "grid", gridTemplateColumns: `repeat(${Math.min(Math.max(sizes.length, 4), 7)}, minmax(0, 1fr))`, gap: 10 }}>
+              {sizes.map((sz) => {
+                const left = leftOf(sz);
+                const on = picked.has(sz);
+                const was = firstFrom(sz);
+                if (editQty) {
+                  const changed = qtyChangesMap[sz] != null;
                   return (
-                    <button key={m.id} type="button" onClick={() => setStaffId(on ? "" : String(m.id))} title={m.position || ""} style={{ border: `1px solid ${on ? "#0d9488" : "#cbd5e1"}`, background: on ? "#0d9488" : "#fff", color: on ? "#fff" : "#111827", borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{m.full_name}</button>
+                    <div key={sz} style={{ minHeight: 120, borderRadius: 14, border: `2px solid ${changed ? "#b45309" : "#fde68a"}`, background: changed ? "#fef3c7" : "#fffbeb", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, padding: 8 }}>
+                      <span style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{sz}</span>
+                      <input type="number" min={givenOf(sz)} max={5000} aria-label={`Order quantity ${sz}`} value={newQty[sz] ?? ""} onChange={(e) => { const v = e.currentTarget.value; setNewQty((cur) => ({ ...cur, [sz]: v })); setSure(false); }} style={{ width: 72, minHeight: 40, textAlign: "center", border: "1px solid #b45309", borderRadius: 8, fontSize: 20, fontWeight: 800 }} />
+                      <span style={{ fontSize: 12, color: "#92400e" }}>was {capacity[sz] ?? 0}{givenOf(sz) ? ` · ${givenOf(sz)} given` : ""}</span>
+                    </div>
                   );
-                };
+                }
                 return (
-                  <div style={{ maxHeight: 260, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
-                    {primary.length > 0 && (
-                      <div>
-                        <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 4 }}>{primaryLabel}</div>
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{primary.map(pill)}</div>
-                      </div>
-                    )}
-                    {others.length > 0 && (
-                      <div>
-                        <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>{otherLabel}</div>
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{others.map(pill)}</div>
-                      </div>
-                    )}
-                    {!primary.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
+                  <div key={sz} style={{ position: "relative" }}>
+                    <button
+                      type="button"
+                      disabled={!left}
+                      onClick={() => togglePick(sz)}
+                      aria-pressed={on}
+                      style={{ width: "100%", minHeight: 124, borderRadius: 14, border: `2px solid ${on ? "#0f766e" : left ? "#e5e7eb" : "#bbf7d0"}`, background: on ? "#f0fdfa" : left ? "#fff" : "#f0fdf4", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, cursor: left ? "pointer" : "default", padding: "8px 4px" }}
+                    >
+                      <span style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{sz}</span>
+                      <span style={{ fontSize: 30, fontWeight: 800, color: on ? "#0f766e" : left ? "#b45309" : "#166534" }}>{left || "✓"}</span>
+                      <span style={{ fontSize: 12, color: "#6b7280" }}>{left ? `left of ${capacity[sz] ?? 0}` : "all given"}</span>
+                      {was != null && was !== (capacity[sz] ?? 0) ? <span style={{ fontSize: 11, fontWeight: 800, color: "#b45309" }}>✎ was {was}</span> : null}
+                    </button>
+                    {on ? (
+                      <label style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 6, marginTop: 6, fontSize: 12, fontWeight: 700, color: "#0f766e" }}>
+                        Give
+                        <input type="number" min={1} max={left} value={giveQty[sz] ?? ""} onChange={(e) => { const v = e.currentTarget.value; setGiveQty((cur) => ({ ...cur, [sz]: v })); }} style={{ width: 56, minHeight: 34, textAlign: "center", border: "1px solid #0d9488", borderRadius: 8, fontSize: 15, fontWeight: 800 }} />
+                      </label>
+                    ) : null}
                   </div>
                 );
-              })()}
-              <button type="button" disabled={busy || !chosen || !givePcs} onClick={give} style={{ marginTop: 4, background: chosen && givePcs ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "11px 16px", fontSize: 14, fontWeight: 800, cursor: chosen && givePcs ? "pointer" : "default" }}>
-                {busy ? "Saving…" : !givePcs ? "Tick the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : `Give ${Object.keys(giveMap).join(", ")} · ${givePcs} pcs to ${chosen.full_name}`}
-              </button>
+              })}
             </div>
-          )) : null}
-          {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{fetcher.data.error}</div> : null}
 
-          {/* Already given (every size), with Done / remove. */}
-          {allGiven.length > 0 && !editQty && (
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 6 }}>Already given</div>
-              {allGiven.map((e) => (
-                <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderTop: "1px solid #f1f5f9", fontSize: 14 }}>
-                  <span style={{ fontWeight: 700, flex: 1 }}>{e.name}<span style={{ marginLeft: 6, fontSize: 12, color: "#6b7280" }}>({e.sz})</span></span>
-                  <span style={{ fontWeight: 800 }}>{e.qty} pcs</span>
-                  <span style={{ fontSize: 12, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id })}
-                    title={e.returnedAt ? `${doneLabel} ${new Date(e.returnedAt).toLocaleString()} by ${e.returnedBy ?? ""} — click to undo` : "All pieces of this batch came back"}
-                    style={{ border: `1px solid ${e.returnedAt ? "#86efac" : "#0d9488"}`, background: e.returnedAt ? "#dcfce7" : "#fff", color: e.returnedAt ? "#166534" : "#0d9488", borderRadius: 6, padding: "2px 8px", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
-                  >{e.returnedAt ? `✓ ${doneLabel} ${new Date(e.returnedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : doneLabel}</button>
-                  <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 16, padding: 0 }}>×</button>
+            {/* Change order quantity: reason required, big jumps need a tick. */}
+            {editQty ? (
+              <div style={{ border: "1px solid #fde68a", background: "#fffbeb", borderRadius: 12, padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 13, color: "#92400e" }}>Same number as on {order.source === "collection" ? "Collections" : "Existing Products Restock"}, so it changes there too.</div>
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: "#374151", marginBottom: 6 }}>Why? (required)</div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    {FACTORY_QTY_REASONS.map((r) => <button key={r} type="button" onClick={() => setReason(reason === r ? "" : r)} style={{ ...chip(reason === r), minHeight: 40, padding: "0 14px", fontSize: 13 }}>{r}</button>)}
+                  </div>
+                  {reason === "Other" ? <input type="text" value={other} onChange={(e) => setOther(e.currentTarget.value)} placeholder="Type the reason…" maxLength={200} style={{ ...box, width: "100%", marginTop: 8, boxSizing: "border-box" }} /> : null}
                 </div>
-              ))}
-            </div>
-          )}
-
-          {/* Order-quantity change history (cutting). */}
-          {canChangeQty && changes.length > 0 ? (
-            <details>
-              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 800, color: "#92400e" }}>Order quantity changes ({changes.length})</summary>
-              {[...changes].reverse().map((c) => (
-                <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#374151", padding: "3px 0" }}>
-                  <span style={{ fontWeight: 800 }}>{c.size}: {c.from} → {c.to}</span>
-                  <span style={{ flex: 1, color: "#6b7280" }}>{c.reason} · {c.by} · {new Date(c.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
-                  {c.id === lastChange?.id && (capacity[c.size] ?? 0) === c.to && c.from >= givenOf(c.size) ? (
-                    <button type="button" disabled={qtyBusy} onClick={() => submitPortalCell(qtyFetcher, { intent: "factory_set_qty", orderKey: order.key, size: c.size, qty: c.from, reason: `Undo (back to ${c.from})` })} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "1px 8px", fontSize: 11.5, fontWeight: 700, cursor: "pointer", color: "#374151" }}>Undo</button>
-                  ) : null}
+                {qtyTooLow ? <div style={{ fontSize: 13, color: "#b91c1c", fontWeight: 700 }}>{qtyTooLow}</div> : null}
+                {qtyBig && !qtyTooLow ? (
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: "#92400e", fontWeight: 700 }}>
+                    <input type="checkbox" checked={sure} onChange={(e) => setSure(e.currentTarget.checked)} />
+                    Big change. Tick to confirm it&rsquo;s right.
+                  </label>
+                ) : null}
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button type="button" disabled={!canSaveQty} onClick={saveQty} style={{ minHeight: 48, padding: "0 22px", border: "none", borderRadius: 10, background: canSaveQty ? "#b45309" : "#d1d5db", color: "#fff", fontSize: 15, fontWeight: 700, cursor: canSaveQty ? "pointer" : "default" }}>{qtyBusy ? "Saving…" : "Save order quantity"}</button>
+                  <button type="button" onClick={() => setEditQty(false)} style={{ minHeight: 48, padding: "0 16px", border: "none", background: "transparent", color: "#4b5563", fontSize: 15, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
                 </div>
-              ))}
-            </details>
-          ) : null}
+                {qtyFetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13, fontWeight: 700 }}>{qtyFetcher.data.error}</div> : null}
+              </div>
+            ) : null}
 
-          {/* Mistakes stay on the later stages (not cutting). */}
-          {stage !== "cutting" && size && history ? (
-            <FactoryMistakeBox stage={stage} order={order} size={size} history={history} mistakes={mistakes.filter((m) => m.orderKey === order.key && m.size === size)} />
-          ) : null}
+            {/* Who gets it. */}
+            {!editQty ? (people.length === 0 ? (
+              <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13, fontWeight: 700, color: "#111827" }}>
+                  Who gets it
+                  <input type="search" value={search} placeholder="Search by name…" onChange={(e) => setSearch(e.currentTarget.value)} style={{ minHeight: 44, padding: "0 12px", border: "1px solid #cbd5e1", borderRadius: 10, fontSize: 14 }} />
+                </label>
+                {(() => {
+                  const q = search.trim().toLowerCase();
+                  const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
+                  const primary = people.filter((m) => isPrimary(m) && match(m));
+                  const others = people.filter((m) => !isPrimary(m) && match(m));
+                  const pill = (m: FactoryStaffMember) => {
+                    const on = String(m.id) === staffId;
+                    const n = inHand[m.id] ?? 0;
+                    return (
+                      <button key={m.id} type="button" onClick={() => setStaffId(on ? "" : String(m.id))} title={m.position || ""} style={{ minHeight: 44, padding: "0 16px", borderRadius: 999, border: `1px solid ${on ? "#0f766e" : "#cbd5e1"}`, background: on ? "#0f766e" : "#fff", color: on ? "#fff" : "#111827", fontSize: 14, fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}>
+                        {m.full_name}{n ? <span style={{ fontSize: 11, fontWeight: 600, opacity: 0.85 }}>{n} in hand</span> : null}
+                      </button>
+                    );
+                  };
+                  return (
+                    <div style={{ maxHeight: 220, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+                      {primary.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 6 }}>{primaryLabel}</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{primary.map(pill)}</div>
+                        </div>
+                      )}
+                      {others.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 6 }}>{otherLabel}</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{others.map(pill)}</div>
+                        </div>
+                      )}
+                      {!primary.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
+                    </div>
+                  );
+                })()}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, paddingTop: 4, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 14, color: "#4b5563" }}>
+                    {givePcs ? <>Giving <strong style={{ color: "#111827" }}>{Object.entries(giveMap).map(([sz, n]) => `${sz} ${n}`).join(" · ")}</strong> = <strong style={{ color: "#111827" }}>{givePcs} pcs</strong></> : "Tap a size above"}
+                  </span>
+                  <button type="button" disabled={busy || !chosen || !givePcs} onClick={give} style={{ minHeight: 48, padding: "0 22px", border: "none", borderRadius: 10, background: chosen && givePcs ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 15, fontWeight: 700, cursor: chosen && givePcs ? "pointer" : "default" }}>
+                    {busy ? "Saving…" : !givePcs ? "Tap the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : `Give ${givePcs} pcs to ${chosen.full_name}`}
+                  </button>
+                </div>
+              </div>
+            )) : null}
+            {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{fetcher.data.error}</div> : null}
+
+            {/* Already given (every size), with Done / remove. */}
+            {allGiven.length > 0 && !editQty && (
+              <div style={{ borderTop: "1px solid #e5e7eb", paddingTop: 10 }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#111827", marginBottom: 4 }}>Already given</div>
+                {allGiven.map((e) => (
+                  <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "8px 0", borderTop: "1px solid #f1f5f9", fontSize: 14 }}>
+                    <span style={{ fontWeight: 700, flex: 1 }}>{e.name} <span style={{ color: "#6b7280", fontWeight: 500 }}>· {e.sz}</span></span>
+                    <span style={{ fontWeight: 800 }}>{e.qty} pcs</span>
+                    <span style={{ fontSize: 12, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id })}
+                      title={e.returnedAt ? `${doneLabel} ${new Date(e.returnedAt).toLocaleString()} by ${e.returnedBy ?? ""} — click to undo` : "All pieces of this batch came back"}
+                      style={{ minHeight: 36, padding: "0 12px", borderRadius: 8, border: `1px solid ${e.returnedAt ? "#86efac" : "#0d9488"}`, background: e.returnedAt ? "#dcfce7" : "#fff", color: e.returnedAt ? "#166534" : "#0f766e", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
+                    >{e.returnedAt ? `✓ ${doneLabel} ${new Date(e.returnedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : doneLabel}</button>
+                    <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} aria-label="Remove this entry" title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 18, width: 32, height: 32 }}>×</button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Order-quantity change history (cutting). */}
+            {canChangeQty && changes.length > 0 ? (
+              <details>
+                <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 800, color: "#92400e" }}>Order quantity changes ({changes.length})</summary>
+                {[...changes].reverse().map((c) => (
+                  <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "#374151", padding: "4px 0" }}>
+                    <span style={{ fontWeight: 800 }}>{c.size}: {c.from} → {c.to}</span>
+                    <span style={{ flex: 1, color: "#6b7280" }}>{c.reason} · {c.by} · {new Date(c.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
+                    {c.id === lastChange?.id && (capacity[c.size] ?? 0) === c.to && c.from >= givenOf(c.size) ? (
+                      <button type="button" disabled={qtyBusy} onClick={() => submitPortalCell(qtyFetcher, { intent: "factory_set_qty", orderKey: order.key, size: c.size, qty: c.from, reason: `Undo (back to ${c.from})` })} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#374151" }}>Undo</button>
+                    ) : null}
+                  </div>
+                ))}
+              </details>
+            ) : null}
+
+            {/* Mistakes stay on the later stages (not cutting). */}
+            {stage !== "cutting" && size && history ? (
+              <FactoryMistakeBox stage={stage} order={order} size={size} history={history} mistakes={mistakes.filter((m) => m.orderKey === order.key && m.size === size)} />
+            ) : null}
+          </div>
         </div>
       </div>
     </div>,
@@ -38879,6 +38881,7 @@ function FactoryOrderTable({
           size={cutTarget.size}
           entries={cutting.map[o.key]?.[cutTarget.size] ?? []}
           allEntries={cutting.map[o.key] ?? {}}
+          stageMap={cutting.map}
           staff={cutting.staff}
           history={cutting.history}
           mistakes={cutting.mistakes}
