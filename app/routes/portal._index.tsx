@@ -4456,21 +4456,31 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true, changed: done });
   }
 
-  // Giving cutting moves the order On Order → On Cutting by itself. Only from
-  // On Order (or a blank collection status) — an order already further along
-  // is never moved back. Same paths a hand status change uses (activity log,
-  // fabric / cut-record reconcile), so nothing else on the portal drifts.
-  const factoryMarkOnCutting = async (orderKey: string, userName: string) => {
+  // Giving pieces at a stage moves the order's STATUS to that stage by itself
+  // (cutting → On Cutting, stitching → On Stitching … packing → On Packing).
+  // Only forward: from On Order (or a blank collection status) or an EARLIER
+  // factory stage. Never moved back, and orders on the old flow (On
+  // Production / Ready / In Shipment …) are never touched. Same paths a hand
+  // status change uses (activity log, fabric / cut-record reconcile).
+  const factoryMarkStage = async (orderKey: string, stage: FactoryStage, userName: string) => {
+    const target = `on_${stage}`;
+    const targetIdx = FACTORY_STAGES.indexOf(stage);
+    const canMove = (cur: string, blankOk: boolean) => {
+      if (cur === "on_order" || (blankOk && cur === "")) return true;
+      const i = FACTORY_STAGES.findIndex((s) => `on_${s}` === cur);
+      return i >= 0 && i < targetIdx;
+    };
+    const label = FACTORY_STAGE_META[stage].label.toLowerCase();
     try {
       if (orderKey.startsWith("r:")) {
         const orderId = Number(orderKey.slice(2));
         if (!orderId) return;
         const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true, productTitle: true } });
-        if (!order || order.status !== "open" || (order.supplierStatus ?? "on_order") !== "on_order") return;
-        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: "on_cutting" } });
+        if (!order || order.status !== "open" || !canMove(order.supplierStatus ?? "on_order", false)) return;
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
         await reconcileOrderFabricConsumption(orderId);
         await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
-        await logActivity(userName, "Updated", "Restock Order", { entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Status (cutting given in Factory Operations)", toValue: "on_cutting" });
+        await logActivity(userName, "Updated", "Restock Order", { entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: `Status (${label} given in Factory Operations)`, toValue: target });
       } else if (orderKey.startsWith("c:")) {
         const [, cidRaw, ...rest] = orderKey.split(":");
         const cid = Number(cidRaw);
@@ -4484,16 +4494,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
           if (idx < 0 || !rows[idx]) return null;
           const cur = (rows[idx].status ?? "").trim();
-          if (cur && cur !== "on_order") return null;
-          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, "factory-on-cutting");
-          const next = rows.map((r, i) => (i === idx ? { ...r, status: "on_cutting" } : r));
+          if (!canMove(cur, true)) return null;
+          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, `factory-${target}`);
+          const next = rows.map((r, i) => (i === idx ? { ...r, status: target } : r));
           await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
           return { title: rows[idx].name ?? "" };
         });
-        if (res) await logActivity(userName, "Updated", "Collection", { entityId: String(cid), entityName: res.title || "Collection row", field: "Status (cutting given in Factory Operations)", toValue: "on_cutting" });
+        if (res) await logActivity(userName, "Updated", "Collection", { entityId: String(cid), entityName: res.title || "Collection row", field: `Status (${label} given in Factory Operations)`, toValue: target });
       }
     } catch (e) {
-      console.warn("[factory on-cutting status] skipped:", e);
+      console.warn("[factory stage status] skipped:", e);
     }
   };
 
@@ -4517,7 +4527,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     map[orderKey] = byOrder;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
-    if (stage === "cutting" && Object.values(sizes).some((v) => Math.floor(Number(v)) > 0)) await factoryMarkOnCutting(orderKey, currentUser.name);
+    if (Object.values(sizes).some((v) => Math.floor(Number(v)) > 0)) await factoryMarkStage(orderKey, stage, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -4555,7 +4565,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!list.length) delete map[orderKey][size];
     if (!Object.keys(map[orderKey]).length) delete map[orderKey];
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
-    if (intent === "factory_cut_assign" && stage === "cutting") await factoryMarkOnCutting(orderKey, currentUser.name);
+    if (intent === "factory_cut_assign") await factoryMarkStage(orderKey, stage, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
