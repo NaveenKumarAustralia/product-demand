@@ -39278,7 +39278,7 @@ function FactoryOrderTable({
                         onClick={() => setCutTarget({ key: o.key, size: "" })}
                         style={{ width: "100%", background: "#fff", color: "#0d9488", border: "1px solid #0d9488", borderRadius: 6, padding: "4px 6px", fontSize: 11, fontWeight: 700, cursor: "pointer", lineHeight: 1.2 }}
                         title={cutting.stage && cutting.stage !== "cutting" ? "Give everything that's ready to one person" : "Give the whole order to one master for cutting"}
-                      >{FACTORY_STAGE_META[cutting.stage ?? "cutting"].icon} Give all</button>
+                      >{FACTORY_STAGE_META[cutting.stage ?? "cutting"].icon} Give</button>
                     ) : null}
                     <button
                       type="button"
