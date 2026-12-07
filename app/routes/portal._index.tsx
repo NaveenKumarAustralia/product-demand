@@ -39008,22 +39008,21 @@ function FactoryOrderTable({
             <th style={{ ...fo.gth, ...foNumCol, textAlign: "center", left: 0, zIndex: 50 }} title={reorder ? "Drag the number to move a row, or tick rows and move them" : undefined}>#</th>
             <th style={{ ...fo.gth, width: 124 }}>Picture</th>
             <th style={{ ...fo.gth, width: 124 }}>Fabric</th>
-            <th style={{ ...fo.gth, minWidth: 180 }}>Product</th>
-            {notes ? <th style={{ ...fo.gth, width: 200, minWidth: 200 }}>Notes</th> : null}
+            <th style={{ ...fo.gth, width: 120, minWidth: 120, maxWidth: 120 }}>Product</th>
+            {notes ? <th style={{ ...fo.gth, width: 150, minWidth: 150 }}>Notes</th> : null}
             <th style={fo.gth}>SKU</th>
             <th style={fo.gth}>Barcode</th>
-            {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 60, fontSize: 14, color: "#111827" }}>{k}</th>)}
+            {/* Every size column the same width so the grid looks even. */}
+            {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, textAlign: "center", width: 76, minWidth: 76, maxWidth: 76, fontSize: 14, color: "#111827" }}>{k}</th>)}
             <th style={{ ...fo.gth, textAlign: "center", width: 96, fontSize: 14, color: "#111827" }}>Total</th>
             <th style={fo.gth}>Priority</th>
             <th style={fo.gth}>Stage</th>
-            <th style={fo.gth}>ETA</th>
           </tr>
         </thead>
         <tbody>
           {orders.map((o, rIdx) => {
             const so = statusOpt(o.supplierStatus);
             const po = priorityOpt(o.priority);
-            const overdue = factoryIsOverdue(o);
             // Destination stamp + tint, same as the Existing Products Restock
             // page: Picture, Fabric and Product cells take the colour and the
             // stamp sits centred across those three.
@@ -39081,8 +39080,8 @@ function FactoryOrderTable({
                   ) : null}
                   {o.fabricName ? <div style={{ fontSize: 12, fontWeight: 600, textAlign: "center", marginTop: o.fabricImageUrl ? 4 : 0 }}>{o.fabricName}</div> : (o.fabricImageUrl ? null : <div style={{ textAlign: "center" }}>—</div>)}
                 </td>
-                <td style={{ ...fo.gtd, verticalAlign: "middle", textAlign: "center", position: "relative", overflow: "visible", ...tint }}>
-                  <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3 }}>{o.productTitle || "(untitled)"}</div>
+                <td style={{ ...fo.gtd, width: 120, minWidth: 120, maxWidth: 120, verticalAlign: "middle", textAlign: "center", position: "relative", overflow: "visible", ...tint }}>
+                  <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3, whiteSpace: "normal", overflowWrap: "anywhere" }}>{o.productTitle || "(untitled)"}</div>
                   {stamp ? (
                     <div
                       aria-hidden
@@ -39131,7 +39130,7 @@ function FactoryOrderTable({
                   ) : null}
                 </td>
                 {notes ? (
-                  <td style={{ ...fo.gtd, height: 1, padding: 0, position: "relative", verticalAlign: "top", overflow: "visible", width: 200, minWidth: 200 }}>
+                  <td style={{ ...fo.gtd, height: 1, padding: 0, position: "relative", verticalAlign: "top", overflow: "visible", width: 150, minWidth: 150 }}>
                     <FactoryNotesCell order={o} notes={notes} />
                   </td>
                 ) : null}
@@ -39139,7 +39138,7 @@ function FactoryOrderTable({
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.barcodes.length ? "#111827" : "#cbd5e1" }}>{o.barcodes.length ? o.barcodes.join("\n") : "—"}</td>
                 {sizeCols.map((k) => {
                   const qty = cutting?.capacity ? (cutting.capacity(o)[k] ?? 0) : (o.bySize[k] ?? 0);
-                  if (!cutting || cutting.readOnly || !qty) return <td key={k} style={qtyStyle}>{qty ? qty : ""}</td>;
+                  if (!cutting || cutting.readOnly || !qty) return <td key={k} style={{ ...qtyStyle, width: 76, minWidth: 76, maxWidth: 76 }}>{qty ? qty : ""}</td>;
                   const given = cutting.map[o.key]?.[k] ?? [];
                   const givenQty = given.reduce((sum, e) => sum + e.qty, 0);
                   const done = givenQty >= qty;
@@ -39148,7 +39147,7 @@ function FactoryOrderTable({
                       key={k}
                       onClick={() => setCutTarget({ key: o.key, size: k })}
                       title={given.length ? given.map((e) => `${e.name}: ${e.qty} pcs · ${new Date(e.at).toLocaleString()}${e.returnedAt ? ` · done ${new Date(e.returnedAt).toLocaleString()}` : ""}`).join("\n") + "\nClick to give more, mark done or change" : (cutting.stage === "stitching" ? "Click to give this size to a tailor" : cutting.stage && cutting.stage !== "cutting" ? `Click to give this size for ${FACTORY_STAGE_META[cutting.stage].label.toLowerCase()}` : "Click to give this size to a master for cutting")}
-                      style={{ ...qtyStyle, verticalAlign: "middle", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
+                      style={{ ...qtyStyle, width: 76, minWidth: 76, maxWidth: 76, verticalAlign: "middle", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
                     >
                       <div>{qty}</div>
                       {(() => {
@@ -39199,9 +39198,6 @@ function FactoryOrderTable({
                 </td>
                 <td style={fo.gtd}>
                   {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
-                </td>
-                <td style={{ ...fo.gtd, color: overdue ? "#b91c1c" : "#6b7280", fontWeight: overdue ? 800 : 600, whiteSpace: "nowrap" }}>
-                  {factoryFmtDate(o.eta)}{overdue ? " ⚠" : ""}
                 </td>
               </tr>
               {isStockOpen ? (
@@ -39288,7 +39284,7 @@ function FactoryStockRows({
         ))}
         <td style={cell}>{stockLoading ? "…" : stockData ? (inventoryFetcher.data?.total ?? 0) : "—"}</td>
         <td style={{ ...label, fontWeight: 800 }}>{stockLoading ? "Loading…" : "Available"}</td>
-        <td style={blank} /><td style={blank} />
+        <td style={blank} />
       </tr>
       <tr>
         <td style={blank} /><td style={blank} /><td style={blank} />
@@ -39313,7 +39309,7 @@ function FactoryStockRows({
         ))}
         <td style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</td>
         <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed || !productId ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
-        <td style={blank} /><td style={blank} />
+        <td style={blank} />
       </tr>
     </>
   );
