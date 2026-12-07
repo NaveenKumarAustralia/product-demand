@@ -38601,11 +38601,15 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
   const inDept = (m: FactoryStaffMember) => !!meta.dept && (m.department || "").toLowerCase().includes(meta.dept.toLowerCase());
   const isPrimary = (m: FactoryStaffMember) => (stitching ? m.employee_type === "Tailor" : stage === "cutting" ? /master/i.test(m.position) : inDept(m));
+  // Everyone active can be picked at every stage (some staff also work as
+  // fabricators): the stage's own people first, then Fabricators (stitching),
+  // then everyone else.
   const people = staff
-    .filter((m) => (m.status || "Active") === "Active" && (stitching ? isContractor(m) : !isContractor(m)))
+    .filter((m) => (m.status || "Active") === "Active")
     .sort((a, b) => (isPrimary(a) ? 0 : 1) - (isPrimary(b) ? 0 : 1) || a.full_name.localeCompare(b.full_name));
   const primaryLabel = stitching ? "Tailors" : stage === "cutting" ? "Cutting masters" : `${meta.dept} staff`;
-  const otherLabel = stitching ? "Fabricators" : "Other staff";
+  const otherLabel = "Other staff";
+  const isFabricatorGroup = (m: FactoryStaffMember) => stitching && m.employee_type === "Fabricator";
   const [staffId, setStaffId] = useState<string>("");
   const [search, setSearch] = useState<string>("");
   const chosen = people.find((m) => String(m.id) === staffId);
@@ -38802,7 +38806,11 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                   const q = search.trim().toLowerCase();
                   const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
                   const primary = people.filter((m) => isPrimary(m) && match(m));
-                  const others = people.filter((m) => !isPrimary(m) && match(m));
+                  const fabricators = people.filter((m) => !isPrimary(m) && isFabricatorGroup(m) && match(m));
+                  // Others only show when you search (Stitching: tailors + fabricators
+                  // first; type a name to find any other staff). Other stages keep
+                  // showing their own fixed staff; tailors only when searched.
+                  const others = people.filter((m) => !isPrimary(m) && !isFabricatorGroup(m) && match(m) && (!!q || (!stitching && !isContractor(m))));
                   const pill = (m: FactoryStaffMember) => {
                     const on = String(m.id) === staffId;
                     const n = inHand[m.id] ?? 0;
@@ -38820,13 +38828,19 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{primary.map(pill)}</div>
                         </div>
                       )}
+                      {fabricators.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 6 }}>Fabricators</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{fabricators.map(pill)}</div>
+                        </div>
+                      )}
                       {others.length > 0 && (
                         <div>
                           <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 6 }}>{otherLabel}</div>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{others.map(pill)}</div>
                         </div>
                       )}
-                      {!primary.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
+                      {!primary.length && !fabricators.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
                     </div>
                   );
                 })()}
