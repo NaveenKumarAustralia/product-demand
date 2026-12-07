@@ -623,6 +623,15 @@ Reply with JSON only: {"cutting":[{"key":"...","reason":"short reason in simple 
     return false;
   }
 }
+// Which orders belong in the Cutting list: On Order and On Cutting always
+// (giving cutting moves an order to On Cutting, it must stay in the list),
+// and an order already on a later factory stage only while some size still
+// has pieces left to give for cutting.
+function factoryInCuttingList(status: string, bySize: Record<string, number>, cutForOrder: Record<string, Array<{ qty: number }>> | undefined): boolean {
+  if (status === "on_order" || status === "on_cutting") return true;
+  if (!/^on_(stitching|finishing|checking|ironing|packing)$/.test(status)) return false;
+  return Object.entries(bySize).some(([sz, q]) => q - (cutForOrder?.[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0) > 0);
+}
 const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
 async function buildFactoryPlan(): Promise<FactoryPlan> {
   const [data, prioRes, reasonsRaw] = await Promise.all([
@@ -644,7 +653,7 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
     const items: FactoryPlanItem[] = [];
     for (const o of data.orders) {
       if (o.supplierStatus === "cancelled") continue;
-      if (i === 0 && o.supplierStatus !== "on_order") continue;
+      if (i === 0 && !factoryInCuttingList(o.supplierStatus, o.bySize, data.stages.cutting[o.key])) continue;
       const cap = i === 0 ? o.bySize : doneAt(FACTORY_STAGES[i - 1], o.key);
       const sizes: Record<string, number> = {};
       for (const [sz, q] of Object.entries(cap)) {
@@ -39467,7 +39476,7 @@ function FactoryOperationsPanel({
     return applyFactoryManualOrder(auto, manualOrder[st]);
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const cuttingOrders = useMemo(() => prioritySort(byStage.on_order, "cutting"), [byStage, prio, data, manualOrder]);
+  const cuttingOrders = useMemo(() => prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"), [all, prio, data, manualOrder]);
   // Save a stage's new top-to-bottom order (local first, so it moves instantly).
   const manualFetcher = useFetcher();
   const saveManualOrder = (st: FactoryStage, keys: string[] | null) => {
