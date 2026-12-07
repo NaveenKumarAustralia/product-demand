@@ -289,11 +289,19 @@ const FACTORY_PRIO_REASONS_KEY = "factory-prio-reasons-v1"; // history, kept eve
 // list slot in where the AI / rule order would put them.
 const FACTORY_MANUAL_ORDER_KEY = "factory-manual-order-v1";
 type FactoryAiRank = { key: string; reason: string };
+// Order-quantity changes made from FO (e.g. the master cut 2 extra). The
+// quantity itself is saved straight onto the restock order / collection row, so
+// every page shows the same number; this is only the who / when / why history.
+// orderKey → list, oldest first.
+type FactoryQtyChange = { id: string; size: string; from: number; to: number; reason: string; by: string; at: string };
+type FactoryQtyChangeMap = Record<string, FactoryQtyChange[]>;
+const FACTORY_QTY_CHANGES_KEY = "factory-qty-changes-v1";
 type FactoryOpsData = {
   orders: FactoryOpsOrder[]; generatedAt: string; staff: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>;
   mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>;
   overrides: Record<string, FactoryPrioOverride>;
   manualOrder: Record<string, string[]>;
+  qtyChanges: FactoryQtyChangeMap;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
 };
 
@@ -360,6 +368,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     return out;
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
+  const qtyChangesPromise = loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
   const stagesPromise = Promise.all(FACTORY_STAGES.map((st) => loadFactoryCutting(st)))
     .then((maps) => Object.fromEntries(FACTORY_STAGES.map((st, i) => [st, maps[i]])) as Record<FactoryStage, FactoryCutMap>);
@@ -493,7 +502,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, aiPlan: await aiPlanPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, qtyChanges: await qtyChangesPromise, aiPlan: await aiPlanPromise };
 }
 
 type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number; sale: boolean };
@@ -4310,6 +4319,84 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     await prisma.portalSetting.upsert({ where: { key: FACTORY_MISTAKES_KEY }, create: { key: FACTORY_MISTAKES_KEY, value: list as unknown as object }, update: { value: list as unknown as object } });
     return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_set_qty") {
+    // FO → change one size's ORDER quantity (e.g. the master cut 2 extra / 2
+    // less). Saved straight onto the same record the other pages read — the
+    // restock order's line, or the collection row's size cell — so Existing
+    // Products Restock, Collections and FO always show one number. Guards: a
+    // reason is required, it can't go below what's already given out for
+    // cutting, and every change is kept (who / when / from → to / why).
+    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    const size = factoryNormalizeSize(String(form.get("size") ?? ""));
+    const reason = String(form.get("reason") ?? "").trim().slice(0, 200);
+    const rawQty = Number(form.get("qty"));
+    const newQty = Math.floor(rawQty);
+    if (!orderKey || !size) return Response.json({ ok: false, error: "Missing order or size" }, { status: 400 });
+    if (!Number.isFinite(rawQty) || newQty < 0 || newQty > 5000) return Response.json({ ok: false, error: "Enter a quantity between 0 and 5000" }, { status: 400 });
+    if (!reason) return Response.json({ ok: false, error: "Pick or type a reason" }, { status: 400 });
+    const cutMap = await loadFactoryCutting("cutting");
+    const givenOut = (cutMap[orderKey]?.[size] ?? []).reduce((sum, e) => sum + (Number(e.qty) || 0), 0);
+    if (newQty < givenOut) return Response.json({ ok: false, error: `${givenOut} pcs of ${size} are already given for cutting. Remove or change that hand-over first.` }, { status: 400 });
+    let fromQty = 0;
+    let title = "";
+    if (orderKey.startsWith("r:")) {
+      const orderId = Number(orderKey.slice(2));
+      const order = orderId ? await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { id: true, shop: true, productId: true, productTitle: true, status: true, lines: { select: { id: true, variantTitle: true, qtyOrdered: true }, orderBy: { id: "asc" } } } }) : null;
+      if (!order || order.status !== "open") return Response.json({ ok: false, error: "Order not found" }, { status: 404 });
+      title = order.productTitle ?? "";
+      const lines = order.lines.filter((l) => factoryNormalizeSize(l.variantTitle ?? "") === size);
+      fromQty = lines.reduce((sum, l) => sum + (Number(l.qtyOrdered) || 0), 0);
+      if (fromQty === newQty) return jsonResponse({ ok: true, unchanged: true });
+      const variant = lines.length ? null : matchingVariantForSize(await getShopifyProductVariants(order.shop, order.productId).catch(() => []), size);
+      await prisma.$transaction(async (tx) => {
+        if (!lines.length) {
+          await tx.orderLine.create({ data: { orderId, variantId: variant?.id ?? `${orderId}:${size}`, variantTitle: size, sku: variant?.sku ?? null, qtyOrdered: newQty } });
+        } else {
+          await tx.orderLine.update({ where: { id: lines[0].id }, data: { qtyOrdered: newQty } });
+          if (lines.length > 1) await tx.orderLine.updateMany({ where: { id: { in: lines.slice(1).map((l) => l.id) } }, data: { qtyOrdered: 0 } });
+        }
+        const all = await tx.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
+        await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: all.reduce((sum, l) => sum + l.qtyOrdered, 0) } });
+      });
+      await logActivity(currentUser.name, "Updated", "Restock Order", { entityId: String(orderId), entityName: title || `Order #${orderId}`, field: `Qty (${size}) from Factory Operations`, toValue: `${fromQty} → ${newQty} · ${reason}` });
+      await reconcileProductionCutRecord(orderId, currentUser.name, { allowCreate: false });
+    } else if (orderKey.startsWith("c:")) {
+      const [, cidRaw, ...rest] = orderKey.split(":");
+      const cid = Number(cidRaw);
+      const rowRef = rest.join(":");
+      const col = FACTORY_COLLECTION_SIZE_COLS.find(([, label]) => factoryNormalizeSize(label) === size)?.[0];
+      if (!cid || !rowRef || !col) return Response.json({ ok: false, error: "This size can't be changed here" }, { status: 400 });
+      const res = await withCollectionLock(cid, async () => {
+        const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
+        if (!existing) return { error: "Collection not found" };
+        const rows = normalizeCollectionRows(existing.rows);
+        let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+        if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+        if (idx < 0 || !rows[idx]) return { error: "Row not found — refresh the page" };
+        const before = parseFloat(String(rows[idx][col] ?? "").replace(/[, ]/g, ""));
+        const prevQty = Number.isFinite(before) ? before : 0;
+        if (prevQty === newQty) return { from: prevQty, title: rows[idx].name ?? "", unchanged: true };
+        await backupCollectionRows(cid, rows, existing.updatedAt ?? null, currentUser.name, "factory-qty");
+        const next = rows.map((r, i) => (i === idx ? { ...r, [col]: newQty ? String(newQty) : "" } : r));
+        await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
+        return { from: prevQty, title: rows[idx].name ?? "" };
+      });
+      if ("error" in res) return Response.json({ ok: false, error: res.error }, { status: 400 });
+      if (res.unchanged) return jsonResponse({ ok: true, unchanged: true });
+      fromQty = res.from;
+      title = res.title;
+      await logActivity(currentUser.name, "Updated", "Collection", { entityId: String(cid), entityName: title || "Collection row", field: `Qty (${size}) from Factory Operations`, toValue: `${fromQty} → ${newQty} · ${reason}` });
+    } else {
+      return Response.json({ ok: false, error: "Unknown order" }, { status: 400 });
+    }
+    const changes = await loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {});
+    const map: FactoryQtyChangeMap = changes && typeof changes === "object" && !Array.isArray(changes) ? { ...changes } : {};
+    map[orderKey] = [...(map[orderKey] ?? []), { id: `q_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, size, from: fromQty, to: newQty, reason, by: currentUser.name, at: new Date().toISOString() }].slice(-50);
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_QTY_CHANGES_KEY }, create: { key: FACTORY_QTY_CHANGES_KEY, value: map as unknown as object }, update: { value: map as unknown as object } });
+    return jsonResponse({ ok: true, from: fromQty, to: newQty });
   }
 
   if (intent === "factory_cut_assign_all") {
@@ -38239,7 +38326,7 @@ function FactoryMistakeBox({ stage, order, size, history, mistakes }: {
   );
 }
 
-function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, allEntries, staff, history, mistakes = [], onClose }: {
+function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, allEntries, staff, history, mistakes = [], qtyChanges, onClose }: {
   // size "" = the whole order (Total cell): every size's remaining pieces at once.
   // stage: cutting gives ordered pieces to masters; stitching gives pieces that
   // came back from cutting (jama) to tailors / fabricators.
@@ -38248,6 +38335,8 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
   order: FactoryOpsOrder; size: string; entries: FactoryCutEntry[]; allEntries: Record<string, FactoryCutEntry[]>; staff: FactoryStaffMember[]; onClose: () => void;
   // Every stage's hand-overs (to know who worked this size) + recorded mistakes.
   history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[];
+  // Cutting tab only: this size's quantity-change history (edit box shown).
+  qtyChanges?: FactoryQtyChange[];
 }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const stitching = stage === "stitching";
@@ -38320,6 +38409,9 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
               </div>
             ))}
           </div>
+          {qtyChanges && !wholeOrder ? (
+            <FactoryQtyEdit order={order} size={size} current={ordered} givenOut={given} changes={qtyChanges} />
+          ) : null}
           {wholeOrder && Object.keys(leftBySize).length > 0 && (
             <div style={{ fontSize: 13, color: "#374151" }}>
               Will give: {Object.entries(leftBySize).map(([sz, n]) => <span key={sz} style={{ display: "inline-block", margin: "2px 6px 2px 0", padding: "2px 8px", borderRadius: 999, background: "#f1f5f9", fontWeight: 700 }}>{sz} · {n}</span>)}
@@ -38417,6 +38509,95 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
   );
 }
 
+// Cutting tab → size popup: change this size's ORDER quantity (e.g. the master
+// cut 2 extra or 2 less). Saves onto the restock order / collection row itself,
+// so Existing Products Restock and Collections show the same number. Guards
+// against slips: a reason is required, a big jump needs a second tick, it can't
+// go below what's already given for cutting, and every change is listed with
+// who / when and can be undone.
+const FACTORY_QTY_REASONS = ["Cut extra pieces", "Cut fewer pieces", "Fabric short", "Order changed", "Other"];
+function FactoryQtyEdit({ order, size, current, givenOut, changes }: { order: FactoryOpsOrder; size: string; current: number; givenOut: number; changes: FactoryQtyChange[] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [open, setOpen] = useState(false);
+  const [qty, setQty] = useState(String(current));
+  const [reason, setReason] = useState("");
+  const [other, setOther] = useState("");
+  const [sure, setSure] = useState(false);
+  const busy = fetcher.state !== "idle";
+  useEffect(() => { setQty(String(current)); }, [current]);
+  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setOpen(false); setReason(""); setOther(""); setSure(false); } }, [fetcher.state, fetcher.data]);
+  const n = Math.floor(Number(qty));
+  const valid = qty.trim() !== "" && Number.isFinite(n) && n >= 0 && n <= 5000;
+  const diff = valid ? n - current : 0;
+  // "Big" = more than 5 pieces AND more than 20% away from the current number.
+  const big = valid && Math.abs(diff) > 5 && Math.abs(diff) > current * 0.2;
+  const tooLow = valid && n < givenOut;
+  const why = reason === "Other" ? other.trim() : reason;
+  const canSave = valid && diff !== 0 && !tooLow && !!why && (!big || sure) && !busy;
+  const save = () => { if (canSave) submitPortalCell(fetcher, { intent: "factory_set_qty", orderKey: order.key, size, qty: n, reason: why }); };
+  const last = changes[changes.length - 1];
+  const original = changes.length ? changes[0].from : null;
+  const fmt = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+  const box: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 8, padding: "8px 10px", fontSize: 14 };
+  const chip = (on: boolean): React.CSSProperties => ({ border: `1px solid ${on ? "#b45309" : "#cbd5e1"}`, background: on ? "#b45309" : "#fff", color: on ? "#fff" : "#374151", borderRadius: 999, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" });
+  return (
+    <div style={{ border: "1px solid #fde68a", background: "#fffbeb", borderRadius: 10, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ flex: 1, fontSize: 13, color: "#374151" }}>
+          <strong>Order quantity ({size}): {current}</strong>
+          {original != null && original !== current ? <span style={{ marginLeft: 6, color: "#92400e" }}>(first ordered {original})</span> : null}
+          <div style={{ fontSize: 11.5, color: "#6b7280" }}>Same number as on {order.source === "collection" ? "Collections" : "Existing Products Restock"}: change it here and it changes there too.</div>
+        </div>
+        {!open ? (
+          <button type="button" onClick={() => setOpen(true)} style={{ border: "1px solid #b45309", background: "#fff", color: "#b45309", borderRadius: 7, padding: "5px 10px", fontSize: 12.5, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>✎ Change</button>
+        ) : null}
+      </div>
+      {open ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <label style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>New quantity</label>
+            <input type="number" min={0} max={5000} value={qty} autoFocus onChange={(e) => { setQty(e.currentTarget.value); setSure(false); }} style={{ ...box, width: 90, fontWeight: 800 }} />
+            {valid && diff !== 0 ? <span style={{ fontWeight: 800, color: diff > 0 ? "#166534" : "#b91c1c" }}>{diff > 0 ? `+${diff}` : diff}</span> : null}
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 4 }}>Why? (required)</div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {FACTORY_QTY_REASONS.map((r) => <button key={r} type="button" onClick={() => setReason(reason === r ? "" : r)} style={chip(reason === r)}>{r}</button>)}
+            </div>
+            {reason === "Other" ? <input type="text" value={other} onChange={(e) => setOther(e.currentTarget.value)} placeholder="Type the reason…" maxLength={200} style={{ ...box, width: "100%", marginTop: 6, boxSizing: "border-box" }} /> : null}
+          </div>
+          {tooLow ? <div style={{ fontSize: 12.5, color: "#b91c1c", fontWeight: 700 }}>{givenOut} pcs are already given for cutting — it can't go below that.</div> : null}
+          {big && !tooLow ? (
+            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#92400e", fontWeight: 700 }}>
+              <input type="checkbox" checked={sure} onChange={(e) => setSure(e.currentTarget.checked)} />
+              Big change ({current} → {n}). Tick to confirm it&rsquo;s right.
+            </label>
+          ) : null}
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" disabled={!canSave} onClick={save} style={{ background: canSave ? "#b45309" : "#d1d5db", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 800, cursor: canSave ? "pointer" : "default" }}>{busy ? "Saving…" : "Save quantity"}</button>
+            <button type="button" onClick={() => { setOpen(false); setQty(String(current)); setReason(""); setOther(""); setSure(false); }} style={{ background: "transparent", border: "none", color: "#6b7280", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
+          </div>
+        </div>
+      ) : null}
+      {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 12.5, fontWeight: 700 }}>{fetcher.data.error}</div> : null}
+      {changes.length ? (
+        <div style={{ borderTop: "1px dashed #fcd34d", paddingTop: 6 }}>
+          <div style={{ fontSize: 11, fontWeight: 800, color: "#92400e", textTransform: "uppercase", marginBottom: 2 }}>Changes</div>
+          {[...changes].reverse().map((c) => (
+            <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#374151", padding: "2px 0" }}>
+              <span style={{ fontWeight: 800 }}>{c.from} → {c.to}</span>
+              <span style={{ flex: 1, color: "#6b7280" }}>{c.reason} · {c.by} · {fmt(c.at)}</span>
+              {c.id === last?.id && c.to === current && c.from >= givenOut ? (
+                <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_set_qty", orderKey: order.key, size, qty: c.from, reason: `Undo (back to ${c.from})` })} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "1px 8px", fontSize: 11.5, fontWeight: 700, cursor: "pointer", color: "#374151" }}>Undo</button>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function FactoryOrderTable({
   orders, restockSettings, emptyText, cutting, urgency, pins, reorder,
 }: {
@@ -38431,7 +38612,7 @@ function FactoryOrderTable({
   // Only on the Cutting / Stitching tabs: who each size went to + the Give popup.
   // capacity = how many pieces of that size can be given at this stage.
   // readOnly: just show the capacity numbers (Ready tab), no Give buttons.
-  cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number>; readOnly?: boolean; history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[] };
+  cutting?: { stage?: FactoryStage; map: FactoryCutMap; staff: FactoryStaffMember[]; capacity?: (o: FactoryOpsOrder) => Record<string, number>; readOnly?: boolean; history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[]; qtyChanges?: FactoryQtyChangeMap };
   // Cutting tab: "store stock lasts N days" badge under the title.
   urgency?: (o: FactoryOpsOrder) => { text: string; color: string; bg: string } | null;
   // Koku's ⬆/⬇ pins + tonight's AI reason under the title.
@@ -38543,6 +38724,7 @@ function FactoryOrderTable({
           staff={cutting.staff}
           history={cutting.history}
           mistakes={cutting.mistakes}
+          qtyChanges={cutting.qtyChanges && cutTarget.size ? (cutting.qtyChanges[o.key] ?? []).filter((c) => c.size === cutTarget.size) : undefined}
           onClose={() => setCutTarget(null)}
         />
       ) : null;
@@ -38728,6 +38910,11 @@ function FactoryOrderTable({
                       style={{ ...qtyStyle, verticalAlign: "middle", padding: "6px 4px", cursor: "pointer", background: done ? "#f0fdf4" : givenQty ? "#fffbeb" : "#fff" }}
                     >
                       <div>{qty}</div>
+                      {(() => {
+                        const ch = (cutting.qtyChanges?.[o.key] ?? []).filter((c) => c.size === k);
+                        if (!ch.length || ch[0].from === qty) return null;
+                        return <div title={ch.map((c) => `${c.from} → ${c.to} · ${c.reason} · ${c.by} · ${new Date(c.at).toLocaleString()}`).join("\n")} style={{ fontSize: 10.5, fontWeight: 800, color: "#b45309" }}>✎ was {ch[0].from}</div>;
+                      })()}
                       {(() => {
                         const n = (cutting.mistakes ?? []).filter((m) => m.orderKey === o.key && m.size === k).reduce((a, m) => a + m.qty, 0);
                         return n ? <div title="Mistakes recorded for this size" style={{ fontSize: 10.5, fontWeight: 800, color: "#b91c1c" }}>⚠ {n}</div> : null;
@@ -39051,12 +39238,13 @@ function FactoryOperationsPanel({
           <FactoryHelp>
             <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
             <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
+            <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click the size, then <strong>✎ Change</strong>. It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
             <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
             <FactoryPlanRebuild />
             <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
             <p style={fo.sectionNote}><strong>Your own order:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen &mdash; same as Collections. Each tab keeps its own order; new orders slot in where the AI would put them. <strong>Reset to AI order</strong> undoes it.</p>
           </FactoryHelp>
-          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes }} />
+          <FactoryOrderTable orders={cuttingOrders} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderFor("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText="No orders waiting to be cut." cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
         </div>
       ) : tab === "staff" ? (
         <FactoryStaffPage result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
