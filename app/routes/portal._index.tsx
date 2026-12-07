@@ -4350,53 +4350,69 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_set_qty") {
-    // FO → change one size's ORDER quantity (e.g. the master cut 2 extra / 2
-    // less). Saved straight onto the same record the other pages read — the
-    // restock order's line, or the collection row's size cell — so Existing
-    // Products Restock, Collections and FO always show one number. Guards: a
-    // reason is required, it can't go below what's already given out for
-    // cutting, and every change is kept (who / when / from → to / why).
+    // FO → change ORDER quantities (e.g. the master cut 2 extra / 2 less), one
+    // size (size + qty) or several at once (changes = {"S": 22, "M": 18}).
+    // Saved straight onto the same record the other pages read — the restock
+    // order's lines, or the collection row's size cells — so Existing Products
+    // Restock, Collections and FO always show one number. Guards: a reason is
+    // required, it can't go below what's already given out for cutting, and
+    // every change is kept (who / when / from → to / why).
     if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
-    const size = factoryNormalizeSize(String(form.get("size") ?? ""));
     const reason = String(form.get("reason") ?? "").trim().slice(0, 200);
-    const rawQty = Number(form.get("qty"));
-    const newQty = Math.floor(rawQty);
-    if (!orderKey || !size) return Response.json({ ok: false, error: "Missing order or size" }, { status: 400 });
-    if (!Number.isFinite(rawQty) || newQty < 0 || newQty > 5000) return Response.json({ ok: false, error: "Enter a quantity between 0 and 5000" }, { status: 400 });
+    const wanted: Array<[string, number]> = [];
+    if (form.has("changes")) {
+      let raw: Record<string, unknown> = {};
+      try { raw = JSON.parse(String(form.get("changes") ?? "{}")); } catch { raw = {}; }
+      for (const [k, v] of Object.entries(raw)) wanted.push([factoryNormalizeSize(k), Number(v)]);
+    } else {
+      wanted.push([factoryNormalizeSize(String(form.get("size") ?? "")), Number(form.get("qty"))]);
+    }
+    if (!orderKey || !wanted.length || wanted.some(([sz]) => !sz)) return Response.json({ ok: false, error: "Missing order or size" }, { status: 400 });
+    if (wanted.some(([, q]) => !Number.isFinite(q) || Math.floor(q) < 0 || q > 5000)) return Response.json({ ok: false, error: "Enter quantities between 0 and 5000" }, { status: 400 });
     if (!reason) return Response.json({ ok: false, error: "Pick or type a reason" }, { status: 400 });
     const cutMap = await loadFactoryCutting("cutting");
-    const givenOut = (cutMap[orderKey]?.[size] ?? []).reduce((sum, e) => sum + (Number(e.qty) || 0), 0);
-    if (newQty < givenOut) return Response.json({ ok: false, error: `${givenOut} pcs of ${size} are already given for cutting. Remove or change that hand-over first.` }, { status: 400 });
-    let fromQty = 0;
+    for (const [sz, q] of wanted) {
+      const givenOut = (cutMap[orderKey]?.[sz] ?? []).reduce((sum, e) => sum + (Number(e.qty) || 0), 0);
+      if (Math.floor(q) < givenOut) return Response.json({ ok: false, error: `${givenOut} pcs of ${sz} are already given for cutting. Remove or change that hand-over first.` }, { status: 400 });
+    }
+    const done: Array<{ size: string; from: number; to: number }> = [];
     let title = "";
     if (orderKey.startsWith("r:")) {
       const orderId = Number(orderKey.slice(2));
       const order = orderId ? await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { id: true, shop: true, productId: true, productTitle: true, status: true, lines: { select: { id: true, variantTitle: true, qtyOrdered: true }, orderBy: { id: "asc" } } } }) : null;
       if (!order || order.status !== "open") return Response.json({ ok: false, error: "Order not found" }, { status: 404 });
       title = order.productTitle ?? "";
-      const lines = order.lines.filter((l) => factoryNormalizeSize(l.variantTitle ?? "") === size);
-      fromQty = lines.reduce((sum, l) => sum + (Number(l.qtyOrdered) || 0), 0);
-      if (fromQty === newQty) return jsonResponse({ ok: true, unchanged: true });
-      const variant = lines.length ? null : matchingVariantForSize(await getShopifyProductVariants(order.shop, order.productId).catch(() => []), size);
-      await prisma.$transaction(async (tx) => {
-        if (!lines.length) {
-          await tx.orderLine.create({ data: { orderId, variantId: variant?.id ?? `${orderId}:${size}`, variantTitle: size, sku: variant?.sku ?? null, qtyOrdered: newQty } });
-        } else {
-          await tx.orderLine.update({ where: { id: lines[0].id }, data: { qtyOrdered: newQty } });
-          if (lines.length > 1) await tx.orderLine.updateMany({ where: { id: { in: lines.slice(1).map((l) => l.id) } }, data: { qtyOrdered: 0 } });
-        }
-        const all = await tx.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
-        await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: all.reduce((sum, l) => sum + l.qtyOrdered, 0) } });
-      });
-      await logActivity(currentUser.name, "Updated", "Restock Order", { entityId: String(orderId), entityName: title || `Order #${orderId}`, field: `Qty (${size}) from Factory Operations`, toValue: `${fromQty} → ${newQty} · ${reason}` });
-      await reconcileProductionCutRecord(orderId, currentUser.name, { allowCreate: false });
+      let variants: Awaited<ReturnType<typeof getShopifyProductVariants>> | null = null;
+      for (const [size, q] of wanted) {
+        const newQty = Math.floor(q);
+        const lines = order.lines.filter((l) => factoryNormalizeSize(l.variantTitle ?? "") === size);
+        const fromQty = lines.reduce((sum, l) => sum + (Number(l.qtyOrdered) || 0), 0);
+        if (fromQty === newQty) continue;
+        if (!lines.length && variants === null) variants = await getShopifyProductVariants(order.shop, order.productId).catch(() => []);
+        const variant = lines.length ? null : matchingVariantForSize(variants ?? [], size);
+        await prisma.$transaction(async (tx) => {
+          if (!lines.length) {
+            await tx.orderLine.create({ data: { orderId, variantId: variant?.id ?? `${orderId}:${size}`, variantTitle: size, sku: variant?.sku ?? null, qtyOrdered: newQty } });
+          } else {
+            await tx.orderLine.update({ where: { id: lines[0].id }, data: { qtyOrdered: newQty } });
+            if (lines.length > 1) await tx.orderLine.updateMany({ where: { id: { in: lines.slice(1).map((l) => l.id) } }, data: { qtyOrdered: 0 } });
+          }
+        });
+        done.push({ size, from: fromQty, to: newQty });
+      }
+      if (done.length) {
+        const all = await prisma.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: { totalQty: all.reduce((sum: number, l: { qtyOrdered: number }) => sum + l.qtyOrdered, 0) } });
+        for (const d of done) await logActivity(currentUser.name, "Updated", "Restock Order", { entityId: String(orderId), entityName: title || `Order #${orderId}`, field: `Qty (${d.size}) from Factory Operations`, toValue: `${d.from} → ${d.to} · ${reason}` });
+        await reconcileProductionCutRecord(orderId, currentUser.name, { allowCreate: false });
+      }
     } else if (orderKey.startsWith("c:")) {
       const [, cidRaw, ...rest] = orderKey.split(":");
       const cid = Number(cidRaw);
       const rowRef = rest.join(":");
-      const col = FACTORY_COLLECTION_SIZE_COLS.find(([, label]) => factoryNormalizeSize(label) === size)?.[0];
-      if (!cid || !rowRef || !col) return Response.json({ ok: false, error: "This size can't be changed here" }, { status: 400 });
+      const colFor = (size: string) => FACTORY_COLLECTION_SIZE_COLS.find(([, label]) => factoryNormalizeSize(label) === size)?.[0];
+      if (!cid || !rowRef || wanted.some(([sz]) => !colFor(sz))) return Response.json({ ok: false, error: "This size can't be changed here" }, { status: 400 });
       const res = await withCollectionLock(cid, async () => {
         const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
         if (!existing) return { error: "Collection not found" };
@@ -4404,27 +4420,40 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
         if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
         if (idx < 0 || !rows[idx]) return { error: "Row not found — refresh the page" };
-        const before = parseFloat(String(rows[idx][col] ?? "").replace(/[, ]/g, ""));
-        const prevQty = Number.isFinite(before) ? before : 0;
-        if (prevQty === newQty) return { from: prevQty, title: rows[idx].name ?? "", unchanged: true };
+        const row = { ...rows[idx] };
+        const changed: Array<{ size: string; from: number; to: number }> = [];
+        for (const [size, q] of wanted) {
+          const col = colFor(size)!;
+          const before = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
+          const prevQty = Number.isFinite(before) ? before : 0;
+          const newQty = Math.floor(q);
+          if (prevQty === newQty) continue;
+          row[col] = newQty ? String(newQty) : "";
+          changed.push({ size, from: prevQty, to: newQty });
+        }
+        if (!changed.length) return { changed, title: rows[idx].name ?? "" };
         await backupCollectionRows(cid, rows, existing.updatedAt ?? null, currentUser.name, "factory-qty");
-        const next = rows.map((r, i) => (i === idx ? { ...r, [col]: newQty ? String(newQty) : "" } : r));
+        const next = rows.map((r, i) => (i === idx ? row : r));
         await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
-        return { from: prevQty, title: rows[idx].name ?? "" };
+        return { changed, title: rows[idx].name ?? "" };
       });
       if ("error" in res) return Response.json({ ok: false, error: res.error }, { status: 400 });
-      if (res.unchanged) return jsonResponse({ ok: true, unchanged: true });
-      fromQty = res.from;
       title = res.title;
-      await logActivity(currentUser.name, "Updated", "Collection", { entityId: String(cid), entityName: title || "Collection row", field: `Qty (${size}) from Factory Operations`, toValue: `${fromQty} → ${newQty} · ${reason}` });
+      done.push(...res.changed);
+      for (const d of done) await logActivity(currentUser.name, "Updated", "Collection", { entityId: String(cid), entityName: title || "Collection row", field: `Qty (${d.size}) from Factory Operations`, toValue: `${d.from} → ${d.to} · ${reason}` });
     } else {
       return Response.json({ ok: false, error: "Unknown order" }, { status: 400 });
     }
+    if (!done.length) return jsonResponse({ ok: true, unchanged: true });
     const changes = await loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {});
     const map: FactoryQtyChangeMap = changes && typeof changes === "object" && !Array.isArray(changes) ? { ...changes } : {};
-    map[orderKey] = [...(map[orderKey] ?? []), { id: `q_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, size, from: fromQty, to: newQty, reason, by: currentUser.name, at: new Date().toISOString() }].slice(-50);
+    const at = new Date().toISOString();
+    map[orderKey] = [
+      ...(map[orderKey] ?? []),
+      ...done.map((d) => ({ id: `q_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, size: d.size, from: d.from, to: d.to, reason, by: currentUser.name, at })),
+    ].slice(-80);
     await prisma.portalSetting.upsert({ where: { key: FACTORY_QTY_CHANGES_KEY }, create: { key: FACTORY_QTY_CHANGES_KEY, value: map as unknown as object }, update: { value: map as unknown as object } });
-    return jsonResponse({ ok: true, from: fromQty, to: newQty });
+    return jsonResponse({ ok: true, changed: done });
   }
 
   if (intent === "factory_cut_assign_all") {
@@ -38386,37 +38415,45 @@ function FactoryMistakeBox({ stage, order, size, history, mistakes }: {
   );
 }
 
-function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, allEntries, staff, history, mistakes = [], qtyChanges, onClose }: {
-  // size "" = the whole order (Total cell): every size's remaining pieces at once.
-  // stage: cutting gives ordered pieces to masters; stitching gives pieces that
-  // came back from cutting (jama) to tailors / fabricators.
+function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries, staff, history, mistakes = [], qtyChanges, onClose }: {
+  // Every size of the order opens; `size` is just the one ticked to start
+  // with ("" = Give all → every size with pieces left is ticked).
   stage?: FactoryStage;
   capacity: Record<string, number>;
-  order: FactoryOpsOrder; size: string; entries: FactoryCutEntry[]; allEntries: Record<string, FactoryCutEntry[]>; staff: FactoryStaffMember[]; onClose: () => void;
-  // Every stage's hand-overs (to know who worked this size) + recorded mistakes.
+  order: FactoryOpsOrder; size: string; entries?: FactoryCutEntry[]; allEntries: Record<string, FactoryCutEntry[]>; staff: FactoryStaffMember[]; onClose: () => void;
   history?: Record<FactoryStage, FactoryCutMap>; mistakes?: FactoryMistake[];
-  // Cutting tab only: this size's quantity-change history (edit box shown).
+  // Cutting tab only: the order's quantity-change history (enables ✎ Change order quantity).
   qtyChanges?: FactoryQtyChange[];
 }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const qtyFetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const stitching = stage === "stitching";
   const meta = FACTORY_STAGE_META[stage];
-  // The batch-came-back tick: "Cutting Done" / "Stitching Done" / …
   const doneLabel = meta.done;
-  const wholeOrder = !size;
-  const leftBySize: Record<string, number> = {};
-  for (const [sz, q] of Object.entries(capacity)) {
-    const g = (allEntries[sz] ?? []).reduce((sum, e) => sum + e.qty, 0);
-    if (q - g > 0) leftBySize[sz] = q - g;
+  const sizes = factorySortSizes(capacity).filter((sz) => (capacity[sz] ?? 0) > 0 || (allEntries[sz] ?? []).length > 0);
+  const givenOf = (sz: string) => (allEntries[sz] ?? []).reduce((sum, e) => sum + e.qty, 0);
+  const leftOf = (sz: string) => Math.max(0, (capacity[sz] ?? 0) - givenOf(sz));
+  const totals = sizes.reduce((t, sz) => ({ ordered: t.ordered + (capacity[sz] ?? 0), given: t.given + givenOf(sz), left: t.left + leftOf(sz) }), { ordered: 0, given: 0, left: 0 });
+  // ── Part 1: give pieces to someone ──
+  const [picked, setPicked] = useState<Set<string>>(() => new Set(size ? (leftOf(size) > 0 ? [size] : []) : sizes.filter((sz) => leftOf(sz) > 0)));
+  const [giveQty, setGiveQty] = useState<Record<string, string>>(() => Object.fromEntries(sizes.map((sz) => [sz, String(leftOf(sz) || "")])));
+  // Keep the "give now" numbers in step after a save / reload.
+  const leftSig = sizes.map((sz) => `${sz}:${leftOf(sz)}`).join("|");
+  useEffect(() => {
+    setGiveQty(Object.fromEntries(sizes.map((sz) => [sz, String(leftOf(sz) || "")])));
+    setPicked((cur) => new Set([...cur].filter((sz) => leftOf(sz) > 0)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leftSig]);
+  const openSizes = sizes.filter((sz) => leftOf(sz) > 0);
+  const allPicked = openSizes.length > 0 && openSizes.every((sz) => picked.has(sz));
+  const togglePick = (sz: string) => setPicked((cur) => { const n = new Set(cur); if (n.has(sz)) n.delete(sz); else n.add(sz); return n; });
+  const giveMap: Record<string, number> = {};
+  for (const sz of picked) {
+    const n = Math.floor(Number(giveQty[sz]));
+    if (n > 0) giveMap[sz] = Math.min(n, leftOf(sz));
   }
-  const ordered = wholeOrder ? Object.values(capacity).reduce((a, b) => a + b, 0) : (capacity[size] ?? 0);
-  const given = wholeOrder
-    ? Object.values(allEntries).flat().reduce((sum, e) => sum + e.qty, 0)
-    : entries.reduce((sum, e) => sum + e.qty, 0);
-  const remaining = Math.max(0, ordered - given);
-  // Cutting: fixed staff, masters first. Stitching: tailors first, then fabricators.
+  const givePcs = Object.values(giveMap).reduce((a, b) => a + b, 0);
   const isContractor = (m: FactoryStaffMember) => ["Tailor", "Fabricator"].includes(m.employee_type);
-  // Later stages: that department's fixed staff first, then everyone else.
   const inDept = (m: FactoryStaffMember) => !!meta.dept && (m.department || "").toLowerCase().includes(meta.dept.toLowerCase());
   const isPrimary = (m: FactoryStaffMember) => (stitching ? m.employee_type === "Tailor" : stage === "cutting" ? /master/i.test(m.position) : inDept(m));
   const people = staff
@@ -38426,63 +38463,232 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
   const otherLabel = stitching ? "Fabricators" : "Other staff";
   const [staffId, setStaffId] = useState<string>("");
   const [search, setSearch] = useState<string>("");
-  const [qty, setQty] = useState<string>(String(remaining || ""));
-  useEffect(() => { setQty(String(remaining || "")); }, [remaining]);
+  const chosen = people.find((m) => String(m.id) === staffId);
+  const busy = fetcher.state !== "idle";
+  const give = () => {
+    if (!chosen || !givePcs) return;
+    submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, productTitle: order.productTitle, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(giveMap) });
+    setStaffId("");
+  };
+  // ── Part 2: change the ORDER quantity (cutting only) ──
+  const canChangeQty = stage === "cutting" && !!qtyChanges;
+  const [editQty, setEditQty] = useState(false);
+  const [newQty, setNewQty] = useState<Record<string, string>>({});
+  const [reason, setReason] = useState("");
+  const [other, setOther] = useState("");
+  const [sure, setSure] = useState(false);
+  const startEdit = () => { setNewQty(Object.fromEntries(sizes.map((sz) => [sz, String(capacity[sz] ?? 0)]))); setReason(""); setOther(""); setSure(false); setEditQty(true); };
+  useEffect(() => { if (qtyFetcher.state === "idle" && qtyFetcher.data?.ok) setEditQty(false); }, [qtyFetcher.state, qtyFetcher.data]);
+  const qtyChangesMap: Record<string, number> = {};
+  let qtyInvalid = false, qtyTooLow = "", qtyBig = false;
+  if (editQty) {
+    for (const sz of sizes) {
+      const raw = (newQty[sz] ?? "").trim();
+      const n = Math.floor(Number(raw));
+      if (raw === "" || !Number.isFinite(n) || n < 0 || n > 5000) { qtyInvalid = true; continue; }
+      const cur = capacity[sz] ?? 0;
+      if (n === cur) continue;
+      if (n < givenOf(sz)) qtyTooLow = `${sz}: ${givenOf(sz)} pcs already given — can't go below that.`;
+      if (Math.abs(n - cur) > 5 && Math.abs(n - cur) > cur * 0.2) qtyBig = true;
+      qtyChangesMap[sz] = n;
+    }
+  }
+  const why = reason === "Other" ? other.trim() : reason;
+  const qtyBusy = qtyFetcher.state !== "idle";
+  const canSaveQty = editQty && !qtyInvalid && !qtyTooLow && Object.keys(qtyChangesMap).length > 0 && !!why && (!qtyBig || sure) && !qtyBusy;
+  const saveQty = () => { if (canSaveQty) submitPortalCell(qtyFetcher, { intent: "factory_set_qty", orderKey: order.key, changes: JSON.stringify(qtyChangesMap), reason: why }); };
+  const changes = qtyChanges ?? [];
+  const lastChange = changes[changes.length - 1];
+  const firstFrom = (sz: string) => changes.find((c) => c.size === sz)?.from;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // The big image sits on top: Escape closes that first, not this popup.
+      if (document.querySelector('img[style*="zoom-out"], div[style*="zoom-out"]')) return;
+      onClose();
+    };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose]);
-  const busy = fetcher.state !== "idle";
-  const chosen = people.find((m) => String(m.id) === staffId);
-  const save = () => {
-    if (!chosen) return;
-    if (wholeOrder) {
-      if (!Object.keys(leftBySize).length) return;
-      submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, productTitle: order.productTitle, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(leftBySize) });
-      setStaffId("");
-      return;
-    }
-    const n = Math.floor(Number(qty));
-    if (!(n > 0)) return;
-    submitPortalCell(fetcher, { intent: "factory_cut_assign", stage, orderKey: order.key, productTitle: order.productTitle, size, staffId: chosen.id, name: chosen.full_name, qty: n });
-    setStaffId("");
-  };
   if (typeof document === "undefined") return null;
   const box: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 8, padding: "8px 10px", fontSize: 14 };
+  const th: React.CSSProperties = { fontSize: 11, fontWeight: 800, color: "#6b7280", textTransform: "uppercase", padding: "6px 6px", textAlign: "center", borderBottom: "1px solid #e5e7eb" };
+  const td: React.CSSProperties = { padding: "6px 6px", textAlign: "center", borderBottom: "1px solid #f1f5f9", fontSize: 15, fontWeight: 700 };
+  const chip = (on: boolean): React.CSSProperties => ({ border: `1px solid ${on ? "#b45309" : "#cbd5e1"}`, background: on ? "#b45309" : "#fff", color: on ? "#fff" : "#374151", borderRadius: 999, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" });
+  const prevDone = stage === "cutting" ? "Ordered" : FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].done;
+  const allGiven = Object.entries(allEntries).flatMap(([sz, list]) => list.map((e) => ({ ...e, sz })));
   return createPortal(
     <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={onClose}>
-      <div style={{ background: "#fff", borderRadius: 12, width: 480, maxWidth: "100%", maxHeight: "85vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
+      <div style={{ background: "#fff", borderRadius: 12, width: 820, maxWidth: "100%", maxHeight: "92vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "14px 18px", borderBottom: "1px solid #e5e7eb" }}>
-          <div>
-            <div style={{ fontWeight: 800, fontSize: 16, color: "#111827" }}>{meta.icon} Give for {meta.label.toLowerCase()} · {wholeOrder ? "whole order" : size}</div>
-            <div style={{ fontSize: 13, color: "#6b7280", marginTop: 2 }}>{order.productTitle}</div>
+          <div style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
+            {/* Product + fabric photos — click to open big. */}
+            {[{ url: order.productImageUrl, alt: order.productTitle, label: "Product" }, { url: order.fabricImageUrl, alt: order.fabricName || "Fabric", label: "Fabric" }].filter((x) => x.url).map((x) => (
+              <div key={x.label} style={{ textAlign: "center" }}>
+                <img
+                  src={x.url as string}
+                  alt={x.alt}
+                  title="Click to enlarge"
+                  onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: x.url, alt: x.alt } }))}
+                  style={{ width: 120, height: 160, objectFit: "cover", borderRadius: 8, border: "1px solid #e5e7eb", cursor: "zoom-in", display: "block" }}
+                />
+                <div style={{ fontSize: 10.5, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", marginTop: 3 }}>{x.label}</div>
+              </div>
+            ))}
+            <div>
+              <div style={{ fontWeight: 800, fontSize: 18, color: "#111827" }}>{meta.icon} Give for {meta.label.toLowerCase()}</div>
+              <div style={{ fontSize: 15, color: "#374151", marginTop: 4, fontWeight: 700 }}>{order.productTitle}</div>
+              {order.collectionName ? <div style={{ fontSize: 12, color: "#7c3aed", fontWeight: 700, marginTop: 2 }}>Collection · {order.collectionName}</div> : null}
+              {order.fabricName ? <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>Fabric: {order.fabricName}</div> : null}
+            </div>
           </div>
           <button type="button" onClick={onClose} title="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 22, lineHeight: 1, color: "#9ca3af", padding: 0 }}>×</button>
         </div>
         <div style={{ padding: "14px 18px", display: "flex", flexDirection: "column", gap: 14 }}>
-          <div style={{ display: "flex", gap: 10 }}>
-            {[[stage === "cutting" ? "Ordered" : FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].done, ordered, "#111827"], ["Given", given, "#0f766e"], ["Left", remaining, remaining ? "#b45309" : "#166534"]].map(([label, n, color]) => (
-              <div key={String(label)} style={{ flex: 1, textAlign: "center", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 4px" }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase" }}>{label}</div>
-                <div style={{ fontSize: 22, fontWeight: 800, color: String(color) }}>{n}</div>
-              </div>
-            ))}
-          </div>
-          {qtyChanges && !wholeOrder ? (
-            <FactoryQtyEdit order={order} size={size} current={ordered} givenOut={given} changes={qtyChanges} />
-          ) : null}
-          {wholeOrder && Object.keys(leftBySize).length > 0 && (
-            <div style={{ fontSize: 13, color: "#374151" }}>
-              Will give: {Object.entries(leftBySize).map(([sz, n]) => <span key={sz} style={{ display: "inline-block", margin: "2px 6px 2px 0", padding: "2px 8px", borderRadius: 999, background: "#f1f5f9", fontWeight: 700 }}>{sz} · {n}</span>)}
+          {/* All sizes: tick the ones to give, and how many of each. */}
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 800, color: "#374151", flex: 1 }}>Sizes</div>
+              {canChangeQty && !editQty ? (
+                <button type="button" onClick={startEdit} style={{ border: "1px solid #b45309", background: "#fff", color: "#b45309", borderRadius: 7, padding: "3px 10px", fontSize: 12, fontWeight: 800, cursor: "pointer" }} title="Change the ORDER quantity (same number as on Existing Products Restock / Collections)">✎ Change order quantity</button>
+              ) : null}
             </div>
-          )}
-          {(wholeOrder ? Object.values(allEntries).flat().length : entries.length) > 0 && (
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead>
+                <tr>
+                  {!editQty ? (
+                    <th style={{ ...th, width: 34 }}>
+                      <input type="checkbox" checked={allPicked} disabled={!openSizes.length} onChange={() => setPicked(allPicked ? new Set() : new Set(openSizes))} title="Tick all sizes" />
+                    </th>
+                  ) : null}
+                  <th style={{ ...th, textAlign: "left" }}>Size</th>
+                  <th style={th}>{prevDone}</th>
+                  <th style={th}>Given</th>
+                  <th style={th}>Left</th>
+                  {!editQty ? <th style={{ ...th, width: 90 }}>Give now</th> : null}
+                </tr>
+              </thead>
+              <tbody>
+                {sizes.map((sz) => {
+                  const left = leftOf(sz);
+                  const on = picked.has(sz);
+                  const was = firstFrom(sz);
+                  return (
+                    <tr key={sz} style={{ background: !editQty && on ? "#f0fdfa" : undefined }}>
+                      {!editQty ? (
+                        <td style={td}><input type="checkbox" checked={on} disabled={!left} onChange={() => togglePick(sz)} /></td>
+                      ) : null}
+                      <td style={{ ...td, textAlign: "left", fontWeight: 800 }}>{sz}</td>
+                      <td style={td}>
+                        {editQty ? (
+                          <input type="number" min={givenOf(sz)} max={5000} value={newQty[sz] ?? ""} onChange={(e) => { const v = e.currentTarget.value; setNewQty((cur) => ({ ...cur, [sz]: v })); setSure(false); }} style={{ ...box, width: 70, padding: "4px 6px", textAlign: "center", fontWeight: 800, background: qtyChangesMap[sz] != null ? "#fef3c7" : "#fff" }} />
+                        ) : (
+                          <>
+                            {capacity[sz] ?? 0}
+                            {was != null && was !== (capacity[sz] ?? 0) ? <div style={{ fontSize: 10.5, color: "#b45309", fontWeight: 800 }}>✎ was {was}</div> : null}
+                          </>
+                        )}
+                      </td>
+                      <td style={{ ...td, color: "#0f766e" }}>{givenOf(sz) || "—"}</td>
+                      <td style={{ ...td, color: left ? "#b45309" : "#166534" }}>{left || "✓"}</td>
+                      {!editQty ? (
+                        <td style={td}>
+                          {left ? (
+                            <input type="number" min={1} max={left} value={giveQty[sz] ?? ""} disabled={!on} onChange={(e) => { const v = e.currentTarget.value; setGiveQty((cur) => ({ ...cur, [sz]: v })); }} style={{ ...box, width: 64, padding: "4px 6px", textAlign: "center", fontWeight: 800, opacity: on ? 1 : 0.4 }} />
+                          ) : null}
+                        </td>
+                      ) : null}
+                    </tr>
+                  );
+                })}
+                <tr>
+                  {!editQty ? <td /> : null}
+                  <td style={{ ...td, textAlign: "left", color: "#6b7280", fontSize: 12 }}>Total</td>
+                  <td style={td}>{totals.ordered}</td>
+                  <td style={{ ...td, color: "#0f766e" }}>{totals.given}</td>
+                  <td style={{ ...td, color: totals.left ? "#b45309" : "#166534" }}>{totals.left}</td>
+                  {!editQty ? <td style={{ ...td, color: "#0d9488" }}>{givePcs || ""}</td> : null}
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          {/* ✎ Change order quantity: reason required, big jumps need a tick. */}
+          {editQty ? (
+            <div style={{ border: "1px solid #fde68a", background: "#fffbeb", borderRadius: 10, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12, color: "#92400e" }}>Changing the <strong>order quantity</strong>. Same number as on {order.source === "collection" ? "Collections" : "Existing Products Restock"}, so it changes there too.</div>
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 4 }}>Why? (required)</div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {FACTORY_QTY_REASONS.map((r) => <button key={r} type="button" onClick={() => setReason(reason === r ? "" : r)} style={chip(reason === r)}>{r}</button>)}
+                </div>
+                {reason === "Other" ? <input type="text" value={other} onChange={(e) => setOther(e.currentTarget.value)} placeholder="Type the reason…" maxLength={200} style={{ ...box, width: "100%", marginTop: 6, boxSizing: "border-box" }} /> : null}
+              </div>
+              {qtyTooLow ? <div style={{ fontSize: 12.5, color: "#b91c1c", fontWeight: 700 }}>{qtyTooLow}</div> : null}
+              {qtyBig && !qtyTooLow ? (
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#92400e", fontWeight: 700 }}>
+                  <input type="checkbox" checked={sure} onChange={(e) => setSure(e.currentTarget.checked)} />
+                  Big change. Tick to confirm it&rsquo;s right.
+                </label>
+              ) : null}
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" disabled={!canSaveQty} onClick={saveQty} style={{ background: canSaveQty ? "#b45309" : "#d1d5db", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 800, cursor: canSaveQty ? "pointer" : "default" }}>{qtyBusy ? "Saving…" : "Save order quantity"}</button>
+                <button type="button" onClick={() => setEditQty(false)} style={{ background: "transparent", border: "none", color: "#6b7280", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
+              </div>
+              {qtyFetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 12.5, fontWeight: 700 }}>{qtyFetcher.data.error}</div> : null}
+            </div>
+          ) : null}
+
+          {/* Who gets it — hidden while changing the order quantity. */}
+          {!editQty ? (people.length === 0 ? (
+            <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>Who gets it</div>
+              <input type="search" value={search} placeholder="Search by name…" onChange={(e) => setSearch(e.currentTarget.value)} style={box} />
+              {(() => {
+                const q = search.trim().toLowerCase();
+                const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
+                const primary = people.filter((m) => isPrimary(m) && match(m));
+                const others = people.filter((m) => !isPrimary(m) && match(m));
+                const pill = (m: FactoryStaffMember) => {
+                  const on = String(m.id) === staffId;
+                  return (
+                    <button key={m.id} type="button" onClick={() => setStaffId(on ? "" : String(m.id))} title={m.position || ""} style={{ border: `1px solid ${on ? "#0d9488" : "#cbd5e1"}`, background: on ? "#0d9488" : "#fff", color: on ? "#fff" : "#111827", borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{m.full_name}</button>
+                  );
+                };
+                return (
+                  <div style={{ maxHeight: 260, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+                    {primary.length > 0 && (
+                      <div>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 4 }}>{primaryLabel}</div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{primary.map(pill)}</div>
+                      </div>
+                    )}
+                    {others.length > 0 && (
+                      <div>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>{otherLabel}</div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{others.map(pill)}</div>
+                      </div>
+                    )}
+                    {!primary.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
+                  </div>
+                );
+              })()}
+              <button type="button" disabled={busy || !chosen || !givePcs} onClick={give} style={{ marginTop: 4, background: chosen && givePcs ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "11px 16px", fontSize: 14, fontWeight: 800, cursor: chosen && givePcs ? "pointer" : "default" }}>
+                {busy ? "Saving…" : !givePcs ? "Tick the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : `Give ${Object.keys(giveMap).join(", ")} · ${givePcs} pcs to ${chosen.full_name}`}
+              </button>
+            </div>
+          )) : null}
+          {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{fetcher.data.error}</div> : null}
+
+          {/* Already given (every size), with Done / remove. */}
+          {allGiven.length > 0 && !editQty && (
             <div>
               <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 6 }}>Already given</div>
-              {(wholeOrder ? Object.entries(allEntries).flatMap(([sz, list]) => list.map((e) => ({ ...e, sz }))) : entries.map((e) => ({ ...e, sz: size }))).map((e) => (
+              {allGiven.map((e) => (
                 <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderTop: "1px solid #f1f5f9", fontSize: 14 }}>
-                  <span style={{ fontWeight: 700, flex: 1 }}>{e.name}{wholeOrder ? <span style={{ marginLeft: 6, fontSize: 12, color: "#6b7280" }}>({e.sz})</span> : null}</span>
+                  <span style={{ fontWeight: 700, flex: 1 }}>{e.name}<span style={{ marginLeft: 6, fontSize: 12, color: "#6b7280" }}>({e.sz})</span></span>
                   <span style={{ fontWeight: 800 }}>{e.qty} pcs</span>
                   <span style={{ fontSize: 12, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
                   <button
@@ -38497,77 +38703,35 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, entries, al
               ))}
             </div>
           )}
-          {!wholeOrder && history ? (
+
+          {/* Order-quantity change history (cutting). */}
+          {canChangeQty && changes.length > 0 ? (
+            <details>
+              <summary style={{ cursor: "pointer", fontSize: 12, fontWeight: 800, color: "#92400e" }}>Order quantity changes ({changes.length})</summary>
+              {[...changes].reverse().map((c) => (
+                <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#374151", padding: "3px 0" }}>
+                  <span style={{ fontWeight: 800 }}>{c.size}: {c.from} → {c.to}</span>
+                  <span style={{ flex: 1, color: "#6b7280" }}>{c.reason} · {c.by} · {new Date(c.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
+                  {c.id === lastChange?.id && (capacity[c.size] ?? 0) === c.to && c.from >= givenOf(c.size) ? (
+                    <button type="button" disabled={qtyBusy} onClick={() => submitPortalCell(qtyFetcher, { intent: "factory_set_qty", orderKey: order.key, size: c.size, qty: c.from, reason: `Undo (back to ${c.from})` })} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "1px 8px", fontSize: 11.5, fontWeight: 700, cursor: "pointer", color: "#374151" }}>Undo</button>
+                  ) : null}
+                </div>
+              ))}
+            </details>
+          ) : null}
+
+          {/* Mistakes stay on the later stages (not cutting). */}
+          {stage !== "cutting" && size && history ? (
             <FactoryMistakeBox stage={stage} order={order} size={size} history={history} mistakes={mistakes.filter((m) => m.orderKey === order.key && m.size === size)} />
           ) : null}
-          {people.length === 0 ? (
-            <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
-          ) : (
-            <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap" }}>
-              <div style={{ flexBasis: "100%", display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>Who gets it</div>
-                <input
-                  type="search"
-                  value={search}
-                  autoFocus
-                  placeholder="Search by name…"
-                  onChange={(e) => setSearch(e.currentTarget.value)}
-                  style={box}
-                />
-                {(() => {
-                  const q = search.trim().toLowerCase();
-                  const match = (m: FactoryStaffMember) => !q || m.full_name.toLowerCase().includes(q) || (m.position || "").toLowerCase().includes(q);
-                  const masters = people.filter((m) => isPrimary(m) && match(m));
-                  const others = people.filter((m) => !isPrimary(m) && match(m));
-                  const pill = (m: FactoryStaffMember) => {
-                    const on = String(m.id) === staffId;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setStaffId(on ? "" : String(m.id))}
-                        title={m.position || ""}
-                        style={{ border: `1px solid ${on ? "#0d9488" : "#cbd5e1"}`, background: on ? "#0d9488" : "#fff", color: on ? "#fff" : "#111827", borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}
-                      >
-                        {m.full_name}
-                      </button>
-                    );
-                  };
-                  return (
-                    <div style={{ maxHeight: 200, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
-                      {masters.length > 0 && (
-                        <div>
-                          <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 4 }}>{primaryLabel}</div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{masters.map(pill)}</div>
-                        </div>
-                      )}
-                      {others.length > 0 && (
-                        <div>
-                          <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>{otherLabel}</div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>{others.map(pill)}</div>
-                        </div>
-                      )}
-                      {!masters.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
-                    </div>
-                  );
-                })()}
-              </div>
-              {!wholeOrder && <label style={{ flex: 1, minWidth: 90, display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#374151" }}>
-                Pieces
-                <input type="number" min={1} value={qty} onChange={(e) => setQty(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); }} style={box} />
-              </label>}
-              <button type="button" disabled={busy || !chosen || (wholeOrder ? !Object.keys(leftBySize).length : !(Number(qty) > 0))} onClick={save} style={{ background: chosen && (wholeOrder ? Object.keys(leftBySize).length > 0 : Number(qty) > 0) ? "#0d9488" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 14, fontWeight: 700, cursor: chosen ? "pointer" : "default" }}>
-                {busy ? "Saving…" : wholeOrder ? "Give all" : "Give"}
-              </button>
-            </div>
-          )}
-          {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{fetcher.data.error}</div> : null}
         </div>
       </div>
     </div>,
     document.body,
   );
 }
+
+const FACTORY_QTY_REASONS = ["Cut extra pieces", "Cut fewer pieces", "Fabric short", "Order changed", "Other"];
 
 // FO Notes cell — same MentionableTextarea as the restock Notes column (tag with
 // @, 💬 thread drawer to reply / resolve). Saved only in FO.
@@ -38589,94 +38753,6 @@ function FactoryNotesCell({ order, notes }: { order: FactoryOpsOrder; notes: { u
   );
 }
 
-// Cutting tab → size popup: change this size's ORDER quantity (e.g. the master
-// cut 2 extra or 2 less). Saves onto the restock order / collection row itself,
-// so Existing Products Restock and Collections show the same number. Guards
-// against slips: a reason is required, a big jump needs a second tick, it can't
-// go below what's already given for cutting, and every change is listed with
-// who / when and can be undone.
-const FACTORY_QTY_REASONS = ["Cut extra pieces", "Cut fewer pieces", "Fabric short", "Order changed", "Other"];
-function FactoryQtyEdit({ order, size, current, givenOut, changes }: { order: FactoryOpsOrder; size: string; current: number; givenOut: number; changes: FactoryQtyChange[] }) {
-  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
-  const [open, setOpen] = useState(false);
-  const [qty, setQty] = useState(String(current));
-  const [reason, setReason] = useState("");
-  const [other, setOther] = useState("");
-  const [sure, setSure] = useState(false);
-  const busy = fetcher.state !== "idle";
-  useEffect(() => { setQty(String(current)); }, [current]);
-  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setOpen(false); setReason(""); setOther(""); setSure(false); } }, [fetcher.state, fetcher.data]);
-  const n = Math.floor(Number(qty));
-  const valid = qty.trim() !== "" && Number.isFinite(n) && n >= 0 && n <= 5000;
-  const diff = valid ? n - current : 0;
-  // "Big" = more than 5 pieces AND more than 20% away from the current number.
-  const big = valid && Math.abs(diff) > 5 && Math.abs(diff) > current * 0.2;
-  const tooLow = valid && n < givenOut;
-  const why = reason === "Other" ? other.trim() : reason;
-  const canSave = valid && diff !== 0 && !tooLow && !!why && (!big || sure) && !busy;
-  const save = () => { if (canSave) submitPortalCell(fetcher, { intent: "factory_set_qty", orderKey: order.key, size, qty: n, reason: why }); };
-  const last = changes[changes.length - 1];
-  const original = changes.length ? changes[0].from : null;
-  const fmt = (iso: string) => new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
-  const box: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 8, padding: "8px 10px", fontSize: 14 };
-  const chip = (on: boolean): React.CSSProperties => ({ border: `1px solid ${on ? "#b45309" : "#cbd5e1"}`, background: on ? "#b45309" : "#fff", color: on ? "#fff" : "#374151", borderRadius: 999, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" });
-  return (
-    <div style={{ border: "1px solid #fde68a", background: "#fffbeb", borderRadius: 10, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <div style={{ flex: 1, fontSize: 13, color: "#374151" }}>
-          <strong>Order quantity ({size}): {current}</strong>
-          {original != null && original !== current ? <span style={{ marginLeft: 6, color: "#92400e" }}>(first ordered {original})</span> : null}
-          <div style={{ fontSize: 11.5, color: "#6b7280" }}>Same number as on {order.source === "collection" ? "Collections" : "Existing Products Restock"}: change it here and it changes there too.</div>
-        </div>
-        {!open ? (
-          <button type="button" onClick={() => setOpen(true)} style={{ border: "1px solid #b45309", background: "#fff", color: "#b45309", borderRadius: 7, padding: "5px 10px", fontSize: 12.5, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>✎ Change</button>
-        ) : null}
-      </div>
-      {open ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <label style={{ fontSize: 12, fontWeight: 700, color: "#374151" }}>New quantity</label>
-            <input type="number" min={0} max={5000} value={qty} autoFocus onChange={(e) => { setQty(e.currentTarget.value); setSure(false); }} style={{ ...box, width: 90, fontWeight: 800 }} />
-            {valid && diff !== 0 ? <span style={{ fontWeight: 800, color: diff > 0 ? "#166534" : "#b91c1c" }}>{diff > 0 ? `+${diff}` : diff}</span> : null}
-          </div>
-          <div>
-            <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 4 }}>Why? (required)</div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {FACTORY_QTY_REASONS.map((r) => <button key={r} type="button" onClick={() => setReason(reason === r ? "" : r)} style={chip(reason === r)}>{r}</button>)}
-            </div>
-            {reason === "Other" ? <input type="text" value={other} onChange={(e) => setOther(e.currentTarget.value)} placeholder="Type the reason…" maxLength={200} style={{ ...box, width: "100%", marginTop: 6, boxSizing: "border-box" }} /> : null}
-          </div>
-          {tooLow ? <div style={{ fontSize: 12.5, color: "#b91c1c", fontWeight: 700 }}>{givenOut} pcs are already given for cutting — it can't go below that.</div> : null}
-          {big && !tooLow ? (
-            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#92400e", fontWeight: 700 }}>
-              <input type="checkbox" checked={sure} onChange={(e) => setSure(e.currentTarget.checked)} />
-              Big change ({current} → {n}). Tick to confirm it&rsquo;s right.
-            </label>
-          ) : null}
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" disabled={!canSave} onClick={save} style={{ background: canSave ? "#b45309" : "#d1d5db", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 800, cursor: canSave ? "pointer" : "default" }}>{busy ? "Saving…" : "Save quantity"}</button>
-            <button type="button" onClick={() => { setOpen(false); setQty(String(current)); setReason(""); setOther(""); setSure(false); }} style={{ background: "transparent", border: "none", color: "#6b7280", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
-          </div>
-        </div>
-      ) : null}
-      {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 12.5, fontWeight: 700 }}>{fetcher.data.error}</div> : null}
-      {changes.length ? (
-        <div style={{ borderTop: "1px dashed #fcd34d", paddingTop: 6 }}>
-          <div style={{ fontSize: 11, fontWeight: 800, color: "#92400e", textTransform: "uppercase", marginBottom: 2 }}>Changes</div>
-          {[...changes].reverse().map((c) => (
-            <div key={c.id} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#374151", padding: "2px 0" }}>
-              <span style={{ fontWeight: 800 }}>{c.from} → {c.to}</span>
-              <span style={{ flex: 1, color: "#6b7280" }}>{c.reason} · {c.by} · {fmt(c.at)}</span>
-              {c.id === last?.id && c.to === current && c.from >= givenOut ? (
-                <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_set_qty", orderKey: order.key, size, qty: c.from, reason: `Undo (back to ${c.from})` })} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "1px 8px", fontSize: 11.5, fontWeight: 700, cursor: "pointer", color: "#374151" }}>Undo</button>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
 
 function FactoryOrderTable({
   orders, restockSettings, emptyText, cutting, urgency, pins, reorder, notes,
@@ -38806,7 +38882,7 @@ function FactoryOrderTable({
           staff={cutting.staff}
           history={cutting.history}
           mistakes={cutting.mistakes}
-          qtyChanges={cutting.qtyChanges && cutTarget.size ? (cutting.qtyChanges[o.key] ?? []).filter((c) => c.size === cutTarget.size) : undefined}
+          qtyChanges={cutting.qtyChanges ? (cutting.qtyChanges[o.key] ?? []) : undefined}
           onClose={() => setCutTarget(null)}
         />
       ) : null;
@@ -39388,8 +39464,8 @@ function FactoryOperationsPanel({
           <div style={fo.sectionTitle}>Cutting — waiting to be cut</div>
           <FactoryHelp>
             <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
-            <p style={fo.sectionNote}>Click a size&rsquo;s quantity to give those pieces to a master for cutting, or <strong>✂ Give all</strong> under Total to give the whole order to one master.</p>
-            <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click the size, then <strong>✎ Change</strong>. It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
+            <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
+            <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
             <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
             <FactoryPlanRebuild />
             <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
