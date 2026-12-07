@@ -39006,9 +39006,9 @@ function FactoryOrderTable({
         <thead>
           <tr>
             <th style={{ ...fo.gth, ...foNumCol, textAlign: "center", left: 0, zIndex: 50 }} title={reorder ? "Drag the number to move a row, or tick rows and move them" : undefined}>#</th>
-            <th style={{ ...fo.gth, width: 124 }}>Picture</th>
-            <th style={{ ...fo.gth, width: 124 }}>Fabric</th>
-            <th style={{ ...fo.gth, width: 120, minWidth: 120, maxWidth: 120 }}>Product</th>
+            <th style={{ ...fo.gth, ...foFreeze(1, true) }}>Picture</th>
+            <th style={{ ...fo.gth, ...foFreeze(2, true) }}>Fabric</th>
+            <th style={{ ...fo.gth, ...foFreeze(3, true) }}>Product</th>
             {notes ? <th style={{ ...fo.gth, width: 150, minWidth: 150 }}>Notes</th> : null}
             <th style={fo.gth}>SKU</th>
             <th style={fo.gth}>Barcode</th>
@@ -39069,18 +39069,18 @@ function FactoryOrderTable({
                 ) : (
                   <td style={{ ...s.rowNumberCell, ...foNumCol }}>{rIdx + 1}</td>
                 )}
-                <td style={{ ...fo.gtd, padding: 6, ...tint }}>
+                <td style={{ ...fo.gtd, padding: 6, ...tint, ...foFreeze(1) }}>
                   {o.productImageUrl
                     ? <img src={o.productImageUrl} alt={o.productTitle} loading="lazy" decoding="async" style={{ ...fo.thumb, ...foThumbBig, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.productImageUrl, alt: o.productTitle } }))} />
                     : <div style={{ ...fo.thumbNone, ...foThumbBig, margin: "0 auto" }}>—</div>}
                 </td>
-                <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1", ...tint }}>
+                <td style={{ ...fo.gtd, padding: 6, color: o.fabricName ? "#374151" : "#cbd5e1", ...tint, ...foFreeze(2) }}>
                   {o.fabricImageUrl ? (
                     <img src={o.fabricImageUrl} alt={o.fabricName || "Fabric"} loading="lazy" decoding="async" style={{ ...fo.thumb, ...foThumbBig, margin: "0 auto" }} title="Click to enlarge" onClick={() => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url: o.fabricImageUrl, alt: o.fabricName || "Fabric" } }))} />
                   ) : null}
                   {o.fabricName ? <div style={{ fontSize: 12, fontWeight: 600, textAlign: "center", marginTop: o.fabricImageUrl ? 4 : 0 }}>{o.fabricName}</div> : (o.fabricImageUrl ? null : <div style={{ textAlign: "center" }}>—</div>)}
                 </td>
-                <td style={{ ...fo.gtd, width: 120, minWidth: 120, maxWidth: 120, verticalAlign: "middle", textAlign: "center", position: "relative", overflow: "visible", ...tint }}>
+                <td style={{ ...fo.gtd, verticalAlign: "middle", textAlign: "center", overflow: "visible", ...tint, ...foFreeze(3) }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3, whiteSpace: "normal", overflowWrap: "anywhere" }}>{o.productTitle || "(untitled)"}</div>
                   {stamp ? (
                     <div
@@ -39229,6 +39229,20 @@ function FactoryHelp({ children }: { children: React.ReactNode }) {
 // Under a Factory Operations row: Shopify stock left per size + units sold in
 // the chosen window — same two rows as the Existing Products Restock page's
 // SKU-cell dropdown. Mounted only while open, so it fetches on open.
+// Factory Operations: #, Picture, Fabric and Product stay frozen on the left
+// while Notes, SKU, sizes … scroll (same idea as Existing Products Restock).
+// Exact border-box widths so the sticky offsets line up.
+const FO_FREEZE_LEFT = [0, 48, 172, 296];
+const FO_FREEZE_W = [48, 124, 124, 140];
+function foFreeze(i: number, head = false): React.CSSProperties {
+  const w = FO_FREEZE_W[i];
+  return {
+    position: "sticky", left: FO_FREEZE_LEFT[i], zIndex: head ? 49 : 41,
+    boxSizing: "border-box", width: w, minWidth: w, maxWidth: w,
+    ...(i === 3 ? { boxShadow: "4px 0 6px -2px rgba(0,0,0,0.12)" } : {}),
+  };
+}
+
 function FactoryStockRows({
   order, sizeCols, salesWindowDays, onSalesWindowChange, stockNote, salesNote,
 }: {
@@ -39275,8 +39289,8 @@ function FactoryStockRows({
   return (
     <>
       <tr>
-        <td style={blank} /><td style={blank} /><td style={blank} />
-        <td style={{ ...blank, verticalAlign: "middle" }}>{stockNote}</td>
+        <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
+        <td style={{ ...blank, verticalAlign: "middle", ...foFreeze(3) }}>{stockNote}</td>
         <td style={blank} />
         <td style={label}>Shopify</td>
         {sizeCols.map((k) => (
@@ -39287,8 +39301,8 @@ function FactoryStockRows({
         <td style={blank} />
       </tr>
       <tr>
-        <td style={blank} /><td style={blank} /><td style={blank} />
-        <td style={{ ...blank, verticalAlign: "middle" }}>{salesNote}</td>
+        <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
+        <td style={{ ...blank, verticalAlign: "middle", ...foFreeze(3) }}>{salesNote}</td>
         <td style={blank} />
         <td style={label}>
           <select
