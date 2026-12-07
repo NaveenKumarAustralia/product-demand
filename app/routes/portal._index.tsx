@@ -230,6 +230,8 @@ type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number;
 // Factory flow, in order. Pieces marked "<Stage> Done" at one stage become
 // what the next stage can give out.
 const FACTORY_STAGES = ["cutting", "stitching", "finishing", "checking", "ironing", "packing"] as const;
+// orderKey → the status an order had before giving moved it (so ✕ can undo it).
+const FACTORY_AUTO_STATUS_KEY = "factory-auto-status-v1";
 type FactoryStage = typeof FACTORY_STAGES[number];
 const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = {
   cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", finishing: "factory-finishing-v1",
@@ -4480,6 +4482,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       return i >= 0 && i < targetIdx;
     };
     const label = FACTORY_STAGE_META[stage].label.toLowerCase();
+    // Remember what it was, so ✕ (removing the hand-over) can put it back.
+    const remember = async (prev: string, entity: string, entityId: string, entityName: string) => {
+      let logId: number | null = null;
+      try {
+        const row = await prisma.activityLog.create({ data: { userName, action: "Updated", entity, entityId, entityName, field: `Status (${label} given in Factory Operations)`, toValue: target } });
+        logId = row.id;
+      } catch { /* log table missing — fine */ }
+      const auto = await loadFactoryJson<Record<string, { stage: string; prev: string; logId: number | null }>>(FACTORY_AUTO_STATUS_KEY, {});
+      const m = auto && typeof auto === "object" && !Array.isArray(auto) ? { ...auto } : {};
+      m[orderKey] = { stage, prev, logId };
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_AUTO_STATUS_KEY }, create: { key: FACTORY_AUTO_STATUS_KEY, value: m }, update: { value: m } });
+    };
     try {
       if (orderKey.startsWith("r:")) {
         const orderId = Number(orderKey.slice(2));
@@ -4489,7 +4503,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
         await reconcileOrderFabricConsumption(orderId);
         await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
-        await logActivity(userName, "Updated", "Restock Order", { entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: `Status (${label} given in Factory Operations)`, toValue: target });
+        await remember(order.supplierStatus ?? "on_order", "Restock Order", String(orderId), order.productTitle ?? `Order #${orderId}`);
       } else if (orderKey.startsWith("c:")) {
         const [, cidRaw, ...rest] = orderKey.split(":");
         const cid = Number(cidRaw);
@@ -4507,12 +4521,64 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, `factory-${target}`);
           const next = rows.map((r, i) => (i === idx ? { ...r, status: target } : r));
           await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
-          return { title: rows[idx].name ?? "" };
+          return { title: rows[idx].name ?? "", prev: cur };
         });
-        if (res) await logActivity(userName, "Updated", "Collection", { entityId: String(cid), entityName: res.title || "Collection row", field: `Status (${label} given in Factory Operations)`, toValue: target });
+        if (res) await remember(res.prev, "Collection", String(cid), res.title || "Collection row");
       }
     } catch (e) {
       console.warn("[factory stage status] skipped:", e);
+    }
+  };
+
+  // ✕ on a hand-over: when that leaves NO hand-over for the order at this
+  // stage, and the status is still the one giving set (e.g. On Cutting), put
+  // the status back to what it was (On Order) and delete the "given in
+  // Factory Operations" activity line — a mistake / test leaves no record.
+  const factoryUndoStage = async (orderKey: string, stage: FactoryStage) => {
+    const target = `on_${stage}`;
+    const label = FACTORY_STAGE_META[stage].label.toLowerCase();
+    const field = `Status (${label} given in Factory Operations)`;
+    try {
+      const auto = await loadFactoryJson<Record<string, { stage: string; prev: string; logId: number | null }>>(FACTORY_AUTO_STATUS_KEY, {});
+      const m = auto && typeof auto === "object" && !Array.isArray(auto) ? { ...auto } : {};
+      const saved = m[orderKey]?.stage === stage ? m[orderKey] : null;
+      const i = FACTORY_STAGES.indexOf(stage);
+      const prev = saved ? saved.prev : i === 0 ? "on_order" : `on_${FACTORY_STAGES[i - 1]}`;
+      if (orderKey.startsWith("r:")) {
+        const orderId = Number(orderKey.slice(2));
+        if (!orderId) return;
+        const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true } });
+        if (!order || order.status !== "open" || order.supplierStatus !== target) return;
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: prev || "on_order" } });
+        await reconcileOrderFabricConsumption(orderId);
+        await reconcileProductionCutRecord(orderId, null, { allowCreate: false });
+        if (saved?.logId) await prisma.activityLog.deleteMany({ where: { id: saved.logId } }).catch(() => {});
+        else await prisma.activityLog.deleteMany({ where: { entity: "Restock Order", entityId: String(orderId), field, toValue: target } }).catch(() => {});
+      } else if (orderKey.startsWith("c:")) {
+        const [, cidRaw, ...rest] = orderKey.split(":");
+        const cid = Number(cidRaw);
+        const rowRef = rest.join(":");
+        if (!cid || !rowRef) return;
+        const done = await withCollectionLock(cid, async () => {
+          const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
+          if (!existing) return false;
+          const rows = normalizeCollectionRows(existing.rows);
+          let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+          if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+          if (idx < 0 || !rows[idx] || (rows[idx].status ?? "").trim() !== target) return false;
+          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, "Factory Operations", `factory-undo-${target}`);
+          const next = rows.map((r, j) => (j === idx ? { ...r, status: prev } : r));
+          await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
+          return true;
+        });
+        if (done && saved?.logId) await prisma.activityLog.deleteMany({ where: { id: saved.logId } }).catch(() => {});
+      }
+      if (m[orderKey]) {
+        delete m[orderKey];
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_AUTO_STATUS_KEY }, create: { key: FACTORY_AUTO_STATUS_KEY, value: m }, update: { value: m } });
+      }
+    } catch (e) {
+      console.warn("[factory stage undo] skipped:", e);
     }
   };
 
@@ -4575,6 +4641,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!Object.keys(map[orderKey]).length) delete map[orderKey];
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     if (intent === "factory_cut_assign") await factoryMarkStage(orderKey, stage, currentUser.name);
+    if (intent === "factory_cut_remove" && !map[orderKey]) await factoryUndoStage(orderKey, stage);
     return jsonResponse({ ok: true });
   }
 
