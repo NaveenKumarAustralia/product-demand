@@ -4939,7 +4939,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         ? { ...(setting.value as Record<string, { by: string; at: string }>) } : {};
     let resolved: boolean;
     if (map[threadKey]) { delete map[threadKey]; resolved = false; }
-    else { map[threadKey] = { by: currentUser.name, at: new Date().toISOString() }; resolved = true; }
+    // userIds: who resolved it — untagged replies then skip them (a tag still reaches them).
+    else { map[threadKey] = { by: currentUser.name, at: new Date().toISOString(), userIds: [currentUser.id] } as { by: string; at: string }; resolved = true; }
     await prisma.portalSetting.upsert({ where: { key: KEY }, create: { key: KEY, value: map }, update: { value: map } });
     // Resolving a thread also clears it from everyone's notification bell
     // (same as pressing "Done" on each of its messages).
@@ -17483,8 +17484,11 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   const resolvedAt = threadFetcher.data?.resolvedAt ?? null;
   const toggleResolved = () => {
     if (!threadKey) return;
+    const resolving = !resolved;
     setResolveFor(threadKey);
     resolveFetcher.submit({ intent: "toggle_thread_resolved", threadKey }, { method: "post", action: "/portal" });
+    // Resolving closes the side panel.
+    if (resolving) close();
   };
 
   // "Will notify" preview: a reply pings everyone who's posted in the thread
@@ -17500,16 +17504,23 @@ function ThreadPanel({ users, currentUser }: { users: PortalUser[]; currentUser:
   const draftTokens = Array.from(replyDraft.matchAll(/@([a-z0-9._-]+)/gi), (m) => m[1]);
   const typingTag = currentTagQuery(replyDraft); // the token currently being typed (ignore in warnings)
   const notifyNames = new Set<string>();
-  // thread participants (everyone who authored a message here)
-  for (const m of messages) {
-    const name = (m.fromName || m.userName || "").trim();
-    if (name && name.toLowerCase() !== meName) notifyNames.add(name);
-  }
+  const taggedNames = new Set<string>();
   const unknownTags: string[] = [];
   for (const tok of draftTokens) {
     const hit = matchUser(tok);
-    if (hit) { if (hit.name.trim().toLowerCase() !== meName) notifyNames.add(hit.name); }
+    if (hit) { if (hit.name.trim().toLowerCase() !== meName) taggedNames.add(hit.name); }
     else if (typingTag == null || tok.toLowerCase() !== typingTag) { if (!unknownTags.includes(tok)) unknownTags.push(tok); }
+  }
+  if (draftTokens.some((t) => matchUser(t))) {
+    // A tagged reply goes only to the people tagged.
+    for (const n of taggedNames) notifyNames.add(n);
+  } else {
+    // No tag: thread participants (minus whoever resolved it, if resolved).
+    const resolverName = resolved ? (resolvedBy ?? "").trim().toLowerCase() : "";
+    for (const m of messages) {
+      const name = (m.fromName || m.userName || "").trim();
+      if (name && name.toLowerCase() !== meName && name.toLowerCase() !== resolverName) notifyNames.add(name);
+    }
   }
   const notifyList = Array.from(notifyNames);
 

@@ -263,17 +263,33 @@ export async function resolveReplyRecipients({
   const users = normalizePortalMessageUsers(usersSetting?.value);
   const explicitlyTagged = taggedUsersFromText(body, users);
 
-  // Walk the thread to find every participant. Thread = the parent's
-  // entityType/orderId/entityKey/field plus every message that ever
-  // referenced this parent (via parentMessageId chain).
-  const threadKey = {
+  // A reply that @-tags someone goes ONLY to the people it tags — not to
+  // everyone who ever wrote in this cell (Kat was getting Girish→Chhavi
+  // replies because she had written in that cell weeks earlier).
+  if (explicitlyTagged.length) {
+    const recipientsByUserId = new Map<string, PortalMessageUser>();
+    for (const u of explicitlyTagged) recipientsByUserId.set(u.id, u);
+    recipientsByUserId.delete(fromUserId);
+    return { parent, recipientsByUserId };
+  }
+
+  // No tag: everyone in THIS thread (the note + its replies), except people
+  // who resolved the thread from their own account.
+  const cell = {
     entityType: parent.entityType,
     orderId: parent.orderId,
     entityKey: parent.entityKey,
     field: parent.field,
   };
   const allInThread = await prisma.portalMessage.findMany({
-    where: threadKey,
+    where: {
+      OR: [
+        { id: parent.id },
+        { parentMessageId: parent.id },
+        // the per-recipient copies of the original note
+        { ...cell, parentMessageId: null, body: parent.body },
+      ],
+    },
     select: { userId: true, fromName: true },
   });
   const participantUserIds = new Set<string>();
@@ -302,8 +318,27 @@ export async function resolveReplyRecipients({
     if (found) recipientsByUserId.set(found.id, found);
   }
   recipientsByUserId.delete(fromUserId);
+  for (const id of await threadResolverIds(cell)) recipientsByUserId.delete(id);
 
   return { parent, recipientsByUserId };
+}
+
+export const THREADS_RESOLVED_SETTING_KEY = "portal-threads-resolved-v1";
+export function threadKeyFor(cell: { entityType: string; orderId: number; entityKey: string | null; field: string }) {
+  return `${cell.entityType}:${cell.orderId}:${cell.entityKey ?? ""}:${cell.field}`;
+}
+// User ids who resolved this thread from their own account (only while the
+// thread is still resolved).
+export async function threadResolverIds(cell: { entityType: string; orderId: number; entityKey: string | null; field: string }): Promise<string[]> {
+  try {
+    const setting = await prisma.portalSetting.findUnique({ where: { key: THREADS_RESOLVED_SETTING_KEY }, select: { value: true } });
+    const map = (setting?.value && typeof setting.value === "object" && !Array.isArray(setting.value))
+      ? (setting.value as Record<string, { userIds?: string[] }>) : {};
+    const r = map[threadKeyFor(cell)];
+    return Array.isArray(r?.userIds) ? r.userIds.map(String) : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function createReplyMessage({
