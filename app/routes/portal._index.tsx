@@ -4283,17 +4283,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return null;
   }
 
-  if (intent === "mark_all_messages_read") {
-    // Bell → "Mark all done": clears every unread message for this user only.
-    if (currentUser) {
-      await prisma.portalMessage.updateMany({
-        where: { userId: currentUser.id, readAt: null },
-        data: { readAt: new Date() },
-      });
-    }
-    return jsonResponse({ ok: true });
-  }
-
   if (intent === "mark_thread_read") {
     // Mark every unread message in a thread as read for the current
     // user. Called when they open the thread side panel — saves them
@@ -18285,22 +18274,15 @@ function formatFieldLabel(field: string): string {
 function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]; unreadTotal: number }) {
   const [open, setOpen] = useState(false);
   const fetcher = useFetcher();
-  const allFetcher = useFetcher();
-  const [confirmAll, setConfirmAll] = useState(false);
-  const [allCleared, setAllCleared] = useState(false);
+
   // Pressing Done hides the message straight away rather than waiting for the
   // server round-trip + loader revalidation to drop it from `messages`.
   const [dismissed, setDismissed] = useState<Set<number>>(new Set());
-  // A new loader result (e.g. after "Mark all done" or a new message) starts fresh.
-  useEffect(() => { setAllCleared(false); setDismissed(new Set()); }, [messages]);
-  const visibleMessages = allCleared ? [] : messages.filter((m) => !dismissed.has(m.id));
+  // A new loader result (fresh list + count from the server) starts fresh.
+  useEffect(() => { setDismissed(new Set()); }, [messages]);
+  const visibleMessages = messages.filter((m) => !dismissed.has(m.id));
   // Real unread count (the list only holds the newest 25).
-  const totalUnread = allCleared ? 0 : Math.max(visibleMessages.length, unreadTotal - dismissed.size);
-  const markAllRead = () => {
-    setAllCleared(true);
-    setConfirmAll(false);
-    allFetcher.submit({ intent: "mark_all_messages_read" }, { method: "post" });
-  };
+  const totalUnread = Math.max(visibleMessages.length, unreadTotal - dismissed.size);
   const markRead = (messageId: number) => {
     setDismissed((prev) => new Set(prev).add(messageId));
     fetcher.submit({ intent: "mark_message_read", messageId: String(messageId) }, { method: "post" });
@@ -18395,17 +18377,8 @@ function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]
       </button>
       {open && popoverPos && typeof document !== "undefined" && createPortal(
         <div ref={popoverRef} style={{ ...s.messagesPopover, top: popoverPos.top, right: popoverPos.right }}>
-          <div style={{ ...s.messagesHeader, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span>Messages{totalUnread > visibleMessages.length ? ` · showing ${visibleMessages.length} of ${totalUnread}` : ""}</span>
-            {totalUnread > 0 && (confirmAll ? (
-              <span style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, fontWeight: 700 }}>
-                Clear all {totalUnread}?
-                <button type="button" onClick={markAllRead} style={{ border: "none", background: "#0f766e", color: "#fff", borderRadius: 6, padding: "4px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>Yes</button>
-                <button type="button" onClick={() => setConfirmAll(false)} style={{ border: "1px solid #d1d5db", background: "#fff", color: "#374151", borderRadius: 6, padding: "4px 10px", fontWeight: 700, fontSize: 12, cursor: "pointer" }}>No</button>
-              </span>
-            ) : (
-              <button type="button" onClick={() => setConfirmAll(true)} style={{ border: "1px solid #99f6e4", background: "#f0fdfa", color: "#0f766e", borderRadius: 6, padding: "4px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>Mark all done</button>
-            ))}
+          <div style={s.messagesHeader}>
+            Messages{totalUnread > visibleMessages.length ? ` · showing ${visibleMessages.length} of ${totalUnread}` : ""}
           </div>
           {visibleMessages.length ? visibleMessages.map((message) => (
             <div key={message.id} style={s.messageItem}>
