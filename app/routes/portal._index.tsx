@@ -520,6 +520,12 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
 }
 
 type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number; sale: boolean };
+// Who may open and use Factory Operations: the Super Admin, or any user whose
+// "Factory Operations" box is ticked in Settings → Users → Page access.
+function canUseFactoryOps(user: { role?: string; pageAccess?: Record<string, boolean> } | null | undefined): boolean {
+  return Boolean(user && (user.role === "superadmin" || user.pageAccess?.["factory-ops"]));
+}
+
 // How many days each product's store stock lasts. Speed = the FASTEST daily
 // rate seen across the last 7, 14 and 30 days (each divided by the days it was
 // actually on sale): something that just took off isn't hidden by a slow
@@ -1308,10 +1314,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const preorderDashboard = page === "preorders" && canViewPreorders
     ? await loadPreorderDashboardData()
     : null;
-  // Factory Operations is superadmin-only for now (menu hidden client-side; this
-  // blocks direct-URL access too). Per-department staff access comes in a later
-  // phase via tick-boxes, at which point this guard will consult pageAccess.
-  const canViewFactoryOps = Boolean(currentUser && currentUser.role === "superadmin");
+  // Factory Operations: Super Admin, or anyone whose "Factory Operations" box
+  // is ticked in Page access (blocks direct-URL access too).
+  const canViewFactoryOps = canUseFactoryOps(currentUser);
   if (page === "factory-ops" && currentUser && !canViewFactoryOps) {
     const fallbackId = DEFAULT_NAV_ORDER.find((id) => Boolean(currentUser.pageAccess?.[id])) ?? "restock";
     const fallbackHref = fallbackId === "restock" ? "/portal" : `/portal?page=${fallbackId}`;
@@ -4222,7 +4227,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_priority") {
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const r = await computeFactoryPriority();
     if (!r) return jsonResponse({ ok: false, error: "no_session" });
     return jsonResponse({ ok: true, byProduct: r.byProduct, salesAvailable: r.salesAvailable });
@@ -4231,7 +4236,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (intent === "factory_prio_override") {
     // ⬆ / ⬇ an order by hand, with the reason. Reasons are also kept in a
     // history list so the morning AI can learn how Koku decides.
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
     const move = String(form.get("move") ?? "");
     const reason = String(form.get("reason") ?? "").trim().slice(0, 300);
@@ -4256,7 +4261,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (intent === "factory_manual_order") {
     // Save Koku's own top-to-bottom order for one stage tab (or clear it with
     // reset=1 so the tab goes back to the AI / rule order).
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const stage = String(form.get("stage") ?? "");
     if (!(FACTORY_STAGES as readonly string[]).includes(stage)) return Response.json({ ok: false, error: "Unknown stage" }, { status: 400 });
     let keys: string[] = [];
@@ -4273,14 +4278,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_plan_rebuild") {
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const plan = await buildFactoryPlan();
     return jsonResponse({ ok: true, builtAt: plan.builtAt, forDate: plan.forDate });
   }
 
   if (intent === "factory_link_make") {
     // Make (or replace) one person's phone link. Replacing kills the old link.
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const staffId = Number(form.get("staffId")) || 0;
     const name = String(form.get("name") ?? "").trim();
     if (!staffId || !name) return Response.json({ ok: false, error: "Missing person" }, { status: 400 });
@@ -4303,7 +4308,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_log_add" || intent === "factory_log_remove" || intent === "factory_tasks_save") {
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     if (intent === "factory_tasks_save") {
       const tasks = String(form.get("tasks") ?? "").split("\n").map((t) => t.trim()).filter(Boolean);
       if (!tasks.length) return Response.json({ ok: false, error: "The list can't be empty" }, { status: 400 });
@@ -4334,7 +4339,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_mistake_add" || intent === "factory_mistake_remove") {
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const list = await loadFactoryMistakes();
     if (intent === "factory_mistake_add") {
       const qty = Math.floor(Number(form.get("qty")));
@@ -4388,7 +4393,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Restock, Collections and FO always show one number. Guards: a reason is
     // required, it can't go below what's already given out for cutting, and
     // every change is kept (who / when / from → to / why).
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
     const reason = String(form.get("reason") ?? "").trim().slice(0, 200);
     const wanted: Array<[string, number]> = [];
@@ -4604,7 +4609,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "factory_cut_assign_all") {
     // Give the whole order (every size's remaining pieces) to one master.
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
     const name = String(form.get("name") ?? "").trim();
     const staffId = Number(form.get("staffId")) || 0;
@@ -4628,8 +4633,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "factory_cut_assign" || intent === "factory_cut_remove" || intent === "factory_cut_return") {
     // Factory Operations → Cutting: record / undo a hand-over of N pieces of
-    // one size to a master. Super Admin only, like the page itself.
-    if (!currentUser || currentUser.role !== "superadmin") return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    // one size to a master. Same access as the Factory Operations page.
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
     const size = String(form.get("size") ?? "").trim();
     if (!orderKey || !size) return Response.json({ ok: false, error: "Missing order or size" }, { status: 400 });
@@ -9262,7 +9267,7 @@ const ALL_NAV_ITEMS = [
   { id: "jj-new-products", label: "JJ New Products", href: "/portal?page=jj-new-products" },
   { id: "reorder", label: "Reorder Planner", href: "/portal?page=reorder" },
   { id: "production-cuts", label: "Production Cuts", href: "/portal?page=production-cuts" },
-  { id: "factory-ops", label: "Factory Operations", href: "/portal?page=factory-ops", superadminOnly: true },
+  { id: "factory-ops", label: "Factory Operations", href: "/portal?page=factory-ops" },
   { id: "preorders", label: "Pre-order + Back in Stock", href: "/portal?page=preorders" },
   { id: "fabric", label: "Fabric in stock", href: "/portal?page=fabric" },
   { id: "packing", label: "Packing Lists", href: "/portal?page=packing" },
