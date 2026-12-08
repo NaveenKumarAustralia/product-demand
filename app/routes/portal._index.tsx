@@ -231,13 +231,13 @@ type FactoryStaffResult = { staff: FactoryStaffMember[]; error: string | null };
 type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string; productTitle?: string };
 // Factory flow, in order. Pieces marked "<Stage> Done" at one stage become
 // what the next stage can give out.
-const FACTORY_STAGES = ["cutting", "stitching", "finishing", "checking", "ironing", "packing"] as const;
+const FACTORY_STAGES = ["cutting", "stitching", "finishing", "checking", "ironing", "labelling", "packing"] as const;
 // orderKey → the status an order had before giving moved it (so ✕ can undo it).
 const FACTORY_AUTO_STATUS_KEY = "factory-auto-status-v1";
 type FactoryStage = typeof FACTORY_STAGES[number];
 const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = {
   cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", finishing: "factory-finishing-v1",
-  checking: "factory-checking-v1", ironing: "factory-ironing-v1", packing: "factory-packing-v1",
+  checking: "factory-checking-v1", ironing: "factory-ironing-v1", labelling: "factory-labelling-v1", packing: "factory-packing-v1",
 };
 // The rule order (before the AI looks at it): Koku's ⬆ pins, then restock
 // items by days of store stock left, then restock with no recent sales, then
@@ -589,7 +589,7 @@ async function factoryAiOrder(stages: Record<FactoryStage, FactoryPlanItem[]>, r
     }));
   }
   const prompt = `You plan tomorrow's work in a garment factory (Aisling, India) that makes clothes for the Karma East online store in Australia.
-For each stage (cutting, stitching, finishing, checking, ironing, packing) decide the order to work on the items listed, most important first.
+For each stage (cutting, stitching, finishing, checking, ironing, labelling, packing) decide the order to work on the items listed, most important first.
 Principles from the owner (Koku):
 - What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 7-day vs 30-day trend, and how many pieces are waiting.
 - Sale items are low priority. New-collection items follow their ETA unless something is urgent.
@@ -1295,6 +1295,33 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     } catch (e) {
       console.warn("[ironing relabel] skipped:", e);
     }
+  }
+  // One-time: add the "On Label & Tagging" STATUS chip (new factory stage
+  // between Ironing & Folding and Packing) to the shared status list, right
+  // after On Ironing & Folding. Only the chip list changes — no order or row
+  // is moved to it until someone picks it or gives pieces at that stage.
+  try {
+    const LABEL_FLAG = "factory-labelling-chip-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: LABEL_FLAG }, select: { key: true } });
+    if (!done) {
+      const chip = { value: "on_labelling", label: "On Label & Tagging", bg: "#fef3c7", color: "#92400e" };
+      if (!restockSettings.statusOptions.some((o) => o.value === chip.value)) {
+        const list = [...restockSettings.statusOptions];
+        const at = list.findIndex((o) => o.value === "on_ironing");
+        const pk = list.findIndex((o) => o.value === "on_packing");
+        const i = at >= 0 ? at + 1 : pk >= 0 ? pk : list.length;
+        const next = [...list.slice(0, i), chip as RestockOption, ...list.slice(i)];
+        const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
+        const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+        await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: { ...rBase, statusOptions: next } as object }, update: { value: { ...rBase, statusOptions: next } as object } });
+        restockSettings.statusOptions = next;
+        await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, next);
+        collectionSettings.statusOptions = normalizeCollectionSettings((await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value).statusOptions;
+      }
+      await prisma.portalSetting.upsert({ where: { key: LABEL_FLAG }, create: { key: LABEL_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[labelling chip] skipped:", e);
   }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
@@ -38149,6 +38176,7 @@ const FACTORY_TABS = [
   { id: "finishing", label: "Finishing" },
   { id: "checking", label: "Checking" },
   { id: "ironing", label: "Ironing & Folding" },
+  { id: "labelling", label: "Label & Tagging" },
   { id: "packing", label: "Packing" },
   { id: "ready", label: "Ready" },
   // Staff sits at the far right of the tab bar and opens its own page.
@@ -38163,6 +38191,7 @@ const FACTORY_STAGE_META: Record<FactoryStage, { label: string; done: string; ic
   finishing: { label: "Finishing", done: "Finishing Done", icon: "✨", dept: "Finishing" },
   checking: { label: "Checking", done: "Checking Done", icon: "🔍", dept: "Checking" },
   ironing: { label: "Ironing & Folding", done: "Ironing Done", icon: "👔", dept: "Ironing" },
+  labelling: { label: "Label & Tagging", done: "Tagging Done", icon: "🏷", dept: "Label" },
   packing: { label: "Packing", done: "Packing Done", icon: "📦", dept: "Packing" },
 };
 
@@ -38345,7 +38374,7 @@ function FactoryPhoneLink({ member, token: raw }: { member: FactoryStaffMember; 
     // Which stage's list this person sees first on their phone.
     const d = `${member.department} ${member.position}`.toLowerCase();
     const stage: FactoryStage = ["Tailor", "Fabricator"].includes(member.employee_type) ? "stitching"
-      : /cut|layer/.test(d) ? "cutting" : /finish|thread|kaj|button/.test(d) ? "finishing" : /check/.test(d) ? "checking" : /iron|fold/.test(d) ? "ironing" : /pack/.test(d) ? "packing" : "cutting";
+      : /cut|layer/.test(d) ? "cutting" : /finish|thread|kaj|button/.test(d) ? "finishing" : /check/.test(d) ? "checking" : /iron|fold/.test(d) ? "ironing" : /label|tag/.test(d) ? "labelling" : /pack/.test(d) ? "packing" : "cutting";
     submitPortalCell(fetcher, { intent: "factory_link_make", staffId: member.id, name: member.full_name, stage });
   };
   const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", textDecoration: "none" };
@@ -39760,7 +39789,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
             <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
-            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Packing → Ready.</p>
+            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Label &amp; Tagging → Packing → Ready.</p>
             <FactoryPlanRebuild />
             <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 7, 14 or 30 days; days left = store stock ÷ speed. The same order is used on every stage tab. New-collection items come after, by ETA.</p>
             <p style={fo.sectionNote}><strong>Your own order:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen &mdash; same as Collections. Each tab keeps its own order; new orders slot in where the AI would put them. <strong>Reset to AI order</strong> undoes it.</p>
