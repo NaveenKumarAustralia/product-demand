@@ -251,6 +251,19 @@ function factoryRuleRank(x: { collection: boolean; sale?: boolean; daysLeft: num
   return [1, -(x.perDay ?? 0)];
 }
 const factoryStageOf = (v: unknown): FactoryStage => ((FACTORY_STAGES as readonly string[]).includes(String(v)) ? (v as FactoryStage) : "cutting");
+// Status set when EVERY piece of an order at a stage has come back
+// ("Cutting Done" …). Packing done = Ready (same thing).
+const factoryDoneStatus = (st: FactoryStage) => (st === "packing" ? "ready" : `${st}_done`);
+// Where a status sits in the factory flow: On Order -1, On Cutting 0,
+// Cutting Done 1, On Stitching 2 … null = not a factory-flow status.
+function factoryStatusRank(status: string, blankOk = false): number | null {
+  if (status === "on_order" || (blankOk && status === "")) return -1;
+  for (let i = 0; i < FACTORY_STAGES.length; i++) {
+    if (status === `on_${FACTORY_STAGES[i]}`) return 2 * i;
+    if (FACTORY_STAGES[i] !== "packing" && status === `${FACTORY_STAGES[i]}_done`) return 2 * i + 1;
+  }
+  return null;
+}
 type FactoryCutMap = Record<string, Record<string, FactoryCutEntry[]>>;
 async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<FactoryCutMap> {
   const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS[stage] }, select: { value: true } }).catch(() => null);
@@ -1322,6 +1335,42 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   } catch (e) {
     console.warn("[labelling chip] skipped:", e);
+  }
+  // One-time: "<Stage> Done" STATUS chips (Cutting Done … Tagging Done), each
+  // right after its "On <Stage>" chip. Set by Factory Operations when every
+  // piece of a stage is back. Packing done = Ready (existing chip). Only the
+  // chip list changes — no order or row moves.
+  try {
+    const DONE_FLAG = "factory-stage-done-chips-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: DONE_FLAG }, select: { key: true } });
+    if (!done) {
+      const doneChips: Array<{ after: string; chip: RestockOption }> = [
+        { after: "on_cutting", chip: { value: "cutting_done", label: "Cutting Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+        { after: "on_stitching", chip: { value: "stitching_done", label: "Stitching Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+        { after: "on_finishing", chip: { value: "finishing_done", label: "Finishing Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+        { after: "on_checking", chip: { value: "checking_done", label: "Checking Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+        { after: "on_ironing", chip: { value: "ironing_done", label: "Ironing Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+        { after: "on_labelling", chip: { value: "labelling_done", label: "Tagging Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+      ];
+      let list = [...restockSettings.statusOptions];
+      for (const { after, chip } of doneChips) {
+        if (list.some((o) => o.value === chip.value)) continue;
+        const at = list.findIndex((o) => o.value === after);
+        const i = at >= 0 ? at + 1 : list.length;
+        list = [...list.slice(0, i), chip, ...list.slice(i)];
+      }
+      if (list.length !== restockSettings.statusOptions.length) {
+        const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
+        const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+        await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: { ...rBase, statusOptions: list } as object }, update: { value: { ...rBase, statusOptions: list } as object } });
+        restockSettings.statusOptions = list;
+        await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, list);
+        collectionSettings.statusOptions = normalizeCollectionSettings((await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value).statusOptions;
+      }
+      await prisma.portalSetting.upsert({ where: { key: DONE_FLAG }, create: { key: DONE_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[stage done chips] skipped:", e);
   }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
@@ -4529,9 +4578,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const target = `on_${stage}`;
     const targetIdx = FACTORY_STAGES.indexOf(stage);
     const canMove = (cur: string, blankOk: boolean) => {
-      if (cur === "on_order" || (blankOk && cur === "")) return true;
-      const i = FACTORY_STAGES.findIndex((s) => `on_${s}` === cur);
-      return i >= 0 && i < targetIdx;
+      const r = factoryStatusRank(cur, blankOk);
+      return r !== null && r < 2 * targetIdx;
     };
     const label = FACTORY_STAGE_META[stage].label.toLowerCase();
     // Remember what it was, so ✕ (removing the hand-over) can put it back.
@@ -4595,7 +4643,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const m = auto && typeof auto === "object" && !Array.isArray(auto) ? { ...auto } : {};
       const saved = m[orderKey]?.stage === stage ? m[orderKey] : null;
       const i = FACTORY_STAGES.indexOf(stage);
-      const prev = saved ? saved.prev : i === 0 ? "on_order" : `on_${FACTORY_STAGES[i - 1]}`;
+      const prev = saved ? saved.prev : i === 0 ? "on_order" : factoryDoneStatus(FACTORY_STAGES[i - 1]);
       if (orderKey.startsWith("r:")) {
         const orderId = Number(orderKey.slice(2));
         if (!orderId) return;
@@ -4634,6 +4682,92 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
   };
 
+  // "<Stage> Done" status: when every piece of the order at this stage has
+  // been given out AND has come back, On Cutting → Cutting Done (On Packing →
+  // Ready). If that stops being true (a tile un-ticked, more given, order
+  // quantity raised) it goes back to On <Stage>. Only touches orders whose
+  // status is exactly one of those two.
+  const factoryStageCapacity = async (orderKey: string, stage: FactoryStage): Promise<Record<string, number>> => {
+    const i = FACTORY_STAGES.indexOf(stage);
+    const out: Record<string, number> = {};
+    if (i > 0) {
+      const prev = (await loadFactoryCutting(FACTORY_STAGES[i - 1]))[orderKey] ?? {};
+      for (const [sz, list] of Object.entries(prev)) {
+        const n = list.filter((e) => e.returnedAt).reduce((a, e) => a + e.qty, 0);
+        if (n > 0) out[sz] = n;
+      }
+      return out;
+    }
+    if (orderKey.startsWith("r:")) {
+      const order = await prisma.supplierOrder.findUnique({ where: { id: Number(orderKey.slice(2)) || 0 }, select: { lines: { select: { variantTitle: true, qtyOrdered: true } } } }).catch(() => null);
+      for (const l of order?.lines ?? []) {
+        const sz = factoryNormalizeSize(l.variantTitle ?? "");
+        const q = Number(l.qtyOrdered) || 0;
+        if (sz && q > 0) out[sz] = (out[sz] ?? 0) + q;
+      }
+    } else if (orderKey.startsWith("c:")) {
+      const [, cidRaw, ...rest] = orderKey.split(":");
+      const rowRef = rest.join(":");
+      const col = await prisma.collection.findUnique({ where: { id: Number(cidRaw) || 0 }, select: { rows: true } }).catch(() => null);
+      const rows = normalizeCollectionRows(col?.rows);
+      let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+      if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+      const row = idx >= 0 ? rows[idx] : null;
+      if (row) for (const [c, label] of FACTORY_COLLECTION_SIZE_COLS) {
+        const q = parseFloat(String(row[c] ?? "").replace(/[, ]/g, ""));
+        if (Number.isFinite(q) && q > 0) out[factoryNormalizeSize(label)] = (out[factoryNormalizeSize(label)] ?? 0) + q;
+      }
+    }
+    return out;
+  };
+  const factorySyncStageDone = async (orderKey: string, stage: FactoryStage, userName: string) => {
+    try {
+      const bySize = (await loadFactoryCutting(stage))[orderKey] ?? {};
+      const cap = await factoryStageCapacity(orderKey, stage);
+      const entries = Object.values(bySize).flat();
+      const capSizes = Object.entries(cap).filter(([, n]) => n > 0);
+      const complete = entries.length > 0 && capSizes.length > 0 && entries.every((e) => e.returnedAt)
+        && capSizes.every(([sz, n]) => (bySize[sz] ?? []).reduce((a, e) => a + e.qty, 0) >= n);
+      const onSt = `on_${stage}`;
+      const doneSt = factoryDoneStatus(stage);
+      const [from, to] = complete ? [onSt, doneSt] : [doneSt, onSt];
+      const label = FACTORY_STAGE_META[stage].label.toLowerCase();
+      const log = async (entity: string, entityId: string, entityName: string) => {
+        await prisma.activityLog.create({ data: { userName, action: "Updated", entity, entityId, entityName, field: `Status (${label} ${complete ? "all done" : "not all done"} in Factory Operations)`, toValue: to } }).catch(() => {});
+      };
+      if (orderKey.startsWith("r:")) {
+        const orderId = Number(orderKey.slice(2));
+        if (!orderId) return;
+        const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true, productTitle: true } });
+        if (!order || order.status !== "open" || (order.supplierStatus ?? "") !== from) return;
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: to } });
+        await reconcileOrderFabricConsumption(orderId);
+        await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+        await log("Restock Order", String(orderId), order.productTitle ?? `Order #${orderId}`);
+      } else if (orderKey.startsWith("c:")) {
+        const [, cidRaw, ...rest] = orderKey.split(":");
+        const cid = Number(cidRaw);
+        const rowRef = rest.join(":");
+        if (!cid || !rowRef) return;
+        const res = await withCollectionLock(cid, async () => {
+          const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
+          if (!existing) return null;
+          const rows = normalizeCollectionRows(existing.rows);
+          let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+          if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+          if (idx < 0 || !rows[idx] || (rows[idx].status ?? "").trim() !== from) return null;
+          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, `factory-${to}`);
+          const next = rows.map((r, j) => (j === idx ? { ...r, status: to } : r));
+          await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
+          return { title: rows[idx].name ?? "" };
+        });
+        if (res) await log("Collection", String(cid), res.title || "Collection row");
+      }
+    } catch (e) {
+      console.warn("[factory stage done] skipped:", e);
+    }
+  };
+
   if (intent === "factory_cut_assign_all") {
     // Give the whole order (every size's remaining pieces) to one master.
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
@@ -4655,6 +4789,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     map[orderKey] = byOrder;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     if (Object.values(sizes).some((v) => Math.floor(Number(v)) > 0)) await factoryMarkStage(orderKey, stage, currentUser.name);
+    await factorySyncStageDone(orderKey, stage, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -4694,6 +4829,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     if (intent === "factory_cut_assign") await factoryMarkStage(orderKey, stage, currentUser.name);
     if (intent === "factory_cut_remove" && !map[orderKey]) await factoryUndoStage(orderKey, stage);
+    else await factorySyncStageDone(orderKey, stage, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -4710,6 +4846,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const at = new Date().toISOString();
     map[orderKey] = Object.fromEntries(Object.entries(bySize).map(([sz, list]) => [sz, list.map((e) => (e.returnedAt ? e : { ...e, returnedAt: at, returnedBy: currentUser.name }))]));
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
+    await factorySyncStageDone(orderKey, stage, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -38684,6 +38821,27 @@ function FactoryMistakeBox({ stage, order, size, history, mistakes }: {
   );
 }
 
+// "All <stage> done": the popup lifts, swings left and flies into the next
+// stage's tab (~0.7s); that tab then blinks once.
+function factoryFlyToTab(card: HTMLElement | null, backdrop: HTMLElement | null, tabId: string, done: () => void) {
+  const target = typeof document !== "undefined" ? (document.querySelector(`[data-fo-tab="${tabId}"]`) as HTMLElement | null) : null;
+  const blink = () => document.dispatchEvent(new CustomEvent("fo-tab-blink", { detail: { tab: tabId } }));
+  if (!card || !target || typeof card.animate !== "function" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) { done(); blink(); return; }
+  const a = card.getBoundingClientRect();
+  const b = target.getBoundingClientRect();
+  const dx = b.left + b.width / 2 - (a.left + a.width / 2);
+  const dy = b.top + b.height / 2 - (a.top + a.height / 2);
+  const scale = Math.max(0.03, Math.min(0.12, b.width / a.width));
+  const anim = card.animate([
+    { transform: "translate(0,0) rotate(0) scale(1)", opacity: 1 },
+    { transform: "translate(-60px,-50px) rotate(-6deg) scale(0.9)", opacity: 1, offset: 0.25 },
+    { transform: `translate(${dx * 0.45 - 140}px,${dy * 0.45}px) rotate(-18deg) scale(0.45)`, opacity: 0.95, offset: 0.6 },
+    { transform: `translate(${dx}px,${dy}px) rotate(-28deg) scale(${scale})`, opacity: 0.4 },
+  ], { duration: 700, easing: "cubic-bezier(.45,0,.3,1)", fill: "forwards" });
+  backdrop?.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 700, easing: "ease-in", fill: "forwards" });
+  anim.onfinish = () => { done(); blink(); };
+}
+
 function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries, staff, history, mistakes = [], qtyChanges, stageMap, onClose }: {
   // The whole stage's hand-overs (every order): "N in hand" next to each name.
   stageMap?: FactoryCutMap;
@@ -38804,6 +38962,23 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const prevDone = stage === "cutting" ? "Ordered" : FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].done;
   const allGiven = factorySortSizes(Object.fromEntries(Object.keys(allEntries).map((k) => [k, 1]))).flatMap((sz) => (allEntries[sz] ?? []).map((e) => ({ ...e, sz })));
   const openGiven = allGiven.filter((e) => !e.returnedAt);
+  // When this tap finishes the whole stage (every piece given and back), the
+  // popup flies into the next tab.
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
+  const nextTab = stage === "packing" ? "ready" : FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) + 1];
+  const flyAfterSave = useRef(false);
+  const markDone = (payload: Record<string, string>, finishesStage: boolean) => {
+    flyAfterSave.current = finishesStage;
+    submitPortalCell(fetcher, payload);
+  };
+  useEffect(() => {
+    if (fetcher.state !== "idle" || !flyAfterSave.current) return;
+    flyAfterSave.current = false;
+    if (fetcher.data?.ok) factoryFlyToTab(cardRef.current, backdropRef.current, nextTab, onClose);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fetcher.state, fetcher.data]);
+  const stageFullyGiven = totals.left === 0;
   // How many open (not yet Done) hand-overs each person has at this stage, all orders.
   const inHand: Record<number, number> = {};
   for (const bySz of Object.values(stageMap ?? {})) for (const list of Object.values(bySz)) for (const e of list) if (!e.returnedAt && e.staffId) inHand[e.staffId] = (inHand[e.staffId] ?? 0) + 1;
@@ -38811,8 +38986,9 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const openBig = (url: string, alt: string) => document.dispatchEvent(new CustomEvent("show-image-lightbox", { detail: { url, alt } }));
   const btnLight: React.CSSProperties = { minHeight: 40, padding: "0 14px", borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", fontSize: 14, fontWeight: 700, cursor: "pointer", color: "#111827" };
   return createPortal(
-    <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.55)", zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={onClose}>
-      <div style={{ background: "#fff", borderRadius: 14, width: 1240, maxWidth: "96vw", maxHeight: "94vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
+    <div style={{ position: "fixed", inset: 0, zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={onClose}>
+      <div ref={backdropRef} style={{ position: "absolute", inset: 0, background: "rgba(15,23,42,0.55)", pointerEvents: "none" }} />
+      <div ref={cardRef} style={{ position: "relative", background: "#fff", borderRadius: 14, width: 1240, maxWidth: "96vw", maxHeight: "94vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)" }} onClick={(e) => e.stopPropagation()}>
         {/* Header: stage, product, collection / fabric. */}
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "22px 28px 6px" }}>
           <div>
@@ -39008,7 +39184,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id })}
+                          onClick={() => markDone({ intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id }, !done && stageFullyGiven && openGiven.length === 1)}
                           title={done ? `${doneLabel} ${new Date(e.returnedAt as string).toLocaleString()} by ${e.returnedBy ?? ""} — tap to undo` : `Tap when all ${e.qty} pcs are back`}
                           style={{ width: "100%", minHeight: 150, borderRadius: 14, border: `2px solid ${done ? "#86efac" : "#e5e7eb"}`, background: done ? "#f0fdf4" : "#fff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, cursor: "pointer", padding: "10px 6px" }}
                         >
@@ -39028,7 +39204,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                   <button
                     type="button"
                     disabled={busy || !openGiven.length}
-                    onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return_all", stage, orderKey: order.key })}
+                    onClick={() => markDone({ intent: "factory_cut_return_all", stage, orderKey: order.key }, stageFullyGiven)}
                     style={{ width: "100%", minHeight: 150, borderRadius: 14, border: `2px solid ${openGiven.length ? "#0f766e" : "#86efac"}`, background: openGiven.length ? "#0f766e" : "#f0fdf4", color: openGiven.length ? "#fff" : "#166534", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, cursor: openGiven.length ? "pointer" : "default", padding: "10px 6px" }}
                   >
                     <span style={{ fontSize: 30, fontWeight: 800 }}>{openGiven.length ? openGiven.reduce((a, e) => a + e.qty, 0) : "✓"}</span>
@@ -39792,6 +39968,21 @@ function FactoryOperationsPanel({
   }, [threadParam, data]);
   // "N rows · X pcs" next to the page heading (Cutting, Stitching …).
   const [titleSlot, setTitleSlot] = useState<HTMLElement | null>(null);
+  // A popup that flew into a tab ("All Cutting Done" → Stitching) makes it blink.
+  const [blinkTab, setBlinkTab] = useState<string | null>(null);
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const on = (e: Event) => {
+      const tabId = (e as CustomEvent<{ tab?: string }>).detail?.tab;
+      if (!tabId) return;
+      setBlinkTab(null);
+      requestAnimationFrame(() => setBlinkTab(tabId));
+      if (t) clearTimeout(t);
+      t = setTimeout(() => setBlinkTab(null), 1000);
+    };
+    document.addEventListener("fo-tab-blink", on);
+    return () => { document.removeEventListener("fo-tab-blink", on); if (t) clearTimeout(t); };
+  }, []);
   useEffect(() => { setTitleSlot(document.getElementById("fo-title-count")); }, []);
   const titleCount = (() => {
     if (!data || tab === "staff") return null;
@@ -39808,6 +39999,7 @@ function FactoryOperationsPanel({
   return (
     <div style={fo.wrap}>
       {titleCountNode}
+      <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
       <div style={fo.tabBar} role="tablist">
         {FACTORY_TABS.map((t) => {
           const active = t.id === tab;
@@ -39815,7 +40007,7 @@ function FactoryOperationsPanel({
           if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
           else if (t.id === "ready") badge = readyFor("packing").length;
           return (
-            <button key={t.id} type="button" role="tab" aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "staff" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}) }}>
+            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "staff" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}), ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
               {t.label}{t.id === "staff" && data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{data.staff.staff.length}</span> : null}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
             </button>
           );
