@@ -4697,6 +4697,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_cut_return_all") {
+    // Factory Operations: "All <Stage> Done" — every open hand-over of this
+    // order at this stage (all sizes, everyone) is marked back at once.
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    if (!orderKey) return Response.json({ ok: false, error: "Missing order" }, { status: 400 });
+    const stage = factoryStageOf(form.get("stage"));
+    const map = await loadFactoryCutting(stage);
+    const bySize = map[orderKey];
+    if (!bySize) return jsonResponse({ ok: true });
+    const at = new Date().toISOString();
+    map[orderKey] = Object.fromEntries(Object.entries(bySize).map(([sz, list]) => [sz, list.map((e) => (e.returnedAt ? e : { ...e, returnedAt: at, returnedBy: currentUser.name }))]));
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
+    return jsonResponse({ ok: true });
+  }
+
   if (intent === "toggle_thread_resolved") {
     // Mark a whole thread "handled" (or un-handle it). Stored in one settings
     // map keyed by the thread string — no schema change, no per-thread rows.
@@ -38786,7 +38802,8 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const td: React.CSSProperties = { padding: "6px 6px", textAlign: "center", borderBottom: "1px solid #f1f5f9", fontSize: 15, fontWeight: 700 };
   const chip = (on: boolean): React.CSSProperties => ({ border: `1px solid ${on ? "#b45309" : "#cbd5e1"}`, background: on ? "#b45309" : "#fff", color: on ? "#fff" : "#374151", borderRadius: 999, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" });
   const prevDone = stage === "cutting" ? "Ordered" : FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].done;
-  const allGiven = Object.entries(allEntries).flatMap(([sz, list]) => list.map((e) => ({ ...e, sz })));
+  const allGiven = factorySortSizes(Object.fromEntries(Object.keys(allEntries).map((k) => [k, 1]))).flatMap((sz) => (allEntries[sz] ?? []).map((e) => ({ ...e, sz })));
+  const openGiven = allGiven.filter((e) => !e.returnedAt);
   // How many open (not yet Done) hand-overs each person has at this stage, all orders.
   const inHand: Record<number, number> = {};
   for (const bySz of Object.values(stageMap ?? {})) for (const list of Object.values(bySz)) for (const e of list) if (!e.returnedAt && e.staffId) inHand[e.staffId] = (inHand[e.staffId] ?? 0) + 1;
@@ -38977,25 +38994,48 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
             )) : null}
             {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{fetcher.data.error}</div> : null}
 
-            {/* Already given (every size), with Done / remove. */}
+            {/* Already given: one tile per hand-over (like the size cards).
+                Tap a tile = that batch is back (tap again to undo). The last
+                tile marks every open batch done at once. */}
             {allGiven.length > 0 && !editQty && (
-              <div style={{ borderTop: "1px solid #e5e7eb", paddingTop: 10 }}>
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#111827", marginBottom: 4 }}>Already given</div>
-                {allGiven.map((e) => (
-                  <div key={e.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "8px 0", borderTop: "1px solid #f1f5f9", fontSize: 14 }}>
-                    <span style={{ fontWeight: 700, flex: 1 }}>{e.name} <span style={{ color: "#6b7280", fontWeight: 500 }}>· {e.sz}</span></span>
-                    <span style={{ fontWeight: 800 }}>{e.qty} pcs</span>
-                    <span style={{ fontSize: 12, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id })}
-                      title={e.returnedAt ? `${doneLabel} ${new Date(e.returnedAt).toLocaleString()} by ${e.returnedBy ?? ""} — click to undo` : "All pieces of this batch came back"}
-                      style={{ minHeight: 36, padding: "0 12px", borderRadius: 8, border: `1px solid ${e.returnedAt ? "#86efac" : "#0d9488"}`, background: e.returnedAt ? "#dcfce7" : "#fff", color: e.returnedAt ? "#166534" : "#0f766e", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
-                    >{e.returnedAt ? `✓ ${doneLabel} ${new Date(e.returnedAt).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : doneLabel}</button>
-                    <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} aria-label="Remove this entry" title="Remove this entry" style={{ border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 18, width: 32, height: 32 }}>×</button>
-                  </div>
-                ))}
+              <div style={{ borderTop: "1px solid #e5e7eb", paddingTop: 12 }}>
+                <div style={{ fontSize: 15, fontWeight: 700, color: "#111827", marginBottom: 10 }}>Already given · tap when it comes back</div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 10 }}>
+                  {allGiven.map((e) => {
+                    const done = !!e.returnedAt;
+                    return (
+                      <div key={e.id} style={{ position: "relative" }}>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id })}
+                          title={done ? `${doneLabel} ${new Date(e.returnedAt as string).toLocaleString()} by ${e.returnedBy ?? ""} — tap to undo` : `Tap when all ${e.qty} pcs are back`}
+                          style={{ width: "100%", minHeight: 150, borderRadius: 14, border: `2px solid ${done ? "#86efac" : "#e5e7eb"}`, background: done ? "#f0fdf4" : "#fff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, cursor: "pointer", padding: "10px 6px" }}
+                        >
+                          <span style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{e.sz}</span>
+                          <span style={{ fontSize: 28, fontWeight: 800, color: done ? "#166534" : "#b45309" }}>{e.qty}</span>
+                          <span style={{ fontSize: 13, fontWeight: 700, color: "#0f766e", textAlign: "center", overflowWrap: "anywhere", lineHeight: 1.2 }}>{e.name}</span>
+                          <span style={{ fontSize: 11.5, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
+                          <span style={{ marginTop: 4, fontSize: 12.5, fontWeight: 800, color: done ? "#166534" : "#0f766e" }}>
+                            {done ? `✓ Done ${new Date(e.returnedAt as string).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : `Tap: ${doneLabel}`}
+                          </span>
+                        </button>
+                        <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} aria-label="Remove this entry" title="Remove this entry" style={{ position: "absolute", top: 4, right: 4, border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 18, width: 30, height: 30 }}>×</button>
+                      </div>
+                    );
+                  })}
+                  {/* All done at once. */}
+                  <button
+                    type="button"
+                    disabled={busy || !openGiven.length}
+                    onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_return_all", stage, orderKey: order.key })}
+                    style={{ width: "100%", minHeight: 150, borderRadius: 14, border: `2px solid ${openGiven.length ? "#0f766e" : "#86efac"}`, background: openGiven.length ? "#0f766e" : "#f0fdf4", color: openGiven.length ? "#fff" : "#166534", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 4, cursor: openGiven.length ? "pointer" : "default", padding: "10px 6px" }}
+                  >
+                    <span style={{ fontSize: 30, fontWeight: 800 }}>{openGiven.length ? openGiven.reduce((a, e) => a + e.qty, 0) : "✓"}</span>
+                    <span style={{ fontSize: 16, fontWeight: 800, textAlign: "center", lineHeight: 1.2 }}>{busy ? "Saving…" : openGiven.length ? `All ${doneLabel}` : `All ${doneLabel.toLowerCase().replace(/ done$/, "")} done`}</span>
+                    {openGiven.length ? <span style={{ fontSize: 12, opacity: 0.85 }}>{openGiven.length} {openGiven.length === 1 ? "batch" : "batches"}</span> : null}
+                  </button>
+                </div>
               </div>
             )}
 
