@@ -2016,6 +2016,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         return [] as PortalMessageItem[];
       })
     : [];
+  // The bell lists only the newest 25, so the badge needs the real total —
+  // otherwise someone with 200 unread sees "25" forever and every Done just
+  // pulls the next older one into the list ("they come back").
+  const messageUnreadTotal = currentUser
+    ? await prisma.portalMessage.count({ where: { userId: currentUser.id, readAt: null } }).catch(() => 0)
+    : 0;
   // The "All Notes" page (?page=notes): every note/message in the system, so a
   // user can filter to ones they wrote or ones that mention them.
   const allNotes = (page === "notes" && currentUser)
@@ -2319,6 +2325,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     currentUser,
     activeUsers,
     messages,
+    messageUnreadTotal,
     allNotes,
     messageOrderId,
     loginBlocked: !currentUser,
@@ -15514,6 +15521,7 @@ export default function PortalDashboard() {
     productionCuts,
     activeUsers,
     messages,
+    messageUnreadTotal,
     allNotes,
     messageOrderId,
     loginBlocked,
@@ -16529,7 +16537,7 @@ export default function PortalDashboard() {
                 title="Ask the AI assistant"
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
-              <MessagesMenu messages={messages} />
+              <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
               <ColourPrintsModal />
@@ -18263,13 +18271,18 @@ function formatFieldLabel(field: string): string {
   }
 }
 
-function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
+function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]; unreadTotal: number }) {
   const [open, setOpen] = useState(false);
   const fetcher = useFetcher();
+
   // Pressing Done hides the message straight away rather than waiting for the
   // server round-trip + loader revalidation to drop it from `messages`.
   const [dismissed, setDismissed] = useState<Set<number>>(new Set());
+  // A new loader result (fresh list + count from the server) starts fresh.
+  useEffect(() => { setDismissed(new Set()); }, [messages]);
   const visibleMessages = messages.filter((m) => !dismissed.has(m.id));
+  // Real unread count (the list only holds the newest 25).
+  const totalUnread = Math.max(visibleMessages.length, unreadTotal - dismissed.size);
   const markRead = (messageId: number) => {
     setDismissed((prev) => new Set(prev).add(messageId));
     fetcher.submit({ intent: "mark_message_read", messageId: String(messageId) }, { method: "post" });
@@ -18352,19 +18365,21 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
         onClick={() => setOpen((current) => !current)}
         // Bell no longer shakes/wiggles for unread messages (user found it
         // distracting) — the unread count badge + active styling are enough.
-        style={visibleMessages.length ? s.messagesButtonActive : s.messagesButton}
+        style={totalUnread ? s.messagesButtonActive : s.messagesButton}
         title="Messages"
-        aria-label={visibleMessages.length ? `${visibleMessages.length} unread messages` : "Messages"}
+        aria-label={totalUnread ? `${totalUnread} unread messages` : "Messages"}
       >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M4 5.75C4 4.78 4.78 4 5.75 4h12.5C19.22 4 20 4.78 20 5.75v8.5c0 .97-.78 1.75-1.75 1.75H9.4L5.2 19.15A.75.75 0 0 1 4 18.55V5.75Z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
           <path d="M7.5 8.5h9M7.5 12h6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
         </svg>
-        {visibleMessages.length > 0 && <span style={s.messageCount}>{visibleMessages.length}</span>}
+        {totalUnread > 0 && <span style={s.messageCount}>{totalUnread}</span>}
       </button>
       {open && popoverPos && typeof document !== "undefined" && createPortal(
         <div ref={popoverRef} style={{ ...s.messagesPopover, top: popoverPos.top, right: popoverPos.right }}>
-          <div style={s.messagesHeader}>Messages</div>
+          <div style={s.messagesHeader}>
+            Messages{totalUnread > visibleMessages.length ? ` · showing ${visibleMessages.length} of ${totalUnread}` : ""}
+          </div>
           {visibleMessages.length ? visibleMessages.map((message) => (
             <div key={message.id} style={s.messageItem}>
               <a
@@ -18420,19 +18435,21 @@ function noteFieldLabel(f: string): string {
     : "Notes";
 }
 function AllNotesPage({ notes, currentUserName }: { notes: AllNoteItem[]; currentUserName: string }) {
-  const [filter, setFilter] = useState<"all" | "mine" | "mentioning">("all");
+  const [filter, setFilter] = useState<"all" | "mine" | "mentioning" | "unread" | "read">("all");
   const [search, setSearch] = useState("");
   const me = currentUserName.trim().toLowerCase();
   const q = search.trim().toLowerCase();
   const counts = useMemo(() => {
-    let mine = 0, mentioning = 0;
+    let mine = 0, mentioning = 0, unread = 0, read = 0;
     for (const n of notes) {
       if ((n.fromName ?? "").trim().toLowerCase() === me) mine++;
       const forMe = (n.userName ?? "").trim().toLowerCase() === me;
       const inBody = !!me && (n.body ?? "").toLowerCase().includes(me);
       if (forMe || inBody) mentioning++;
+      // Read / unread is per person: only messages sent TO me count.
+      if (forMe) { if (n.readAt) read++; else unread++; }
     }
-    return { all: notes.length, mine, mentioning };
+    return { all: notes.length, mine, mentioning, unread, read };
   }, [notes, me]);
   const filtered = useMemo(() => notes.filter((n) => {
     if (filter === "mine" && (n.fromName ?? "").trim().toLowerCase() !== me) return false;
@@ -18441,13 +18458,17 @@ function AllNotesPage({ notes, currentUserName }: { notes: AllNoteItem[]; curren
       const inBody = !!me && (n.body ?? "").toLowerCase().includes(me);
       if (!forMe && !inBody) return false;
     }
+    if (filter === "unread" || filter === "read") {
+      if ((n.userName ?? "").trim().toLowerCase() !== me) return false;
+      if (filter === "unread" ? !!n.readAt : !n.readAt) return false;
+    }
     if (q) {
       const hay = `${n.body} ${n.fromName ?? ""} ${n.userName ?? ""} ${n.productTitle ?? ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   }), [notes, filter, me, q]);
-  const chip = (key: "all" | "mine" | "mentioning", label: string, n: number) => (
+  const chip = (key: "all" | "mine" | "mentioning" | "unread" | "read", label: string, n: number) => (
     <button type="button" onClick={() => setFilter(key)} style={{ background: filter === key ? "#0d9488" : "#fff", color: filter === key ? "#fff" : "#374151", border: "1px solid " + (filter === key ? "#0d9488" : "#d1d5db"), borderRadius: 999, padding: "7px 16px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{label} ({n})</button>
   );
   return (
@@ -18456,6 +18477,8 @@ function AllNotesPage({ notes, currentUserName }: { notes: AllNoteItem[]; curren
         {chip("all", "All notes", counts.all)}
         {chip("mentioning", "Mentioning me", counts.mentioning)}
         {chip("mine", "Written by me", counts.mine)}
+        {chip("unread", "Unread", counts.unread)}
+        {chip("read", "Read", counts.read)}
         <input
           type="search"
           value={search}
@@ -18478,6 +18501,9 @@ function AllNotesPage({ notes, currentUserName }: { notes: AllNoteItem[]; curren
                     <strong style={{ color: "#111827" }}>{n.fromName || "Someone"}</strong>
                     {n.userName ? <> → <strong style={{ color: "#0f766e" }}>{n.userName}</strong></> : null}
                     <span style={{ color: "#9ca3af" }}> · {noteFieldLabel(n.field)}</span>
+                    {forMe ? (n.readAt
+                      ? <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 800, color: "#6b7280", background: "#f3f4f6", borderRadius: 999, padding: "2px 8px" }}>✓ Read</span>
+                      : <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 800, color: "#b91c1c", background: "#fee2e2", borderRadius: 999, padding: "2px 8px" }}>Unread</span>) : null}
                   </div>
                   <div style={{ fontSize: 11.5, color: "#9ca3af", whiteSpace: "nowrap" }}>{when}</div>
                 </div>
