@@ -1483,6 +1483,38 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (e) {
     console.warn("[factory status reconcile backfill] skipped:", e);
   }
+  // One-time (Koku asked, 8 Dec 2026): wipe the FO test records of his test
+  // product Mabel Dress Neela (restock order #2367) at every stage and put
+  // it back to On Order, so it starts clean.
+  try {
+    const CLEAR_FLAG = "factory-clear-test-2367-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: CLEAR_FLAG }, select: { key: true } });
+    if (!done) {
+      const key = "r:2367";
+      for (const st of FACTORY_STAGES) {
+        const map = await loadFactoryCutting(st);
+        if (!map[key]) continue;
+        delete map[key];
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: map }, update: { value: map } });
+      }
+      const auto = await loadFactoryJson<Record<string, unknown>>(FACTORY_AUTO_STATUS_KEY, {});
+      if (auto && typeof auto === "object" && !Array.isArray(auto) && key in auto) {
+        const m = { ...auto };
+        delete m[key];
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_AUTO_STATUS_KEY }, create: { key: FACTORY_AUTO_STATUS_KEY, value: m as object }, update: { value: m as object } });
+      }
+      const order = await prisma.supplierOrder.findUnique({ where: { id: 2367 }, select: { status: true, supplierStatus: true } });
+      if (order && order.status === "open" && order.supplierStatus !== "on_order" && factoryStatusRank(order.supplierStatus ?? "") !== null) {
+        await prisma.supplierOrder.update({ where: { id: 2367 }, data: { supplierStatus: "on_order" } });
+        await reconcileOrderFabricConsumption(2367);
+        await reconcileProductionCutRecord(2367, "Factory Operations", { allowCreate: false });
+        await prisma.activityLog.create({ data: { userName: "Factory Operations", action: "Updated", entity: "Restock Order", entityId: "2367", entityName: "Mabel Dress Neela", field: "Status (test records cleared in Factory Operations)", toValue: "on_order" } }).catch(() => {});
+      }
+      await prisma.portalSetting.upsert({ where: { key: CLEAR_FLAG }, create: { key: CLEAR_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[clear test 2367] skipped:", e);
+  }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
   const productInfo = normalizeProductInfo(await productInfoValuePromise);
