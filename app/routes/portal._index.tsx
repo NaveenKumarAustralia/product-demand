@@ -7919,7 +7919,15 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // __shopifyEditedFields) with targeted mutations — never productSet, which
     // would replace variants/options and overwrite anything changed in Shopify.
     const editedSet = new Set((row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
-    const imagesEdited = editedSet.has("modelPicture");
+    let imagesEdited = editedSet.has("modelPicture");
+    // Pictures pending in the row but already replaced in Shopify (dead links)?
+    // Don't push them — keep Shopify's current pictures and push the rest.
+    let picturesRefreshed = false;
+    if (imagesEdited && await rowHasDeadShopifyPictures(parseMultiImageValue(row.modelPicture ?? ""))) {
+      imagesEdited = false;
+      picturesRefreshed = true;
+      editedSet.delete("modelPicture");
+    }
     const res = await updateLinkedShopifyProduct(session.shop, session.accessToken, linkedId, row, editedSet, {
       inrPerAud,
       thbPerAud,
@@ -7993,7 +8001,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (imagesEdited && !freshPics) delete afterPatch.modelPicture;
     rows[idx] = { ...row, ...afterPatch, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
-    return jsonResponse({ ok: true, row: afterPatch, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut }] });
+    return jsonResponse({ ok: true, row: afterPatch, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut, picturesRefreshed }] });
   }
 
   if (intent === "match_shopify_and_lock") {
@@ -8108,6 +8116,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Preserve the user's in-progress edits: pull from Shopify ONLY for fields the
     // user did NOT edit while locked; leave edited fields as they are in the row.
     const editedSet = new Set((row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+    // A pending picture edit whose pictures were since replaced in Shopify
+    // (dead links) is out of date — take Shopify's current pictures instead.
+    if (editedSet.has("modelPicture") && shopifyValues.modelPicture && await rowHasDeadShopifyPictures(parseMultiImageValue(row.modelPicture ?? ""))) editedSet.delete("modelPicture");
     const pulled: Record<string, string> = {};
     for (const [key, value] of Object.entries(shopifyValues)) {
       if (!editedSet.has(key)) pulled[key] = value;
@@ -14635,6 +14646,22 @@ function isVideoEntry(entry: CollectionImageEntry, mime?: string): boolean {
 // data URLs) go through a staged upload; public http(s) URLs are downloaded and
 // re-staged. Images are re-encoded; videos are staged as-is as VIDEO media.
 // Best-effort: returns a list of error strings (the product already exists).
+// True when any of a row's pictures is a Shopify CDN file that no longer
+// exists (Shopify re-hosts pictures under new names when they change, and
+// deletes the old files). Such a row must take Shopify's current pictures
+// instead of pushing its own — pushing would wipe the real ones.
+async function rowHasDeadShopifyPictures(images: CollectionImageEntry[]): Promise<boolean> {
+  const urls = images.filter((e) => !e.key && /^https?:\/\/cdn\.shopify\.com\//i.test(e.thumb || "")).map((e) => e.thumb as string);
+  if (!urls.length) return false;
+  const checks = await Promise.all(urls.slice(0, 30).map(async (u) => {
+    try {
+      const r = await fetch(u, { method: "HEAD", signal: AbortSignal.timeout(6000) });
+      return r.status === 404 || r.status === 410;
+    } catch { return false; }
+  }));
+  return checks.some(Boolean);
+}
+
 async function pushRowImagesToShopify(shop: string, accessToken: string, productId: string, images: CollectionImageEntry[], opts: { replaceExisting?: boolean } = {}): Promise<string[]> {
   const errors: string[] = [];
   if (!images.length) return errors;
@@ -24030,6 +24057,7 @@ function CollectionSpreadsheetPage({
         setRows((prev) => { const next = [...prev]; for (const r of data.results) { if (r?.ok && next[r.index]) next[r.index] = { ...next[r.index], ...(data.row && typeof data.row === "object" ? data.row : {}), [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" }; } return next; });
         const r0 = data.results[0];
         if ((r0?.imageErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, but some images failed: ${r0.imageErrors.join(" | ")}`, tone: "err" });
+        else if (r0?.picturesRefreshed) setPushStatus({ msg: `Row ${idx + 1}: pushed. Its pictures had already been changed in Shopify, so Shopify's current pictures were kept and loaded here.`, tone: "ok" });
         else if ((r0?.categoryErrors ?? []).length) setPushStatus({ msg: `Row ${idx + 1}: pushed, with warnings: ${r0.categoryErrors.join("; ")}`, tone: "err" });
         else setPushStatus({ msg: `Row ${idx + 1}: pushed to Shopify and locked.`, tone: "ok" });
       } else {
@@ -28279,6 +28307,13 @@ function RowImagePreview({ images, onAllFailed }: { images: CollectionImageEntry
   const entry = idx < images.length ? images[idx] : null;
   const markBad = () => setBadIdx((prev) => { const n = new Set(prev); n.add(idx); return n; });
   const allFailed = !entry && images.length > 0 && badIdx.size > 0;
+  // An image that failed BEFORE the page became interactive never fires
+  // onError (shows a "?"), so check it once after mount.
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  useEffect(() => {
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth === 0) markBad();
+  }); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (allFailed) onAllFailed?.(); }, [allFailed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!entry) {
@@ -28304,7 +28339,7 @@ function RowImagePreview({ images, onAllFailed }: { images: CollectionImageEntry
       </div>
     );
   }
-  return <img src={entryDisplaySrc(entry)} alt="" loading="lazy" decoding="async" onError={markBad} style={{ width: "100%", height: "100%", objectFit: "contain", display: "block", background: "#f9fafb" }} />;
+  return <img ref={imgRef} src={entryDisplaySrc(entry)} alt="" loading="lazy" decoding="async" onError={markBad} style={{ width: "100%", height: "100%", objectFit: "contain", display: "block", background: "#f9fafb" }} />;
 }
 
 // A single image in the manager modal. Prefers the full-quality by-key stream,
