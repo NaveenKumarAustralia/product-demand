@@ -70,6 +70,9 @@ export default function App() {
         />
         <Meta />
         <Links />
+        {/* App-wide: no up/down arrows (spinners) on number boxes — Koku
+            doesn't want them anywhere. Typing a number still works. */}
+        <style>{"input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;appearance:none;margin:0}input[type=number]{-moz-appearance:textfield;appearance:textfield}"}</style>
       </head>
       <body>
         <Outlet />
