@@ -6384,14 +6384,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       try {
         const rows = JSON.parse(String(form.get("rows")));
         if (Array.isArray(rows)) {
-          // Ensure every row has a stable __rowKey so mention links
-          // survive reorders. UUIDs are generated server-side here so
-          // older clients without crypto.randomUUID still get keyed.
-          incomingRows = rows.map((r) => {
-            const row = (r && typeof r === "object" ? r : {}) as Record<string, string>;
-            if (!row.__rowKey) row.__rowKey = randomUUID();
-            return row;
-          });
+          // Rows without a __rowKey get one inside the collection lock below,
+          // where the stored rows are known (so the key stays the same on the
+          // next autosave instead of a new one each time).
+          incomingRows = rows.map((r) => (r && typeof r === "object" ? r : {}) as Record<string, string>);
           data.rows = incomingRows;
         }
       } catch { /* keep existing */ }
@@ -6420,6 +6416,20 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const merged = await withCollectionLock(id, async () => {
         const existing = await prisma.collection.findUnique({ where: { id }, select: { rows: true, updatedAt: true } });
         const storedRows = normalizeCollectionRows(existing?.rows);
+        // A keyless row (browser hasn't got its key yet) re-sent on every
+        // autosave used to get a NEW key each time, so it looked like a new row
+        // and its @mention went out again on every save (4 Nov: one tag sent
+        // Girish ~350 copies). Give it the key the server gave the row in the
+        // same place last time, so one tag = one message.
+        {
+          const used = new Set(incoming.map((r) => String(r.__rowKey ?? "")).filter(Boolean));
+          incoming.forEach((row, i) => {
+            if (row.__rowKey) return;
+            const storedKey = String(storedRows[i]?.__rowKey ?? "");
+            if (storedKey && !used.has(storedKey)) { row.__rowKey = storedKey; used.add(storedKey); }
+            else row.__rowKey = randomUUID();
+          });
+        }
         const storedVersion = existing?.updatedAt ?? null;
         const baseRaw = String(form.get("baseUpdatedAt") ?? "").trim();
         const baseDate = baseRaw ? new Date(baseRaw) : null;
