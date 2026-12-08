@@ -270,6 +270,101 @@ async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<Fact
   const v = row?.value;
   return v && typeof v === "object" && !Array.isArray(v) ? (v as FactoryCutMap) : {};
 }
+
+// ─── FO status from the hand-over records ───────────────────────────────────
+// The order's status follows where its pieces really are: the furthest stage
+// that has hand-overs (and whose previous stage has pieces back). All pieces
+// of that stage given AND back → "<Stage> Done" (packing → Ready), otherwise
+// "On <Stage>". Only orders already in the factory flow (On Order … Done) are
+// touched — never In Shipment / Arrived etc., and never an order with no FO
+// hand-overs at all.
+async function factoryOrderedBySize(orderKey: string): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  if (orderKey.startsWith("r:")) {
+    const order = await prisma.supplierOrder.findUnique({ where: { id: Number(orderKey.slice(2)) || 0 }, select: { lines: { select: { variantTitle: true, qtyOrdered: true } } } }).catch(() => null);
+    for (const l of order?.lines ?? []) {
+      const sz = factoryNormalizeSize(l.variantTitle ?? "");
+      const q = Number(l.qtyOrdered) || 0;
+      if (sz && q > 0) out[sz] = (out[sz] ?? 0) + q;
+    }
+  } else if (orderKey.startsWith("c:")) {
+    const [, cidRaw, ...rest] = orderKey.split(":");
+    const rowRef = rest.join(":");
+    const col = await prisma.collection.findUnique({ where: { id: Number(cidRaw) || 0 }, select: { rows: true } }).catch(() => null);
+    const rows = normalizeCollectionRows(col?.rows);
+    let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+    if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+    const row = idx >= 0 ? rows[idx] : null;
+    if (row) for (const [c, label] of FACTORY_COLLECTION_SIZE_COLS) {
+      const q = parseFloat(String(row[c] ?? "").replace(/[, ]/g, ""));
+      if (Number.isFinite(q) && q > 0) out[factoryNormalizeSize(label)] = (out[factoryNormalizeSize(label)] ?? 0) + q;
+    }
+  }
+  return out;
+}
+async function factoryReconcileStatus(orderKey: string, userName: string, mapsIn?: Record<FactoryStage, FactoryCutMap>): Promise<void> {
+  try {
+    const maps = mapsIn ?? (Object.fromEntries(await Promise.all(FACTORY_STAGES.map(async (st) => [st, await loadFactoryCutting(st)] as const))) as Record<FactoryStage, FactoryCutMap>);
+    const entriesAt = (st: FactoryStage) => Object.values(maps[st][orderKey] ?? {}).flat();
+    const backBySize = (st: FactoryStage) => {
+      const out: Record<string, number> = {};
+      for (const [sz, list] of Object.entries(maps[st][orderKey] ?? {})) {
+        const n = list.filter((e) => e.returnedAt).reduce((a, e) => a + e.qty, 0);
+        if (n > 0) out[sz] = n;
+      }
+      return out;
+    };
+    let at = -1;
+    for (let i = 0; i < FACTORY_STAGES.length; i++) {
+      if (!entriesAt(FACTORY_STAGES[i]).length) break;
+      if (i > 0 && !Object.keys(backBySize(FACTORY_STAGES[i - 1])).length) break;
+      at = i;
+    }
+    if (at < 0) return;
+    const stage = FACTORY_STAGES[at];
+    const cap = at === 0 ? await factoryOrderedBySize(orderKey) : backBySize(FACTORY_STAGES[at - 1]);
+    const bySize = maps[stage][orderKey] ?? {};
+    const capSizes = Object.entries(cap).filter(([, n]) => n > 0);
+    const complete = capSizes.length > 0 && entriesAt(stage).every((e) => e.returnedAt)
+      && capSizes.every(([sz, n]) => (bySize[sz] ?? []).reduce((a, e) => a + e.qty, 0) >= n);
+    const target = complete ? factoryDoneStatus(stage) : `on_${stage}`;
+    const inFlow = (cur: string, blankOk: boolean) => factoryStatusRank(cur, blankOk) !== null || cur === "ready";
+    const field = `Status (${FACTORY_STAGE_META[stage].label.toLowerCase()} ${complete ? "all done" : "in progress"} in Factory Operations)`;
+    if (orderKey.startsWith("r:")) {
+      const orderId = Number(orderKey.slice(2));
+      if (!orderId) return;
+      const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true, productTitle: true } });
+      const cur = order?.supplierStatus ?? "on_order";
+      if (!order || order.status !== "open" || cur === target || !inFlow(cur, false)) return;
+      await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
+      await reconcileOrderFabricConsumption(orderId);
+      await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+      await prisma.activityLog.create({ data: { userName, action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field, toValue: target } }).catch(() => {});
+    } else if (orderKey.startsWith("c:")) {
+      const [, cidRaw, ...rest] = orderKey.split(":");
+      const cid = Number(cidRaw);
+      const rowRef = rest.join(":");
+      if (!cid || !rowRef) return;
+      const res = await withCollectionLock(cid, async () => {
+        const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
+        if (!existing) return null;
+        const rows = normalizeCollectionRows(existing.rows);
+        let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+        if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+        if (idx < 0 || !rows[idx]) return null;
+        const cur = (rows[idx].status ?? "").trim();
+        if (cur === target || !inFlow(cur, true)) return null;
+        await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, `factory-${target}`);
+        const next = rows.map((r, j) => (j === idx ? { ...r, status: target } : r));
+        await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
+        return { title: rows[idx].name ?? "" };
+      });
+      if (res) await prisma.activityLog.create({ data: { userName, action: "Updated", entity: "Collection", entityId: String(cid), entityName: res.title || "Collection row", field, toValue: target } }).catch(() => {});
+    }
+  } catch (e) {
+    console.warn("[factory status reconcile] skipped:", e);
+  }
+}
 // Mistakes caught inside the factory (Cutting → Packing): who is responsible,
 // how many pieces, what kind. Kept separately so they survive the order moving on.
 type FactoryMistake = {
@@ -1371,6 +1466,22 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   } catch (e) {
     console.warn("[stage done chips] skipped:", e);
+  }
+  // One-time: put every order that already has FO hand-overs on the status
+  // its pieces say (e.g. cutting all back before "Cutting Done" existed →
+  // Cutting Done; a later stage un-done → back to the stage it is really at).
+  try {
+    const FIX_FLAG = "factory-status-reconcile-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: FIX_FLAG }, select: { key: true } });
+    if (!done) {
+      const maps = Object.fromEntries(await Promise.all(FACTORY_STAGES.map(async (st) => [st, await loadFactoryCutting(st)] as const))) as Record<FactoryStage, FactoryCutMap>;
+      const keys = new Set<string>();
+      for (const st of FACTORY_STAGES) for (const k of Object.keys(maps[st])) keys.add(k);
+      for (const k of keys) await factoryReconcileStatus(k, "Factory Operations", maps);
+      await prisma.portalSetting.upsert({ where: { key: FIX_FLAG }, create: { key: FIX_FLAG, value: { at: new Date().toISOString(), orders: keys.size } }, update: { value: { at: new Date().toISOString(), orders: keys.size } } });
+    }
+  } catch (e) {
+    console.warn("[factory status reconcile backfill] skipped:", e);
   }
   const universalSettings = normalizeUniversalSettings(universalSettingsSetting?.value);
   let fabricSettings = normalizeFabricSettings(fabricSettingsSetting?.value);
@@ -4565,6 +4676,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       ...done.map((d) => ({ id: `q_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, size: d.size, from: d.from, to: d.to, reason, by: currentUser.name, at })),
     ].slice(-80);
     await prisma.portalSetting.upsert({ where: { key: FACTORY_QTY_CHANGES_KEY }, create: { key: FACTORY_QTY_CHANGES_KEY, value: map as unknown as object }, update: { value: map as unknown as object } });
+    await factoryReconcileStatus(orderKey, currentUser.name);
     return jsonResponse({ ok: true, changed: done });
   }
 
@@ -4682,92 +4794,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
   };
 
-  // "<Stage> Done" status: when every piece of the order at this stage has
-  // been given out AND has come back, On Cutting → Cutting Done (On Packing →
-  // Ready). If that stops being true (a tile un-ticked, more given, order
-  // quantity raised) it goes back to On <Stage>. Only touches orders whose
-  // status is exactly one of those two.
-  const factoryStageCapacity = async (orderKey: string, stage: FactoryStage): Promise<Record<string, number>> => {
-    const i = FACTORY_STAGES.indexOf(stage);
-    const out: Record<string, number> = {};
-    if (i > 0) {
-      const prev = (await loadFactoryCutting(FACTORY_STAGES[i - 1]))[orderKey] ?? {};
-      for (const [sz, list] of Object.entries(prev)) {
-        const n = list.filter((e) => e.returnedAt).reduce((a, e) => a + e.qty, 0);
-        if (n > 0) out[sz] = n;
-      }
-      return out;
-    }
-    if (orderKey.startsWith("r:")) {
-      const order = await prisma.supplierOrder.findUnique({ where: { id: Number(orderKey.slice(2)) || 0 }, select: { lines: { select: { variantTitle: true, qtyOrdered: true } } } }).catch(() => null);
-      for (const l of order?.lines ?? []) {
-        const sz = factoryNormalizeSize(l.variantTitle ?? "");
-        const q = Number(l.qtyOrdered) || 0;
-        if (sz && q > 0) out[sz] = (out[sz] ?? 0) + q;
-      }
-    } else if (orderKey.startsWith("c:")) {
-      const [, cidRaw, ...rest] = orderKey.split(":");
-      const rowRef = rest.join(":");
-      const col = await prisma.collection.findUnique({ where: { id: Number(cidRaw) || 0 }, select: { rows: true } }).catch(() => null);
-      const rows = normalizeCollectionRows(col?.rows);
-      let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
-      if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
-      const row = idx >= 0 ? rows[idx] : null;
-      if (row) for (const [c, label] of FACTORY_COLLECTION_SIZE_COLS) {
-        const q = parseFloat(String(row[c] ?? "").replace(/[, ]/g, ""));
-        if (Number.isFinite(q) && q > 0) out[factoryNormalizeSize(label)] = (out[factoryNormalizeSize(label)] ?? 0) + q;
-      }
-    }
-    return out;
-  };
-  const factorySyncStageDone = async (orderKey: string, stage: FactoryStage, userName: string) => {
-    try {
-      const bySize = (await loadFactoryCutting(stage))[orderKey] ?? {};
-      const cap = await factoryStageCapacity(orderKey, stage);
-      const entries = Object.values(bySize).flat();
-      const capSizes = Object.entries(cap).filter(([, n]) => n > 0);
-      const complete = entries.length > 0 && capSizes.length > 0 && entries.every((e) => e.returnedAt)
-        && capSizes.every(([sz, n]) => (bySize[sz] ?? []).reduce((a, e) => a + e.qty, 0) >= n);
-      const onSt = `on_${stage}`;
-      const doneSt = factoryDoneStatus(stage);
-      const [from, to] = complete ? [onSt, doneSt] : [doneSt, onSt];
-      const label = FACTORY_STAGE_META[stage].label.toLowerCase();
-      const log = async (entity: string, entityId: string, entityName: string) => {
-        await prisma.activityLog.create({ data: { userName, action: "Updated", entity, entityId, entityName, field: `Status (${label} ${complete ? "all done" : "not all done"} in Factory Operations)`, toValue: to } }).catch(() => {});
-      };
-      if (orderKey.startsWith("r:")) {
-        const orderId = Number(orderKey.slice(2));
-        if (!orderId) return;
-        const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true, productTitle: true } });
-        if (!order || order.status !== "open" || (order.supplierStatus ?? "") !== from) return;
-        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: to } });
-        await reconcileOrderFabricConsumption(orderId);
-        await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
-        await log("Restock Order", String(orderId), order.productTitle ?? `Order #${orderId}`);
-      } else if (orderKey.startsWith("c:")) {
-        const [, cidRaw, ...rest] = orderKey.split(":");
-        const cid = Number(cidRaw);
-        const rowRef = rest.join(":");
-        if (!cid || !rowRef) return;
-        const res = await withCollectionLock(cid, async () => {
-          const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
-          if (!existing) return null;
-          const rows = normalizeCollectionRows(existing.rows);
-          let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
-          if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
-          if (idx < 0 || !rows[idx] || (rows[idx].status ?? "").trim() !== from) return null;
-          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, userName, `factory-${to}`);
-          const next = rows.map((r, j) => (j === idx ? { ...r, status: to } : r));
-          await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
-          return { title: rows[idx].name ?? "" };
-        });
-        if (res) await log("Collection", String(cid), res.title || "Collection row");
-      }
-    } catch (e) {
-      console.warn("[factory stage done] skipped:", e);
-    }
-  };
-
   if (intent === "factory_cut_assign_all") {
     // Give the whole order (every size's remaining pieces) to one master.
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
@@ -4789,7 +4815,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     map[orderKey] = byOrder;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     if (Object.values(sizes).some((v) => Math.floor(Number(v)) > 0)) await factoryMarkStage(orderKey, stage, currentUser.name);
-    await factorySyncStageDone(orderKey, stage, currentUser.name);
+    await factoryReconcileStatus(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -4829,7 +4855,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     if (intent === "factory_cut_assign") await factoryMarkStage(orderKey, stage, currentUser.name);
     if (intent === "factory_cut_remove" && !map[orderKey]) await factoryUndoStage(orderKey, stage);
-    else await factorySyncStageDone(orderKey, stage, currentUser.name);
+    await factoryReconcileStatus(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -4846,7 +4872,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const at = new Date().toISOString();
     map[orderKey] = Object.fromEntries(Object.entries(bySize).map(([sz, list]) => [sz, list.map((e) => (e.returnedAt ? e : { ...e, returnedAt: at, returnedBy: currentUser.name }))]));
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
-    await factorySyncStageDone(orderKey, stage, currentUser.name);
+    await factoryReconcileStatus(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
