@@ -39970,7 +39970,12 @@ function FactoryOperationsPanel({
     }
     return out;
   };
-  const readyFor = (st: FactoryStage) => (data?.orders ?? []).filter((o) => Object.keys(doneAt(st)(o)).length > 0);
+  // An order shows in the next tab only when EVERY stage up to this one has
+  // pieces back (so left-over test records at a later stage, after an earlier
+  // stage was undone, don't push it ahead — e.g. into Checking with no
+  // stitching done).
+  const readyFor = (st: FactoryStage) => (data?.orders ?? []).filter((o) =>
+    FACTORY_STAGES.slice(0, FACTORY_STAGES.indexOf(st) + 1).every((s2) => Object.keys(doneAt(s2)(o)).length > 0));
   // Stage → { orders it can work on, capacity per size }.
   const stageView = (st: FactoryStage): { orders: FactoryOpsOrder[]; capacity?: (o: FactoryOpsOrder) => Record<string, number> } => {
     const i = FACTORY_STAGES.indexOf(st);
