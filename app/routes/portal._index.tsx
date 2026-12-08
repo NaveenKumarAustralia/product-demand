@@ -2016,6 +2016,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         return [] as PortalMessageItem[];
       })
     : [];
+  // The bell lists only the newest 25, so the badge needs the real total —
+  // otherwise someone with 200 unread sees "25" forever and every Done just
+  // pulls the next older one into the list ("they come back").
+  const messageUnreadTotal = currentUser
+    ? await prisma.portalMessage.count({ where: { userId: currentUser.id, readAt: null } }).catch(() => 0)
+    : 0;
   // The "All Notes" page (?page=notes): every note/message in the system, so a
   // user can filter to ones they wrote or ones that mention them.
   const allNotes = (page === "notes" && currentUser)
@@ -2319,6 +2325,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     currentUser,
     activeUsers,
     messages,
+    messageUnreadTotal,
     allNotes,
     messageOrderId,
     loginBlocked: !currentUser,
@@ -4274,6 +4281,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
     }
     return null;
+  }
+
+  if (intent === "mark_all_messages_read") {
+    // Bell → "Mark all done": clears every unread message for this user only.
+    if (currentUser) {
+      await prisma.portalMessage.updateMany({
+        where: { userId: currentUser.id, readAt: null },
+        data: { readAt: new Date() },
+      });
+    }
+    return jsonResponse({ ok: true });
   }
 
   if (intent === "mark_thread_read") {
@@ -15514,6 +15532,7 @@ export default function PortalDashboard() {
     productionCuts,
     activeUsers,
     messages,
+    messageUnreadTotal,
     allNotes,
     messageOrderId,
     loginBlocked,
@@ -16529,7 +16548,7 @@ export default function PortalDashboard() {
                 title="Ask the AI assistant"
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
-              <MessagesMenu messages={messages} />
+              <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
               <ColourPrintsModal />
@@ -18263,13 +18282,25 @@ function formatFieldLabel(field: string): string {
   }
 }
 
-function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
+function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]; unreadTotal: number }) {
   const [open, setOpen] = useState(false);
   const fetcher = useFetcher();
+  const allFetcher = useFetcher();
+  const [confirmAll, setConfirmAll] = useState(false);
+  const [allCleared, setAllCleared] = useState(false);
   // Pressing Done hides the message straight away rather than waiting for the
   // server round-trip + loader revalidation to drop it from `messages`.
   const [dismissed, setDismissed] = useState<Set<number>>(new Set());
-  const visibleMessages = messages.filter((m) => !dismissed.has(m.id));
+  // A new loader result (e.g. after "Mark all done" or a new message) starts fresh.
+  useEffect(() => { setAllCleared(false); setDismissed(new Set()); }, [messages]);
+  const visibleMessages = allCleared ? [] : messages.filter((m) => !dismissed.has(m.id));
+  // Real unread count (the list only holds the newest 25).
+  const totalUnread = allCleared ? 0 : Math.max(visibleMessages.length, unreadTotal - dismissed.size);
+  const markAllRead = () => {
+    setAllCleared(true);
+    setConfirmAll(false);
+    allFetcher.submit({ intent: "mark_all_messages_read" }, { method: "post" });
+  };
   const markRead = (messageId: number) => {
     setDismissed((prev) => new Set(prev).add(messageId));
     fetcher.submit({ intent: "mark_message_read", messageId: String(messageId) }, { method: "post" });
@@ -18352,19 +18383,30 @@ function MessagesMenu({ messages }: { messages: PortalMessageItem[] }) {
         onClick={() => setOpen((current) => !current)}
         // Bell no longer shakes/wiggles for unread messages (user found it
         // distracting) — the unread count badge + active styling are enough.
-        style={visibleMessages.length ? s.messagesButtonActive : s.messagesButton}
+        style={totalUnread ? s.messagesButtonActive : s.messagesButton}
         title="Messages"
-        aria-label={visibleMessages.length ? `${visibleMessages.length} unread messages` : "Messages"}
+        aria-label={totalUnread ? `${totalUnread} unread messages` : "Messages"}
       >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M4 5.75C4 4.78 4.78 4 5.75 4h12.5C19.22 4 20 4.78 20 5.75v8.5c0 .97-.78 1.75-1.75 1.75H9.4L5.2 19.15A.75.75 0 0 1 4 18.55V5.75Z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
           <path d="M7.5 8.5h9M7.5 12h6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
         </svg>
-        {visibleMessages.length > 0 && <span style={s.messageCount}>{visibleMessages.length}</span>}
+        {totalUnread > 0 && <span style={s.messageCount}>{totalUnread}</span>}
       </button>
       {open && popoverPos && typeof document !== "undefined" && createPortal(
         <div ref={popoverRef} style={{ ...s.messagesPopover, top: popoverPos.top, right: popoverPos.right }}>
-          <div style={s.messagesHeader}>Messages</div>
+          <div style={{ ...s.messagesHeader, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span>Messages{totalUnread > visibleMessages.length ? ` · showing ${visibleMessages.length} of ${totalUnread}` : ""}</span>
+            {totalUnread > 0 && (confirmAll ? (
+              <span style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, fontWeight: 700 }}>
+                Clear all {totalUnread}?
+                <button type="button" onClick={markAllRead} style={{ border: "none", background: "#0f766e", color: "#fff", borderRadius: 6, padding: "4px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>Yes</button>
+                <button type="button" onClick={() => setConfirmAll(false)} style={{ border: "1px solid #d1d5db", background: "#fff", color: "#374151", borderRadius: 6, padding: "4px 10px", fontWeight: 700, fontSize: 12, cursor: "pointer" }}>No</button>
+              </span>
+            ) : (
+              <button type="button" onClick={() => setConfirmAll(true)} style={{ border: "1px solid #99f6e4", background: "#f0fdfa", color: "#0f766e", borderRadius: 6, padding: "4px 10px", fontWeight: 800, fontSize: 12, cursor: "pointer" }}>Mark all done</button>
+            ))}
+          </div>
           {visibleMessages.length ? visibleMessages.map((message) => (
             <div key={message.id} style={s.messageItem}>
               <a
