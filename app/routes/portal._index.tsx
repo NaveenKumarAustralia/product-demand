@@ -4922,6 +4922,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (map[threadKey]) { delete map[threadKey]; resolved = false; }
     else { map[threadKey] = { by: currentUser.name, at: new Date().toISOString() }; resolved = true; }
     await prisma.portalSetting.upsert({ where: { key: KEY }, create: { key: KEY, value: map }, update: { value: map } });
+    // Resolving a thread also clears it from everyone's notification bell
+    // (same as pressing "Done" on each of its messages).
+    if (resolved) {
+      const parts = threadKey.split(":");
+      if (parts.length >= 4) {
+        const [entityType, entityIdRaw, entityKey, ...fieldParts] = parts;
+        const orderId = Number(entityIdRaw);
+        const field = fieldParts.join(":");
+        if (entityType && field && Number.isFinite(orderId)) {
+          await prisma.portalMessage.updateMany({
+            where: { entityType, orderId, field, ...(entityKey ? { entityKey } : {}), readAt: null },
+            data: { readAt: new Date() },
+          }).catch((e) => console.warn("[thread resolve] mark read failed:", e));
+        }
+      }
+    }
     return jsonResponse({ ok: true, resolved, resolvedBy: currentUser.name });
   }
 
