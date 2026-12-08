@@ -6450,11 +6450,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         for (const row of merged.finalRows) {
           const key = String(row.__rowKey ?? "");
           if (!key) continue;
+          const isNewRow = !previousByKey.has(key);
           const prev = previousByKey.get(key) ?? {};
           for (const field of noteFields) {
             const before = (prev[field] ?? "").trim();
             const after = (row[field] ?? "").trim();
             if (before === after) continue;
+            // Guard: a row the browser hasn't got its key for yet is re-sent on
+            // every autosave and gets a NEW key each time, so it looks "new" and
+            // its note re-notifies everyone. (4 Nov: one note on Tiered Maxi
+            // Dress sent Girish ~350 copies.) If this exact note already went out
+            // on this sheet + field in the last 2 hours, don't send it again.
+            if (isNewRow && after) {
+              const dup = await prisma.portalMessage.findFirst({
+                where: { entityType: "collection_row", orderId: id, field, parentMessageId: null, body: after, createdAt: { gte: new Date(Date.now() - 2 * 60 * 60 * 1000) } },
+                select: { id: true },
+              }).catch(() => null);
+              if (dup) continue;
+            }
             await syncEntityNoteMessages({
               entityType: "collection_row",
               orderId: id,
