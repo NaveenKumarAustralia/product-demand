@@ -7975,9 +7975,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Persist the merged values so the portal row matches what's now in Shopify.
     // Then re-pull Shopify so the row mirrors exactly what Shopify now has
     // (keep the row's pictures if we just pushed them — media is still processing).
-    const after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    let after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    // After a picture push Shopify re-hosts every image under NEW file names
+    // and deletes the old ones, so the row's saved links go dead. Wait (up to
+    // ~16s) for Shopify to finish processing, then keep Shopify's new links.
+    let freshPics = false;
+    if (imagesEdited && !imgErrorsOut.length) {
+      const want = parseMultiImageValue(row.modelPicture ?? "").filter((e) => e.kind !== "video" && !entryIsVideo(e)).length;
+      for (let t = 0; t < 8; t++) {
+        const n = parseMultiImageValue(after?.modelPicture ?? "").length;
+        if (after?.modelPicture && n >= want) { freshPics = true; break; }
+        await new Promise((r) => setTimeout(r, 2000));
+        after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => after);
+      }
+    }
     const afterPatch: Record<string, string> = { ...(after ?? {}) };
-    if (imagesEdited) delete afterPatch.modelPicture;
+    if (imagesEdited && !freshPics) delete afterPatch.modelPicture;
     rows[idx] = { ...row, ...afterPatch, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
     return jsonResponse({ ok: true, row: afterPatch, results: [{ index: idx, ok: true, productId: res.productId, categoryAttempted: res.categoryAttempted, categoryWrote: res.categoryWrote, categoryErrors: res.categoryErrors, imageErrors: imgErrorsOut }] });
@@ -8019,6 +8032,41 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (changed) await prisma.collection.update({ where: { id: c.id }, data: { rows, updatedAt: new Date() } }).catch(() => {});
     }
     return jsonResponse({ ok: true, matched, failed, index: Number.isFinite(idx) ? idx : null, row: patchedRow });
+  }
+
+  if (intent === "refresh_collection_row_pictures") {
+    // Self-heal: every picture in a linked row failed to load (its Shopify
+    // files were replaced in Shopify, so the saved URLs are dead). Pull
+    // Shopify's CURRENT pictures into the row and drop the stale "pictures
+    // edited" flag, so a later push can never wipe the real Shopify media.
+    const id = Number(form.get("collectionId"));
+    const idx = Number(form.get("rowIndex"));
+    if (!id) return jsonResponse({ ok: false, error: "no_collection" });
+    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+    if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "no_session" });
+    const res = await withCollectionLock(id, async () => {
+      const collection = await prisma.collection.findUnique({ where: { id } }).catch(() => null);
+      if (!collection) return { ok: false as const, error: "not_found" };
+      const rows = normalizeCollectionRows(collection.rows);
+      if (!Number.isFinite(idx) || idx < 0 || idx >= rows.length) return { ok: false as const, error: "bad_index" };
+      const row = rows[idx];
+      const linkedId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/\D/g, "");
+      if (!linkedId) return { ok: false as const, error: "not_linked" };
+      // Only when the row's pictures are all Shopify CDN links (never touch
+      // portal uploads that haven't been pushed yet).
+      const cur = parseMultiImageValue(row.modelPicture ?? "");
+      if (!cur.length || cur.some((e) => e.key || !/^https?:\/\/cdn\.shopify\.com\//i.test(e.thumb || ""))) return { ok: false as const, error: "not_shopify_pictures" };
+      const pulled = await pullShopifyProductFields(session.shop, session.accessToken, linkedId).catch(() => null);
+      const pics = pulled?.modelPicture ?? "";
+      if (!pics || pics === (row.modelPicture ?? "")) return { ok: false as const, error: "nothing_newer" };
+      const edited = (row[COL_ROW_SHOPIFY_EDITED] ?? "").split(",").map((x) => x.trim()).filter((x) => x && x !== "modelPicture");
+      const patch: Record<string, string> = { modelPicture: pics, [COL_ROW_SHOPIFY_EDITED]: edited.join(","), [COL_ROW_SHOPIFY_DIRTY]: edited.length ? (row[COL_ROW_SHOPIFY_DIRTY] ?? "") : "" };
+      await backupCollectionRows(id, rows, collection.updatedAt ?? null, currentUser.name, "refresh-dead-pictures");
+      rows[idx] = { ...row, ...patch };
+      await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
+      return { ok: true as const, index: idx, fields: patch };
+    });
+    return jsonResponse(res);
   }
 
   if (intent === "unlock_collection_row_shopify") {
@@ -14618,6 +14666,13 @@ async function pushRowImagesToShopify(shop: string, accessToken: string, product
         if (r.ok) { bytes = Buffer.from(await r.arrayBuffer()); mime = (r.headers.get("content-type") || mime).split(";")[0].trim() || mime; }
       } catch { /* fall back below */ }
       if (!bytes) {
+        // A cdn.shopify.com file we can't download is GONE (replaced in
+        // Shopify since the row saved it). Pushing it would delete the
+        // product's real pictures and add nothing — stop the image push.
+        if (opts.replaceExisting && /(^|\.)cdn\.shopify\.com\//i.test(url.replace(/^https?:\/\//i, ""))) {
+          errors.push("Some of this row's pictures no longer exist in Shopify (they were replaced there), so pictures were NOT changed. Re-open the row to load Shopify's current pictures, then push again.");
+          return errors;
+        }
         media.push({ originalSource: url, mediaContentType: isVideoEntry(entry, mime) ? "VIDEO" : "IMAGE", ...(entry.alt ? { alt: entry.alt } : {}) });
         continue;
       }
@@ -23984,6 +24039,31 @@ function CollectionSpreadsheetPage({
   };
   // Unlock a linked row → pull Shopify's current values ONLY for fields you
   // haven't edited (your in-progress edits are kept), then resume portal control.
+  // A row's pictures all failed to load (dead Shopify CDN links) → pull the
+  // current pictures from Shopify once, quietly, and patch the row.
+  const deadPicsTried = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ collectionId?: number; rowIndex?: number }>).detail;
+      if (!d || d.collectionId !== listItem.id || typeof d.rowIndex !== "number") return;
+      const i = d.rowIndex;
+      if (deadPicsTried.current.has(i)) return;
+      if (!(rows[i]?.[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return;
+      deadPicsTried.current.add(i);
+      const fd = new FormData();
+      fd.set("intent", "refresh_collection_row_pictures");
+      fd.set("collectionId", String(listItem.id));
+      fd.set("rowIndex", String(i));
+      enqueueJob(`pics:${i}`, fd, (data) => {
+        if (!data?.ok || !data.fields) return;
+        setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...data.fields }; return next; });
+        setPushStatus({ msg: `Row ${i + 1}: pictures had changed in Shopify — loaded the current ones.`, tone: "ok" });
+      });
+    };
+    document.addEventListener("ke-row-pictures-dead", on);
+    return () => document.removeEventListener("ke-row-pictures-dead", on);
+  });
+
   const unlockRow = (idx: number, skipConfirm = false) => {
     if (!(rows[idx]?.[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return;
     if (!skipConfirm && !window.confirm("Unlock and pull the latest from Shopify?\n\nNothing is sent to Shopify by unlocking. Shopify's current name, price, SKU, barcode, description, tags, SEO, colour, category, images etc. are pulled in here (fields you've already edited are kept). \"Update in Shopify\" then sends ONLY the fields you change — nothing else in Shopify is touched.")) return;
@@ -25045,6 +25125,7 @@ function CollectionSpreadsheetPage({
                                 unlocking={unlockBusy}
                                 onLocked={() => setLockPromptIdx(rIdx)}
                                 onUnlock={() => unlockRow(rIdx, true)}
+                                onAllImagesFailed={linked ? () => document.dispatchEvent(new CustomEvent("ke-row-pictures-dead", { detail: { collectionId: listItem.id, rowIndex: rIdx } })) : undefined}
                               />
                             </Td>
                           );
@@ -26640,7 +26721,7 @@ function CollectionCellInner({
   // modelPicture is the multi-image product gallery (numbered, sortable,
   // uploaded to Shopify). Fabric + mani-pic columns are single images.
   if (columnId === "modelPicture") {
-    return <CollectionMultiImageCell value={value} onCommit={onCommit} productInfo={productInfo} collectionId={collectionId} rowName={rowName} onPickStyleName={(name) => updateCell(rowIndex, "name", name)} />;
+    return <CollectionMultiImageCell value={value} onCommit={onCommit} productInfo={productInfo} collectionId={collectionId} rowName={rowName} onPickStyleName={(name) => updateCell(rowIndex, "name", name)} onAllImagesFailed={collectionId ? () => document.dispatchEvent(new CustomEvent("ke-row-pictures-dead", { detail: { collectionId, rowIndex } })) : undefined} />;
   }
   // Fabric + mani-pic columns use the SAME image manager as Picture — so they
   // get Dropbox search (auto-filled by the product title), upload from computer,
@@ -28186,7 +28267,7 @@ function entryDisplaySrc(e: CollectionImageEntry): string {
 // show a permanent broken-"?" placeholder. Instead, on an error we advance to
 // the NEXT loadable image in the set (so the row still shows a real picture),
 // and only fall back to a clean "No preview" tile if every source fails.
-function RowImagePreview({ images }: { images: CollectionImageEntry[] }) {
+function RowImagePreview({ images, onAllFailed }: { images: CollectionImageEntry[]; onAllFailed?: () => void }) {
   const [badIdx, setBadIdx] = useState<Set<number>>(() => new Set());
   // Reset the failed-set whenever the cell's images actually change.
   const idsKey = images.map((e) => e.key || (e.thumb ? e.thumb.slice(0, 40) : "")).join("|");
@@ -28197,6 +28278,8 @@ function RowImagePreview({ images }: { images: CollectionImageEntry[] }) {
   while (idx < images.length && (badIdx.has(idx) || !entryDisplaySrc(images[idx]))) idx++;
   const entry = idx < images.length ? images[idx] : null;
   const markBad = () => setBadIdx((prev) => { const n = new Set(prev); n.add(idx); return n; });
+  const allFailed = !entry && images.length > 0 && badIdx.size > 0;
+  useEffect(() => { if (allFailed) onAllFailed?.(); }, [allFailed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!entry) {
     return (
@@ -28248,7 +28331,7 @@ function ModalImage({ entry, alt }: { entry: CollectionImageEntry; alt: string }
   return <img src={sources[srcIdx]} alt={alt} loading="lazy" decoding="async" onError={() => setSrcIdx((i) => i + 1)} style={{ width: "100%", height: "100%", objectFit: "contain", background: "#f9fafb" }} />;
 }
 
-function CollectionMultiImageCell({ value, onCommit, productInfo, collectionId, rowName, onPickStyleName, singleImage = false, locked = false, unlocking = false, onLocked, onUnlock }: { value: string; onCommit: (next: string) => void; productInfo?: ProductInfo; collectionId?: number; rowName?: string; onPickStyleName?: (styleName: string) => void; singleImage?: boolean; locked?: boolean; unlocking?: boolean; onLocked?: () => void; onUnlock?: () => void }) {
+function CollectionMultiImageCell({ value, onCommit, productInfo, collectionId, rowName, onPickStyleName, singleImage = false, locked = false, unlocking = false, onLocked, onUnlock, onAllImagesFailed }: { value: string; onCommit: (next: string) => void; productInfo?: ProductInfo; collectionId?: number; rowName?: string; onPickStyleName?: (styleName: string) => void; singleImage?: boolean; locked?: boolean; unlocking?: boolean; onLocked?: () => void; onUnlock?: () => void; onAllImagesFailed?: () => void }) {
   const images = useMemo(() => parseMultiImageValue(value), [value]);
   const [open, setOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -28370,7 +28453,7 @@ function CollectionMultiImageCell({ value, onCommit, productInfo, collectionId, 
       >
         {images.length > 0 ? (
           <>
-            <RowImagePreview images={images} />
+            <RowImagePreview images={images} onAllFailed={onAllImagesFailed} />
             {images.length > 1 && (
               <span style={{
                 position: "absolute", bottom: 6, right: 6,
