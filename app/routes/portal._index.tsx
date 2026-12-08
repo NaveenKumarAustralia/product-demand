@@ -4283,6 +4283,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return null;
   }
 
+  if (intent === "mark_message_unread") {
+    // All Notes → "Unread": puts one of MY messages back in my bell.
+    const messageId = Number(form.get("messageId"));
+    if (messageId && currentUser) {
+      await prisma.portalMessage.updateMany({
+        where: { id: messageId, userId: currentUser.id },
+        data: { readAt: null },
+      });
+    }
+    return null;
+  }
+
   if (intent === "mark_thread_read") {
     // Mark every unread message in a thread as read for the current
     // user. Called when they open the thread side panel — saves them
@@ -18434,10 +18446,23 @@ function noteFieldLabel(f: string): string {
     : f === "sample_notes" ? "Sample notes"
     : "Notes";
 }
-function AllNotesPage({ notes, currentUserName }: { notes: AllNoteItem[]; currentUserName: string }) {
+function AllNotesPage({ notes: rawNotes, currentUserName }: { notes: AllNoteItem[]; currentUserName: string }) {
   const [filter, setFilter] = useState<"all" | "mine" | "mentioning" | "unread" | "read">("all");
   const [search, setSearch] = useState("");
   const me = currentUserName.trim().toLowerCase();
+  // "Read" button: marks one of my messages read (same as Done in the bell).
+  const readFetcher = useFetcher();
+  // id → true (marked read) / false (marked unread) since the page loaded.
+  const [readOverride, setReadOverride] = useState<Map<number, boolean>>(new Map());
+  const notes = useMemo(() => rawNotes.map((n) => {
+    if (!readOverride.has(n.id)) return n;
+    const read = readOverride.get(n.id)!;
+    return { ...n, readAt: read ? (n.readAt ?? new Date().toISOString()) : null };
+  }), [rawNotes, readOverride]);
+  const setNoteRead = (id: number, read: boolean) => {
+    setReadOverride((prev) => new Map(prev).set(id, read));
+    readFetcher.submit({ intent: read ? "mark_message_read" : "mark_message_unread", messageId: String(id) }, { method: "post" });
+  };
   const q = search.trim().toLowerCase();
   const counts = useMemo(() => {
     let mine = 0, mentioning = 0, unread = 0, read = 0;
@@ -18501,9 +18526,23 @@ function AllNotesPage({ notes, currentUserName }: { notes: AllNoteItem[]; curren
                     <strong style={{ color: "#111827" }}>{n.fromName || "Someone"}</strong>
                     {n.userName ? <> → <strong style={{ color: "#0f766e" }}>{n.userName}</strong></> : null}
                     <span style={{ color: "#9ca3af" }}> · {noteFieldLabel(n.field)}</span>
-                    {forMe ? (n.readAt
-                      ? <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 800, color: "#6b7280", background: "#f3f4f6", borderRadius: 999, padding: "2px 8px" }}>✓ Read</span>
-                      : <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 800, color: "#b91c1c", background: "#fee2e2", borderRadius: 999, padding: "2px 8px" }}>Unread</span>) : null}
+                    {forMe ? (() => {
+                      const isRead = !!n.readAt;
+                      const btn = (label: string, active: boolean, onColor: string, toRead: boolean) => (
+                        <button
+                          type="button"
+                          onClick={(e) => { e.preventDefault(); e.stopPropagation(); if (!active) setNoteRead(n.id, toRead); }}
+                          title={active ? `This message is ${label.toLowerCase()}` : `Mark as ${label.toLowerCase()}`}
+                          style={{ fontSize: 12, fontWeight: 800, border: "1px solid " + (active ? onColor : "#d1d5db"), background: active ? onColor : "#fff", color: active ? "#fff" : "#374151", borderRadius: 6, padding: "4px 12px", cursor: active ? "default" : "pointer" }}
+                        >{label}</button>
+                      );
+                      return (
+                        <span style={{ marginLeft: 8, display: "inline-flex", gap: 4, verticalAlign: "middle" }}>
+                          {btn("Read", isRead, "#0d9488", true)}
+                          {btn("Unread", !isRead, "#dc2626", false)}
+                        </span>
+                      );
+                    })() : null}
                   </div>
                   <div style={{ fontSize: 11.5, color: "#9ca3af", whiteSpace: "nowrap" }}>{when}</div>
                 </div>
