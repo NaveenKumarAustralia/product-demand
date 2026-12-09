@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
 import { isRouteErrorResponse, useActionData, useFetcher, useLoaderData, useRouteError, useSearchParams, useSubmit } from "react-router";
 import prisma from "../db.server";
+import { loader as reorderFabricLoader } from "./api.reorder-fabric";
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
 import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessages, createReplyMessage, editPortalMessage, deletePortalMessage, taggedUsersFromText } from "../portal-messages.server";
 import {
@@ -400,6 +401,20 @@ const FACTORY_PRIO_REASONS_KEY = "factory-prio-reasons-v1"; // history, kept eve
 // Collections sheet. stage → order keys top-to-bottom. New orders not in the
 // list slot in where the AI / rule order would put them.
 const FACTORY_MANUAL_ORDER_KEY = "factory-manual-order-v1";
+// Only the rows Koku actually moved by hand, with the place (1 = top) he put
+// them in, per stage: stage → order key → position. The morning rebuild throws
+// away the full manual order (so everything else re-sorts by sales each day)
+// but keeps these rows where he put them. Reset on a tab clears its pins.
+const FACTORY_MANUAL_PINS_KEY = "factory-manual-pins-v1";
+type FactoryManualPins = Record<string, Record<string, number>>;
+function applyFactoryPins<T extends { key: string }>(auto: T[], pins: Record<string, number> | undefined): T[] {
+  if (!pins) return auto;
+  const pinned = auto.filter((o) => Number.isFinite(pins[o.key])).sort((a, b) => pins[a.key] - pins[b.key]);
+  if (!pinned.length) return auto;
+  const out = auto.filter((o) => !Number.isFinite(pins[o.key]));
+  for (const o of pinned) out.splice(Math.max(0, Math.min(out.length, Math.round(pins[o.key]) - 1)), 0, o);
+  return out;
+}
 type FactoryAiRank = { key: string; reason: string };
 // Order-quantity changes made from FO (e.g. the master cut 2 extra). The
 // quantity itself is saved straight onto the restock order / collection row, so
@@ -421,6 +436,7 @@ type FactoryOpsData = {
   mistakes: FactoryMistake[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>;
   overrides: Record<string, FactoryPrioOverride>;
   manualOrder: Record<string, string[]>;
+  manualPins: FactoryManualPins;
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
@@ -476,6 +492,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     for (const [st, keys] of Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {})) if (Array.isArray(keys)) out[st] = keys.filter((k) => typeof k === "string");
     return out;
   });
+  const manualPinsPromise = loadFactoryJson<FactoryManualPins>(FACTORY_MANUAL_PINS_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const aiPlanPromise = loadFactoryJson<{ builtAt?: string; forDate?: string; ai?: boolean; stages?: Record<string, Array<{ key: string; aiRank?: number; aiReason?: string }>> } | null>("factory-plan-v1", null).then((p) => {
     if (!p?.stages) return null;
     const stages: Record<string, FactoryAiRank[]> = {};
@@ -624,10 +641,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
 
-type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay7: number; perDay30: number; sale: boolean };
+type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay3?: number; perDay7: number; perDay30: number; perDay90?: number; sale: boolean };
 // Who may open and use Factory Operations: the Super Admin, or any user whose
 // "Factory Operations" box is ticked in Settings → Users → Page access.
 function canUseFactoryOps(user: { role?: string; pageAccess?: Record<string, boolean> } | null | undefined): boolean {
@@ -645,11 +662,13 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
   const untilD = new Date();
   const iso = (d: Date) => d.toISOString().slice(0, 10);
   const back = (n: number) => iso(new Date(untilD.getTime() - n * 86400000));
-  const [stockProducts, r7, r14, r30] = await Promise.all([
+  const [stockProducts, r7, r14, r30, r3, r90] = await Promise.all([
     getAllShopifyProductsWithInventory(session.shop, session.accessToken, false).catch(() => [] as ReorderStockProduct[]),
     getReorderReports(session.shop, session.accessToken, back(7), iso(untilD), false),
     getReorderReports(session.shop, session.accessToken, back(14), iso(untilD), false),
     getReorderReports(session.shop, session.accessToken, back(30), iso(untilD), false),
+    getReorderReports(session.shop, session.accessToken, back(3), iso(untilD), false).catch(() => null),
+    getReorderReports(session.shop, session.accessToken, back(90), iso(untilD), false).catch(() => null),
   ]);
   const numId = (id: string) => id.replace(/[^0-9]/g, "");
   const rateOf = (r: typeof r30, id: string, win: number) => {
@@ -662,10 +681,14 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
     const id = numId(p.id);
     const perDay7 = rateOf(r7, id, 7);
     const perDay30 = rateOf(r30, id, 30);
-    const perDay = Math.max(perDay7, rateOf(r14, id, 14), perDay30);
+    // Koku: look at the last 3 and 90 days too. 3 days is noisy, so it only
+    // counts half (averaged with the 7-day rate) — enough to catch a spike.
+    const perDay3 = r3 ? rateOf(r3, id, 3) : 0;
+    const perDay90 = r90 ? rateOf(r90, id, 90) : 0;
+    const perDay = Math.max(perDay7, rateOf(r14, id, 14), perDay30, perDay90, (perDay3 + perDay7) / 2);
     const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
     const sale = (p.productType || "").trim().toLowerCase() === "sale" || (p.tags ?? []).some((t) => t.toLowerCase().includes("sale"));
-    byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100, sale };
+    byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay3: Math.round(perDay3 * 100) / 100, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100, perDay90: Math.round(perDay90 * 100) / 100, sale };
   }
   return { byProduct, salesAvailable: r30.soldByProduct !== null };
 }
@@ -676,7 +699,8 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
 const FACTORY_PLAN_KEY = "factory-plan-v1";
 type FactoryPlanItem = {
   key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null;
-  collection: boolean; eta: string | null; sale?: boolean; stock?: number; perDay7?: number; perDay30?: number; override?: "top" | "later"; aiReason?: string;
+  collection: boolean; eta: string | null; sale?: boolean; stock?: number; perDay3?: number; perDay7?: number; perDay30?: number; perDay90?: number; override?: "top" | "later"; aiReason?: string;
+  noFabric?: boolean; pinnedAt?: number;
 };
 type FactoryPlan = { builtAt: string; forDate: string; ai: boolean; stages: Record<FactoryStage, FactoryPlanItem[]> };
 
@@ -692,14 +716,16 @@ async function factoryAiOrder(stages: Record<FactoryStage, FactoryPlanItem[]>, r
   for (const st of FACTORY_STAGES) {
     payload[st] = stages[st].slice(0, 40).map((x) => ({
       key: x.key, product: x.title, piecesWaiting: x.total, sizes: x.sizes,
-      storeStock: x.stock ?? null, daysOfStockLeft: x.daysLeft, soldPerDay: x.perDay, perDay7d: x.perDay7 ?? null, perDay30d: x.perDay30 ?? null,
+      storeStock: x.stock ?? null, daysOfStockLeft: x.daysLeft, soldPerDay: x.perDay, perDay3d: x.perDay3 ?? null, perDay7d: x.perDay7 ?? null, perDay30d: x.perDay30 ?? null, perDay90d: x.perDay90 ?? null,
+      fabricMissing: x.noFabric ? true : undefined,
       saleItem: !!x.sale, newCollection: x.collection, eta: x.eta, kokuPin: x.override ?? null,
     }));
   }
   const prompt = `You plan tomorrow's work in a garment factory (Aisling, India) that makes clothes for the Karma East online store in Australia.
 For each stage (cutting, stitching, finishing, checking, ironing, labelling, packing) decide the order to work on the items listed, most important first.
 Principles from the owner (Koku):
-- What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 7-day vs 30-day trend, and how many pieces are waiting.
+- What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 3-day, 7-day, 30-day and 90-day sales rates (a 3-day jump is an early warning), and how many pieces are waiting.
+- Cutting: an item with fabricMissing can't be cut (no fabric in stock) — put it at the bottom.
 - Sale items are low priority. New-collection items follow their ETA unless something is urgent.
 - kokuPin "top" must stay at the top; "later" must stay at the bottom.
 - Learn from Koku's past reasons when he moved items by hand:
@@ -747,11 +773,29 @@ Reply with JSON only: {"cutting":[{"key":"...","reason":"short reason in simple 
 function factoryInCuttingList(status: string, _bySize?: Record<string, number>, _cutForOrder?: unknown): boolean {
   return status === "on_order" || status === "on_cutting";
 }
+// Product titles (lower-case) whose fabric has nothing in stock at all, from
+// the same fabric planner as the Fabric In Stock page.
+async function factoryNoFabricTitles(): Promise<Set<string>> {
+  const res = await reorderFabricLoader({ request: new Request("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
+  const body = (res instanceof Response ? await res.json() : res) as { byKey?: Record<string, { inStock?: number; items?: Array<{ title?: string }> }> };
+  const out = new Set<string>();
+  const ok = new Set<string>();
+  for (const f of Object.values(body?.byKey ?? {})) {
+    for (const it of f.items ?? []) {
+      const t = String(it.title ?? "").trim().toLowerCase();
+      if (!t) continue;
+      if ((Number(f.inStock) || 0) > 0) ok.add(t); else out.add(t);
+    }
+  }
+  for (const t of ok) out.delete(t);
+  return out;
+}
 const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
 async function buildFactoryPlan(): Promise<FactoryPlan> {
-  const [data, prioRes, reasonsRaw] = await Promise.all([
+  const [data, prioRes, reasonsRaw, noFabricTitles] = await Promise.all([
     buildFactoryOpsData(), computeFactoryPriority().catch(() => null),
     loadFactoryJson<Array<{ title: string; move: string; reason: string; at: string }>>(FACTORY_PRIO_REASONS_KEY, []),
+    factoryNoFabricTitles().catch(() => new Set<string>()),
   ]);
   const prio = prioRes?.byProduct ?? {};
   const doneAt = (st: FactoryStage, key: string) => {
@@ -780,19 +824,36 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
       const p = o.source !== "collection" && o.productId ? prio[o.productId] : undefined;
       items.push({
         key: o.key, title: o.productTitle, imageUrl: o.productImageUrl, sizes, total, daysLeft: p?.days ?? null, perDay: p?.perDay ?? null,
-        collection: o.source === "collection", eta: o.eta, sale: !!p?.sale, stock: p?.stock, perDay7: p?.perDay7, perDay30: p?.perDay30,
+        collection: o.source === "collection", eta: o.eta, sale: !!p?.sale, stock: p?.stock, perDay3: p?.perDay3, perDay7: p?.perDay7, perDay30: p?.perDay30, perDay90: p?.perDay90,
         override: data.overrides[o.key]?.move,
+        noFabric: i === 0 && noFabricTitles.has(o.productTitle.trim().toLowerCase()) ? true : undefined,
       });
     }
     items.sort((a, b) => { const ra = factoryRuleRank(a), rb = factoryRuleRank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
     stages[st] = items;
   });
   const ai = await factoryAiOrder(stages, Array.isArray(reasonsRaw) ? reasonsRaw : []);
+  // Cutting: no fabric in stock → can't be cut today, so bottom (Koku's ⬆ pin still wins).
+  stages.cutting = [...stages.cutting.filter((x) => !x.noFabric || x.override === "top"), ...stages.cutting.filter((x) => x.noFabric && x.override !== "top")];
+  // Every morning the list re-sorts itself (Koku, 9 Dec 2026): drop each tab's
+  // full hand order, keep only the rows he actually moved, at the place he put them.
+  const pinsAll = data.manualPins ?? {};
+  const keptPins: FactoryManualPins = {};
+  for (const st of FACTORY_STAGES) {
+    const here = new Set(stages[st].map((x) => x.key));
+    const keep: Record<string, number> = {};
+    for (const [k, pos] of Object.entries(pinsAll[st] ?? {})) if (here.has(k) && Number.isFinite(pos)) keep[k] = pos;
+    if (Object.keys(keep).length) keptPins[st] = keep;
+    stages[st] = applyFactoryPins(stages[st], keep);
+    for (const x of stages[st]) if (keep[x.key] != null) x.pinnedAt = keep[x.key];
+  }
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: keptPins as unknown as object }, update: { value: keptPins as unknown as object } });
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: {} }, update: { value: {} } });
   const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: indiaDate(0), ai, stages };
   await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: plan as unknown as object }, update: { value: plan as unknown as object } });
   return plan;
 }
-// Build the list every morning at 6 am Adelaide time (~1 am India, so it's
+// Build the list every morning at 7 am Adelaide time (~2 am India, so it's
 // ready before the shift starts). Started lazily from the loader; one timer per server.
 const adelaideNow = () => {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Adelaide", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" }).formatToParts(new Date());
@@ -808,7 +869,7 @@ function ensureFactoryPlanScheduler() {
   const tick = async () => {
     try {
       const now = adelaideNow();
-      if (now.hour < 6) return;
+      if (now.hour < 7) return;
       const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_PLAN_KEY }, select: { value: true } }).catch(() => null);
       const builtAt = (row?.value as { builtAt?: string } | null)?.builtAt;
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
@@ -4509,9 +4570,27 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     } catch { /* bad JSON → treat as empty */ }
     const map = await loadFactoryJson<Record<string, string[]>>(FACTORY_MANUAL_ORDER_KEY, {});
     const next: Record<string, string[]> = { ...(map && typeof map === "object" && !Array.isArray(map) ? map : {}) };
-    if (form.get("reset") === "1" || !keys.length) delete next[stage];
+    const isReset = form.get("reset") === "1" || !keys.length;
+    if (isReset) delete next[stage];
     else next[stage] = keys;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
+    // Remember which rows were moved by hand and where to, so tomorrow's
+    // automatic re-sort leaves just those rows in place.
+    let moved: string[] = [];
+    try { const m = JSON.parse(String(form.get("moved") ?? "[]")); if (Array.isArray(m)) moved = m.filter((k): k is string => typeof k === "string" && k.length > 0 && k.length < 200).slice(0, 500); } catch { /* none */ }
+    if (isReset || moved.length) {
+      const pinMap = await loadFactoryJson<FactoryManualPins>(FACTORY_MANUAL_PINS_KEY, {});
+      const pins: FactoryManualPins = { ...(pinMap && typeof pinMap === "object" && !Array.isArray(pinMap) ? pinMap : {}) };
+      if (isReset) delete pins[stage];
+      else {
+        const st: Record<string, number> = { ...(pins[stage] ?? {}) };
+        // Positions of earlier pins follow the new full order too.
+        for (const k of Object.keys(st)) { const i = keys.indexOf(k); if (i >= 0) st[k] = i + 1; }
+        for (const k of moved) { const i = keys.indexOf(k); if (i >= 0) st[k] = i + 1; }
+        pins[stage] = st;
+      }
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: pins as unknown as object }, update: { value: pins as unknown as object } });
+    }
     return jsonResponse({ ok: true });
   }
 
@@ -39552,7 +39631,7 @@ function FactoryOrderTable({
   // Number column with drag / tick + move, like the Collections sheet.
   // save(keys) gets the full new top-to-bottom order; reset() goes back to the
   // AI / rule order. Left out (Ready tab) → plain numbers, no moving.
-  reorder?: { save: (keys: string[]) => void; reset: () => void; custom: boolean };
+  reorder?: { save: (keys: string[], moved?: string[]) => void; reset: () => void; custom: boolean };
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
   shopDomain?: string | null;
@@ -39589,14 +39668,14 @@ function FactoryOrderTable({
     const next = [...keysNow];
     const [k] = next.splice(from, 1);
     next.splice(to, 0, k);
-    reorder.save(next);
+    reorder.save(next, [k]);
   };
   const moveSelected = (target: "top" | "bottom" | number) => {
     if (!reorder || !selectedKeys.size) return;
     const picked = keysNow.filter((k) => selectedKeys.has(k));
     const rest = keysNow.filter((k) => !selectedKeys.has(k));
     const at = target === "top" ? 0 : target === "bottom" ? rest.length : Math.max(0, Math.min(rest.length, Math.round(target) - 1));
-    reorder.save([...rest.slice(0, at), ...picked, ...rest.slice(at)]);
+    reorder.save([...rest.slice(0, at), ...picked, ...rest.slice(at)], picked);
   };
   const commitMovePos = () => {
     const pos = Number(movePos.trim());
@@ -40158,6 +40237,8 @@ function FactoryOperationsPanel({
   // Koku's own order per stage tab (number column drag / tick + move).
   const [manualOrder, setManualOrder] = useState<Record<string, string[]>>(() => data?.manualOrder ?? {});
   useEffect(() => { if (data?.manualOrder) setManualOrder(data.manualOrder); }, [data?.manualOrder]);
+  const [manualPins, setManualPins] = useState<FactoryManualPins>(() => data?.manualPins ?? {});
+  useEffect(() => { if (data?.manualPins) setManualPins(data.manualPins); }, [data?.manualPins]);
   // Cutting order: restock items whose store stock runs out soonest go first
   // (last 30 days of sales); new-collection items after, by their ETA.
   const prioFetcher = useFetcher<{ ok?: boolean; byProduct?: Record<string, { stock: number; perDay: number; days: number | null; perDay7?: number; perDay30?: number; sale?: boolean }> }>();
@@ -40182,15 +40263,26 @@ function FactoryOperationsPanel({
       return [g, ai, rule[0] * 1e12 + rule[1]];
     };
     const auto = list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
-    return applyFactoryManualOrder(auto, manualOrder[st]);
+    if (manualOrder[st]?.length) return applyFactoryManualOrder(auto, manualOrder[st]);
+    // After the morning re-sort only the rows Koku moved by hand stay put.
+    return applyFactoryPins(auto, manualPins[st]);
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const cuttingOrders = useMemo(() => prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"), [all, prio, data, manualOrder]);
+  const cuttingOrders = useMemo(() => prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"), [all, prio, data, manualOrder, manualPins]);
   // Save a stage's new top-to-bottom order (local first, so it moves instantly).
   const manualFetcher = useFetcher();
-  const saveManualOrder = (st: FactoryStage, keys: string[] | null) => {
+  const saveManualOrder = (st: FactoryStage, keys: string[] | null, moved: string[] = []) => {
     setManualOrder((cur) => { const n = { ...cur }; if (keys) n[st] = keys; else delete n[st]; return n; });
-    submitPortalCell(manualFetcher, keys ? { intent: "factory_manual_order", stage: st, keys: JSON.stringify(keys) } : { intent: "factory_manual_order", stage: st, reset: "1" });
+    setManualPins((cur) => {
+      const n = { ...cur };
+      if (!keys) { delete n[st]; return n; }
+      const p: Record<string, number> = { ...(n[st] ?? {}) };
+      for (const k of Object.keys(p)) { const i = keys.indexOf(k); if (i >= 0) p[k] = i + 1; }
+      for (const k of moved) { const i = keys.indexOf(k); if (i >= 0) p[k] = i + 1; }
+      n[st] = p;
+      return n;
+    });
+    submitPortalCell(manualFetcher, keys ? { intent: "factory_manual_order", stage: st, keys: JSON.stringify(keys), moved: JSON.stringify(moved) } : { intent: "factory_manual_order", stage: st, reset: "1" });
   };
   const urgency = (o: FactoryOpsOrder) => {
     if (o.source === "collection") return null;
@@ -40205,9 +40297,9 @@ function FactoryOperationsPanel({
     return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day${trend}`, ...tone };
   };
   const reorderFor = (st: FactoryStage) => ({
-    save: (keys: string[]) => saveManualOrder(st, keys),
+    save: (keys: string[], moved?: string[]) => saveManualOrder(st, keys, moved ?? []),
     reset: () => saveManualOrder(st, null),
-    custom: Boolean(manualOrder[st]?.length),
+    custom: Boolean(manualOrder[st]?.length || Object.keys(manualPins[st] ?? {}).length),
   });
   const pinsFor = (st: FactoryStage) => {
     const reasons = new Map((data?.aiPlan?.ai ? data.aiPlan.stages[st] ?? [] : []).map((x) => [x.key, x.reason]));
