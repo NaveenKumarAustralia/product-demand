@@ -251,6 +251,48 @@ async function stagePendingChange(ctx: ToolContext, kind: ChangeKind, payload: u
 
 const readTools: ToolDef[] = [
   {
+    name: "get_factory_plan",
+    title: "Factory Operations daily list (FO)",
+    description: "The Factory Operations (FO) list the portal builds every morning at about 7am Adelaide: for each stage (cutting, stitching, finishing, checking, ironing, labelling, packing) the orders top-to-bottom in the order staff should work, with sizes and pieces still to do. This is the SAME order the FO tabs show (hand-moved rows included). Use stage=cutting for today's cutting list. order_key is r:<restock order id> or c:<collection id>:<row>.",
+    inputSchema: { type: "object", properties: {
+      stage: { type: "string", enum: ["cutting", "stitching", "finishing", "checking", "ironing", "labelling", "packing"] },
+      limit: { type: "integer", minimum: 1, maximum: 500 },
+    }, additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const stage = str(args.stage, "stage", { max: 20 });
+      const limit = int(args.limit, "limit", { min: 1, max: 500 }) ?? 200;
+      const row = await prisma.portalSetting.findUnique({ where: { key: "factory-plan-v1" }, select: { value: true } });
+      const plan = (row?.value ?? null) as { builtAt?: string; forDate?: string; stages?: Record<string, Array<Record<string, unknown>>> } | null;
+      if (!plan?.stages) return { structured: { built: false, note: "No FO list has been built yet." } };
+      const pick = (items: Array<Record<string, unknown>>) => items.slice(0, limit).map((x, i) => ({
+        rank: i + 1,
+        order_key: x.key,
+        restock_order_id: typeof x.key === "string" && x.key.startsWith("r:") ? Number(x.key.slice(2)) || null : null,
+        product: x.title,
+        pieces: x.total,
+        sizes: x.sizes,
+        new_collection: x.collection === true,
+        sale: x.sale === true,
+        no_fabric_in_stock: x.noFabric === true,
+        stock: x.stock ?? null,
+        weeks_of_cover: typeof x.daysLeft === "number" ? Math.round((x.daysLeft / 7) * 10) / 10 : null,
+        sold_per_day_7d: x.perDay7 ?? null,
+        sold_per_day_30d: x.perDay30 ?? null,
+        koku_moved_to: x.pinnedAt ?? null,
+        koku_flag: x.override ?? null,
+      }));
+      const stages: Record<string, unknown> = {};
+      for (const [st, items] of Object.entries(plan.stages)) {
+        if (stage && st !== stage) continue;
+        const list = Array.isArray(items) ? items : [];
+        stages[st] = { total_orders: list.length, total_pieces: list.reduce((a, x) => a + (Number(x.total) || 0), 0), items: pick(list) };
+      }
+      return { structured: { built: true, built_at: plan.builtAt ?? null, for_date_india: plan.forDate ?? null, stages } };
+    },
+  },
+  {
     name: "list_staff_users",
     title: "Find active portal staff",
     description: "Find active staff by name and return their portal IDs for messaging. Does not expose login details or passwords.",
