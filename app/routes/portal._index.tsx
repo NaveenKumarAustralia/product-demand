@@ -40002,7 +40002,7 @@ function FactoryOrderTable({
   );
 }
 
-// The AI order is rebuilt every morning at 6 am Adelaide time. This button
+// The AI order is rebuilt every morning at 7 am Adelaide time. This button
 // rebuilds it right now (e.g. after big changes).
 // The long "how this tab works" notes, folded into a small dropdown so the
 // table sits right under the title. Closed by default.
@@ -40124,13 +40124,23 @@ function FactoryPlanRebuild() {
   const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
   return (
     <p style={fo.sectionNote}>
-      📋 Every morning at 6 am Adelaide time the AI looks at sales, stock, trends, sale items, new collections and sets tomorrow&rsquo;s order for every stage. Heads hand out work from these tabs.{" "}
+      📋 Every morning at 7 am Adelaide time (about 2:30 am India) the list on every stage tab re-sorts itself. Heads hand out work from the top. Press the button to re-sort right now.{" "}
       <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
         {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
       </button>
       {fetcher.data?.ok && fetcher.data.builtAt ? <span style={{ marginLeft: 8, color: "#166534", fontWeight: 700 }}>Done ✓</span> : null}
       {fetcher.data?.error ? <span style={{ marginLeft: 8, color: "#b91c1c" }}>{fetcher.data.error}</span> : null}
     </p>
+  );
+}
+
+// "How this page works" text on the priority order, shared by every stage tab.
+function FactoryOrderHelp({ cutting = false }: { cutting?: boolean }) {
+  return (
+    <>
+      <p style={fo.sectionNote}><strong>Order of the list (1 = do first):</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 3 days (averaged with 7), 7, 14, 30 or 90 days, so a product that suddenly sells 30&ndash;40 pieces in 3 days jumps up. Days left = store stock &divide; speed. Sale items and new-collection items (by ETA) come after.{cutting ? <> Items whose fabric has <strong>nothing in stock</strong> go to the bottom, because they can&rsquo;t be cut.</> : null} The same rules are used on every stage tab, so an urgent product moves fast through every stage.</p>
+      <p style={fo.sectionNote}><strong>Moving rows by hand:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen. Only the rows you moved stay where you put them; every morning everything else re-sorts by the rules above. <strong>Reset to AI order</strong> on a tab clears your moves so the whole tab goes back to the automatic order.</p>
+    </>
   );
 }
 
@@ -40391,13 +40401,12 @@ function FactoryOperationsPanel({
         <div>
           <div style={fo.sectionTitle}>Cutting — waiting to be cut</div>
           <FactoryHelp>
-            <p style={fo.sectionNote}>Open orders still at the &ldquo;On Order&rdquo; stage, i.e. not yet moved to production. When you move an order to On Production it&rsquo;s recorded as cut (see the Production Cuts page for throughput). Live fabric availability and per-size cut/remaining tracking land in the next phase.</p>
+            <p style={fo.sectionNote}><strong>What&rsquo;s here:</strong> every open order (Existing Products Restock and Collections) at <strong>On Order</strong> or <strong>On Cutting</strong>. Giving cutting to a master moves the order to On Cutting; it stays in this list until every size is cut.</p>
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
             <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
             <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Label &amp; Tagging → Packing → Ready.</p>
             <FactoryPlanRebuild />
-            <p style={fo.sectionNote}><strong>Order of the list:</strong> existing products whose store stock runs out soonest are at the top. Speed = the fastest daily sales over the last 3 (averaged with 7), 7, 14, 30 or 90 days; days left = store stock ÷ speed. Sale items and new-collection items (by ETA) come after. Cutting: items with no fabric in stock go to the bottom. The list re-sorts itself every morning at 7 am (Adelaide) on every stage tab; rows you move by hand stay where you put them (Reset clears them). Press Rebuild to re-sort now.</p>
-            <p style={fo.sectionNote}><strong>Your own order:</strong> drag a row by its number, or tick rows and use <strong>Move to top / bottom / position</strong> at the bottom of the screen &mdash; same as Collections. Each tab keeps its own order; new orders slot in where the AI would put them. <strong>Reset to AI order</strong> undoes it.</p>
+            <FactoryOrderHelp cutting />
           </FactoryHelp>
           <FactoryOrderTable notes={notesProp} orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
         </div>
@@ -40430,6 +40439,8 @@ function FactoryOperationsPanel({
             <FactoryHelp>
               <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
+              <FactoryPlanRebuild />
+              <FactoryOrderHelp />
             </FactoryHelp>
             <FactoryOrderTable
               notes={notesProp}
