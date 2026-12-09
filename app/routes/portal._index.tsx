@@ -4989,6 +4989,80 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_stage_undo") {
+    // Koku (9 Dec 2026): "↩ Undo <Stage>" in the popup sends an order ONE
+    // stage back. Undo Finishing → every finishing hand-over removed and the
+    // stitching batches un-ticked, so it's On Stitching again. Undo Cutting →
+    // cutting hand-overs removed, back to On Order. Later stages' records for
+    // the order are cleared too (they can't exist without this one).
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    if (!orderKey) return Response.json({ ok: false, error: "Missing order" }, { status: 400 });
+    const stage = factoryStageOf(form.get("stage"));
+    const si = FACTORY_STAGES.indexOf(stage);
+    for (let i = si; i < FACTORY_STAGES.length; i++) {
+      const st = FACTORY_STAGES[i];
+      const map = await loadFactoryCutting(st);
+      if (!map[orderKey]) continue;
+      delete map[orderKey];
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: map }, update: { value: map } });
+    }
+    if (si > 0) {
+      const prevSt = FACTORY_STAGES[si - 1];
+      const map = await loadFactoryCutting(prevSt);
+      if (map[orderKey]) {
+        map[orderKey] = Object.fromEntries(Object.entries(map[orderKey]).map(([sz, list]) => [sz, list.map((e) => ({ ...e, returnedAt: undefined, returnedBy: undefined }))]));
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[prevSt] }, create: { key: FACTORY_STAGE_KEYS[prevSt], value: map }, update: { value: map } });
+      }
+    }
+    const target = si === 0 ? "on_order" : `on_${FACTORY_STAGES[si - 1]}`;
+    const field = `Status (undo ${FACTORY_STAGE_META[stage].label.toLowerCase()} in Factory Operations)`;
+    // Any factory-flow status, Ready, or the old On Production can be stepped back; never In Shipment / Arrived.
+    const canSet = (cur: string, blankOk: boolean) => factoryStatusRank(cur, blankOk) !== null || cur === "ready" || cur === "on_production";
+    if (orderKey.startsWith("r:")) {
+      const orderId = Number(orderKey.slice(2));
+      const order = orderId ? await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplierStatus: true, productTitle: true } }) : null;
+      const cur = order?.supplierStatus ?? "on_order";
+      if (order && order.status === "open" && cur !== target && canSet(cur, false)) {
+        await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
+        await reconcileOrderFabricConsumption(orderId);
+        await reconcileProductionCutRecord(orderId, currentUser.name, { allowCreate: false });
+        await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field, toValue: target } }).catch(() => {});
+      }
+    } else if (orderKey.startsWith("c:")) {
+      const [, cidRaw, ...rest] = orderKey.split(":");
+      const cid = Number(cidRaw);
+      const rowRef = rest.join(":");
+      if (cid && rowRef) {
+        const res = await withCollectionLock(cid, async () => {
+          const existing = await prisma.collection.findUnique({ where: { id: cid }, select: { rows: true, updatedAt: true } });
+          if (!existing) return null;
+          const rows = normalizeCollectionRows(existing.rows);
+          let idx = rows.findIndex((r) => (r.__rowKey ?? "").trim() === rowRef);
+          if (idx < 0 && /^\d+$/.test(rowRef) && !(rows[Number(rowRef)]?.__rowKey ?? "").trim()) idx = Number(rowRef);
+          if (idx < 0 || !rows[idx]) return null;
+          const cur = (rows[idx].status ?? "").trim();
+          if (cur === target || !canSet(cur, true)) return null;
+          await backupCollectionRows(cid, rows, existing.updatedAt ?? null, currentUser.name, `factory-undo-${stage}`);
+          const next = rows.map((r, j) => (j === idx ? { ...r, status: target } : r));
+          await prisma.collection.update({ where: { id: cid }, data: { rows: next, updatedAt: new Date() } });
+          return { title: rows[idx].name ?? "" };
+        });
+        if (res) await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Collection", entityId: String(cid), entityName: res.title || "Collection row", field, toValue: target } }).catch(() => {});
+      }
+    }
+    // The ✕-undo memory for this order is stale now.
+    try {
+      const auto = await loadFactoryJson<Record<string, unknown>>(FACTORY_AUTO_STATUS_KEY, {});
+      if (auto && typeof auto === "object" && !Array.isArray(auto) && (auto as Record<string, unknown>)[orderKey]) {
+        const m = { ...(auto as Record<string, unknown>) };
+        delete m[orderKey];
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_AUTO_STATUS_KEY }, create: { key: FACTORY_AUTO_STATUS_KEY, value: m as object }, update: { value: m as object } });
+      }
+    } catch { /* fine */ }
+    return jsonResponse({ ok: true });
+  }
+
   if (intent === "factory_cut_return_all") {
     // Factory Operations: "All <Stage> Done" — every open hand-over of this
     // order at this stage (all sizes, everyone) is marked back at once.
@@ -39213,6 +39287,16 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
 }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const qtyFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  // "↩ Undo <Stage>": two taps (arm, then confirm); closes the popup when saved.
+  const undoFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [undoArmed, setUndoArmed] = useState(false);
+  const undoSent = useRef(false);
+  useEffect(() => {
+    if (undoFetcher.state !== "idle" || !undoSent.current) return;
+    undoSent.current = false;
+    if (undoFetcher.data?.ok) onClose();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [undoFetcher.state, undoFetcher.data]);
   const stitching = stage === "stitching";
   const meta = FACTORY_STAGE_META[stage];
   const doneLabel = meta.done;
@@ -39571,6 +39655,34 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                 </div>
               </div>
             )}
+
+            {/* ↩ Undo this stage: one step back (Koku, 9 Dec 2026). */}
+            {(stage !== "cutting" || allGiven.length > 0) && !editQty ? (() => {
+              const backTo = stage === "cutting" ? "On Order" : `On ${FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].label}`;
+              const undoBusy = undoFetcher.state !== "idle";
+              return (
+                <div style={{ borderTop: "1px solid #e5e7eb", paddingTop: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    disabled={undoBusy}
+                    onClick={() => {
+                      if (!undoArmed) { setUndoArmed(true); return; }
+                      undoSent.current = true;
+                      setUndoArmed(false);
+                      submitPortalCell(undoFetcher, { intent: "factory_stage_undo", stage, orderKey: order.key });
+                    }}
+                    style={{ minHeight: 44, padding: "0 18px", borderRadius: 10, border: `2px solid ${undoArmed ? "#dc2626" : "#fca5a5"}`, background: undoArmed ? "#dc2626" : "#fff", color: undoArmed ? "#fff" : "#b91c1c", fontSize: 15, fontWeight: 800, cursor: "pointer" }}
+                  >
+                    {undoBusy ? "Undoing…" : undoArmed ? `Tap again: send back to ${backTo}` : `↩ Undo ${FACTORY_STAGE_META[stage].label}`}
+                  </button>
+                  {undoArmed && !undoBusy ? <button type="button" onClick={() => setUndoArmed(false)} style={btnLight}>Cancel</button> : null}
+                  <span style={{ fontSize: 12.5, color: "#6b7280" }}>
+                    {stage === "cutting" ? "Removes every cutting hand-over for this order; status goes back to On Order." : `Removes this order's ${FACTORY_STAGE_META[stage].label.toLowerCase()} hand-overs and un-ticks ${FACTORY_STAGE_META[FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1]].done}; status goes back to ${backTo}.`}
+                  </span>
+                  {undoFetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 13 }}>{undoFetcher.data.error}</span> : null}
+                </div>
+              );
+            })() : null}
 
             {/* Order-quantity change history (cutting). */}
             {canChangeQty && changes.length > 0 ? (
