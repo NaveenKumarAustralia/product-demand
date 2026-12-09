@@ -408,6 +408,20 @@ const FACTORY_MANUAL_ORDER_KEY = "factory-manual-order-v1";
 // but keeps these rows where he put them. Reset on a tab clears its pins.
 const FACTORY_MANUAL_PINS_KEY = "factory-manual-pins-v1";
 type FactoryManualPins = Record<string, Record<string, number>>;
+// Koku (10 Dec 2026): an order he moves UP by hand in one stage (e.g. Cutting)
+// goes up in every other stage too, at the same place — now and when it gets
+// there later. order key → position (1 = top). A stage's own pin for that order
+// still wins. Moving it down in any stage clears it; dropped once the order has
+// left every stage.
+const FACTORY_FOLLOW_PINS_KEY = "factory-follow-pins-v1";
+type FactoryFollowPins = Record<string, number>;
+/** A stage's pins plus the follow pins of orders that are in this stage. */
+function stagePinsWithFollow(stagePins: Record<string, number> | undefined, follow: FactoryFollowPins | undefined, keysInStage: Iterable<string>): Record<string, number> | undefined {
+  if (!follow || !Object.keys(follow).length) return stagePins;
+  const out: Record<string, number> = { ...(stagePins ?? {}) };
+  for (const k of keysInStage) if (out[k] == null && Number.isFinite(follow[k])) out[k] = follow[k];
+  return Object.keys(out).length ? out : undefined;
+}
 function applyFactoryPins<T extends { key: string }>(auto: T[], pins: Record<string, number> | undefined): T[] {
   if (!pins) return auto;
   const pinned = auto.filter((o) => Number.isFinite(pins[o.key])).sort((a, b) => pins[a.key] - pins[b.key]);
@@ -438,6 +452,7 @@ type FactoryOpsData = {
   overrides: Record<string, FactoryPrioOverride>;
   manualOrder: Record<string, string[]>;
   manualPins: FactoryManualPins;
+  followPins: FactoryFollowPins;
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
@@ -494,6 +509,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     return out;
   });
   const manualPinsPromise = loadFactoryJson<FactoryManualPins>(FACTORY_MANUAL_PINS_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
+  const followPinsPromise = loadFactoryJson<FactoryFollowPins>(FACTORY_FOLLOW_PINS_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const aiPlanPromise = loadFactoryJson<{ builtAt?: string; forDate?: string; ai?: boolean; stages?: Record<string, Array<{ key: string; aiRank?: number; aiReason?: string }>> } | null>("factory-plan-v1", null).then((p) => {
     if (!p?.stages) return null;
     const stages: Record<string, FactoryAiRank[]> = {};
@@ -642,7 +658,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     });
   }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
 
 type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay3?: number; perDay7: number; perDay30: number; perDay90?: number; sale: boolean };
@@ -839,16 +855,25 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
   // Every morning the list re-sorts itself (Koku, 9 Dec 2026): drop each tab's
   // full hand order, keep only the rows he actually moved, at the place he put them.
   const pinsAll = data.manualPins ?? {};
+  const followAll = data.followPins ?? {};
   const keptPins: FactoryManualPins = {};
+  const stillOpen = new Set<string>();
   for (const st of FACTORY_STAGES) {
     const here = new Set(stages[st].map((x) => x.key));
+    for (const k of here) stillOpen.add(k);
     const keep: Record<string, number> = {};
     for (const [k, pos] of Object.entries(pinsAll[st] ?? {})) if (here.has(k) && Number.isFinite(pos)) keep[k] = pos;
     if (Object.keys(keep).length) keptPins[st] = keep;
-    stages[st] = applyFactoryPins(stages[st], keep);
-    for (const x of stages[st]) if (keep[x.key] != null) x.pinnedAt = keep[x.key];
+    // Orders Koku moved up elsewhere keep that place in this stage too.
+    const withFollow = stagePinsWithFollow(keep, followAll, here) ?? {};
+    stages[st] = applyFactoryPins(stages[st], withFollow);
+    for (const x of stages[st]) if (withFollow[x.key] != null) x.pinnedAt = withFollow[x.key];
   }
   await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: keptPins as unknown as object }, update: { value: keptPins as unknown as object } });
+  // Follow pins live until the order has left every stage.
+  const keptFollow: FactoryFollowPins = {};
+  for (const [k, pos] of Object.entries(followAll)) if (stillOpen.has(k) && Number.isFinite(pos)) keptFollow[k] = pos;
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_FOLLOW_PINS_KEY }, create: { key: FACTORY_FOLLOW_PINS_KEY, value: keptFollow as unknown as object }, update: { value: keptFollow as unknown as object } });
   await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: {} }, update: { value: {} } });
   const plan: FactoryPlan = { builtAt: new Date().toISOString(), forDate: indiaDate(0), ai, stages };
   await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: plan as unknown as object }, update: { value: plan as unknown as object } });
@@ -4569,6 +4594,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const map = await loadFactoryJson<Record<string, string[]>>(FACTORY_MANUAL_ORDER_KEY, {});
     const next: Record<string, string[]> = { ...(map && typeof map === "object" && !Array.isArray(map) ? map : {}) };
     const isReset = form.get("reset") === "1" || !keys.length;
+    // The tab's order before this move: its saved hand order, else tonight's plan.
+    const prevOrder: string[] = next[stage]?.length ? [...next[stage]] : await loadFactoryJson<{ stages?: Record<string, Array<{ key: string }>> } | null>(FACTORY_PLAN_KEY, null)
+      .then((p) => (Array.isArray(p?.stages?.[stage]) ? p!.stages![stage]!.map((x) => x.key) : [])).catch(() => []);
     if (isReset) delete next[stage];
     else next[stage] = keys;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
@@ -4588,6 +4616,39 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         pins[stage] = st;
       }
       await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: pins as unknown as object }, update: { value: pins as unknown as object } });
+
+      // Moved UP here → same place in every other stage (now and later).
+      // Moved down → stops following. Reset of a tab clears its orders' follow.
+      const followMap = await loadFactoryJson<FactoryFollowPins>(FACTORY_FOLLOW_PINS_KEY, {});
+      const follow: FactoryFollowPins = { ...(followMap && typeof followMap === "object" && !Array.isArray(followMap) ? followMap : {}) };
+      let followChanged = false;
+      if (isReset) {
+        for (const k of prevOrder) if (k in follow) { delete follow[k]; followChanged = true; }
+      } else {
+        for (const k of moved) {
+          const newPos = keys.indexOf(k);
+          if (newPos < 0) continue;
+          const oldPos = prevOrder.indexOf(k);
+          const up = oldPos < 0 || newPos < oldPos;
+          if (up) {
+            follow[k] = newPos + 1; followChanged = true;
+            // Other stages with a saved full hand order for today: put it there too.
+            for (const other of FACTORY_STAGES) {
+              if (other === stage) continue;
+              const list = next[other];
+              if (!list?.length || !list.includes(k)) continue;
+              const without = list.filter((x) => x !== k);
+              without.splice(Math.min(newPos, without.length), 0, k);
+              next[other] = without;
+              const op = { ...(pins[other] ?? {}) };
+              if (op[k] != null) { op[k] = newPos + 1; pins[other] = op; }
+            }
+          } else if (k in follow) { delete follow[k]; followChanged = true; }
+        }
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
+        await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: pins as unknown as object }, update: { value: pins as unknown as object } });
+      }
+      if (followChanged) await prisma.portalSetting.upsert({ where: { key: FACTORY_FOLLOW_PINS_KEY }, create: { key: FACTORY_FOLLOW_PINS_KEY, value: follow as unknown as object }, update: { value: follow as unknown as object } });
     }
     return jsonResponse({ ok: true });
   }
@@ -40463,8 +40524,9 @@ function FactoryOperationsPanel({
     };
     const auto = list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
     if (manualOrder[st]?.length) return applyFactoryManualOrder(auto, manualOrder[st]);
-    // After the morning re-sort only the rows Koku moved by hand stay put.
-    return applyFactoryPins(auto, manualPins[st]);
+    // After the morning re-sort only the rows Koku moved by hand stay put —
+    // including orders he moved up in another stage (follow pins).
+    return applyFactoryPins(auto, stagePinsWithFollow(manualPins[st], data?.followPins, auto.map((o) => o.key)));
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const cuttingOrders = useMemo(() => prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"), [all, prio, data, manualOrder, manualPins]);
