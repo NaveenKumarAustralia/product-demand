@@ -40301,10 +40301,8 @@ function FactoryOperationsPanel({
     reset: () => saveManualOrder(st, null),
     custom: Boolean(manualOrder[st]?.length || Object.keys(manualPins[st] ?? {}).length),
   });
-  const pinsFor = (st: FactoryStage) => {
-    const reasons = new Map((data?.aiPlan?.ai ? data.aiPlan.stages[st] ?? [] : []).map((x) => [x.key, x.reason]));
-    return { overrides: data?.overrides ?? {}, aiReason: (o: FactoryOpsOrder) => reasons.get(o.key) || null };
-  };
+  // Koku (9 Dec 2026): no AI reasons on the list, just the order.
+  const pinsFor = (_st: FactoryStage) => ({ overrides: data?.overrides ?? {}, aiReason: (_o: FactoryOpsOrder): string | null => null });
   // Pieces marked "<stage> Done", per order and size → what the next stage can give out.
   const doneAt = (st: FactoryStage) => (o: FactoryOpsOrder): Record<string, number> => {
     const out: Record<string, number> = {};
