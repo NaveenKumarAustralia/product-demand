@@ -790,6 +790,16 @@ Reply with JSON only: {"cutting":[{"key":"...","reason":"short reason in simple 
 function factoryInCuttingList(status: string, _bySize?: Record<string, number>, _cutForOrder?: unknown): boolean {
   return status === "on_order" || status === "on_cutting";
 }
+// Koku (10 Dec 2026): orders already given to a master for cutting (On Cutting,
+// or any hand-over not yet returned) sit at the very top of the Cutting tab, so
+// staff find them first when the cut pieces come back. Then the priority order.
+function factoryCuttingInProgress(status: string | null | undefined, cutForOrder: Record<string, FactoryCutEntry[]> | undefined): boolean {
+  if (status === "on_cutting") return true;
+  return Object.values(cutForOrder ?? {}).some((list) => (list ?? []).some((e) => !e.returnedAt && (Number(e.qty) || 0) > 0));
+}
+function factoryCuttingInProgressFirst<T extends { key: string }>(list: T[], inProgress: (x: T) => boolean): T[] {
+  return [...list.filter(inProgress), ...list.filter((x) => !inProgress(x))];
+}
 // Product titles (lower-case) whose fabric has nothing in stock at all, from
 // the same fabric planner as the Fabric In Stock page.
 async function factoryNoFabricTitles(): Promise<Set<string>> {
@@ -868,6 +878,10 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
     const withFollow = stagePinsWithFollow(keep, followAll, here) ?? {};
     stages[st] = applyFactoryPins(stages[st], withFollow);
     for (const x of stages[st]) if (withFollow[x.key] != null) x.pinnedAt = withFollow[x.key];
+  }
+  {
+    const statusByKey = new Map(data.orders.map((o) => [o.key, o.supplierStatus]));
+    stages.cutting = factoryCuttingInProgressFirst(stages.cutting, (x) => factoryCuttingInProgress(statusByKey.get(x.key), data.stages.cutting[x.key]));
   }
   await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: keptPins as unknown as object }, update: { value: keptPins as unknown as object } });
   // Follow pins live until the order has left every stage.
@@ -40529,7 +40543,11 @@ function FactoryOperationsPanel({
     return applyFactoryPins(auto, stagePinsWithFollow(manualPins[st], data?.followPins, auto.map((o) => o.key)));
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const cuttingOrders = useMemo(() => prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"), [all, prio, data, manualOrder, manualPins]);
+  // Orders already with a master go first (Koku, 10 Dec 2026), then the priority order.
+  const cuttingOrders = useMemo(() => factoryCuttingInProgressFirst(
+    prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"),
+    (o) => factoryCuttingInProgress(o.supplierStatus, data?.stages.cutting[o.key]),
+  ), [all, prio, data, manualOrder, manualPins]);
   // Save a stage's new top-to-bottom order (local first, so it moves instantly).
   const manualFetcher = useFetcher();
   const saveManualOrder = (st: FactoryStage, keys: string[] | null, moved: string[] = []) => {
