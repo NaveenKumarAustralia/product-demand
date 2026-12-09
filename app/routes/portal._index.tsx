@@ -12692,7 +12692,9 @@ async function getReorderReports(shop: string, token: string, since: string, unt
   }
   // Length rows need to know which products have a Length option before the
   // sales are split; the snapshot is cached, so this is usually free.
-  if (!_lengthGroupsByNumeric.size) await getAllShopifyProductsWithInventory(shop, token).catch(() => null);
+  // Never trigger a full catalogue fetch from here (load-burst history): only use
+  // the snapshot when it's already cached. With no Length products this is a no-op.
+  if (!_lengthGroupsByNumeric.size && _reorderStockCache && _reorderStockCache.shop === shop) await getAllShopifyProductsWithInventory(shop, token).catch(() => null);
   // Direct ShopifyQL first (in parallel); dashboard endpoints are the fallback and
   // are only awaited when the direct query failed (never on the hot path).
   const [soldDirect, sellingDaysDirect] = await Promise.all([
