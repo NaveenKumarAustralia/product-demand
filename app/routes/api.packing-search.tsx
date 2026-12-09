@@ -1,6 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { unauthenticated } from "../shopify.server";
+import { splitProductIntoRows } from "../variant-group";
 
 // Find the "Size" selected-option's value. Falls back to "Free Size" for a
 // product that has exactly one variant with no Size option. Returns null
@@ -44,6 +45,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
             id
             title
             featuredImage { url }
+            options { name optionValues { name } }
             variants(first: 100) {
               edges {
                 node {
@@ -61,11 +63,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   `;
 
   const mapJson = (json: any, shop: string) =>
-    (json?.data?.products?.edges ?? []).map((edge: any) => {
+    // Length products come back as one result per length ("X", "X - Tall").
+    (json?.data?.products?.edges ?? []).flatMap((edge: any) => {
+      const allVariants = (edge.node.variants?.edges ?? []).map((e: any) => e.node);
+      return splitProductIntoRows({ id: String(edge.node.id), title: String(edge.node.title ?? ""), options: edge.node.options }, allVariants).map((row) => {
       const seen = new Set<string>();
-      const rawVariants = (edge.node.variants?.edges ?? []).map((e: any) => e.node);
+      const rawVariants: any = row.variants;
       const variants = rawVariants
-        .map((v: any) => ({ raw: v, size: extractSizeLabel(v.selectedOptions, rawVariants.length) }))
+        .map((v: any) => ({ raw: v, size: extractSizeLabel(v.selectedOptions, allVariants.length) }))
         .filter(({ size }: { size: string | null }) => {
           if (!size || seen.has(size)) return false;
           seen.add(size);
@@ -80,14 +85,15 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         .filter((v: any) => v.id && v.title);
 
       return {
-        id: edge.node.id,
+        id: row.id,
         shop,
-        title: edge.node.title,
+        title: row.title,
         imageUrl: edge.node.featuredImage?.url ?? null,
         skus: Array.from(new Set(variants.map((v: any) => v.sku).filter(Boolean))),
         sizes: variants.map((v: any) => v.title),
         variants,
       };
+      });
     });
 
   const shopifyQuery = `title:*${escaped}* OR sku:*${escaped}*`;

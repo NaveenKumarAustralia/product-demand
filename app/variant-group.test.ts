@@ -42,3 +42,31 @@ test("parse round-trips and filters variants", () => {
   assert.equal(variantInGroup(v("M", "Regular").selectedOptions, null, "Regular"), true);
   assert.equal(variantInGroup(v("M").selectedOptions, null, null), true);
 });
+
+import { rowVariantNodes, rowNumericKey, salesRowKey, realProductGid, productGroupInfo } from "./variant-group.ts";
+
+const optsNew = [{ name: "Size", optionValues: [{ name: "S" }, { name: "M" }] }, { name: "Length", optionValues: [{ name: "Regular" }, { name: "Tall" }] }];
+
+test("rowVariantNodes filters by length and relabels to size", () => {
+  const nodes = [v("S", "Regular"), v("S", "Tall"), v("M", "Regular"), v("M", "Tall")];
+  assert.deepEqual(rowVariantNodes(P, optsNew, nodes).map((n) => n.title), ["S", "M"]);
+  const tall = rowVariantNodes(`${P}#length=Tall`, optsNew, nodes);
+  assert.deepEqual(tall.map((n) => n.title), ["S", "M"]);
+  assert.ok(tall.every((n) => n.selectedOptions?.some((o) => o.value === "Tall")));
+  // plain product: untouched
+  const plain = [v("S"), v("M")];
+  assert.equal(rowVariantNodes(P, null, plain), plain);
+  // Tall row but product has no Length anymore: nothing (never load into wrong variant)
+  assert.deepEqual(rowVariantNodes(`${P}#length=Tall`, null, plain), []);
+});
+
+test("row keys keep Regular and Tall apart", () => {
+  assert.equal(rowNumericKey(P), "123");
+  assert.equal(rowNumericKey(`${P}#length=Tall`), "123#length=tall");
+  assert.equal(realProductGid(`${P}#length=Tall`), P);
+  assert.equal(realProductGid("123"), P);
+  const groups = new Map([["123", productGroupInfo(optsNew)!]]);
+  assert.deepEqual(salesRowKey("123", "M / Tall", groups), { key: "123#length=tall", size: "M" });
+  assert.deepEqual(salesRowKey("123", "M / Regular", groups), { key: "123", size: "M" });
+  assert.deepEqual(salesRowKey("999", "M", groups), { key: "999", size: "M" });
+});

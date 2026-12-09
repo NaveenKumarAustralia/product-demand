@@ -27,6 +27,7 @@ import { marketFromDestination, calculatePreorderCapacity } from "../preorder/pr
 import { releaseArrivedPreorders } from "../preorder/preorder-release.server";
 import { deactivatePreorderForDeletedBatch, reconcilePreorderForProduct } from "../preorder/preorder-reconcile.server";
 import { unauthenticated } from "../shopify.server";
+import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions } from "../variant-group";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 
 // Collection shipment + restock-status maps, keyed by NUMERIC product id.
@@ -62,14 +63,14 @@ async function buildCollectionShipmentData(): Promise<CollectionShipmentData> {
     const STATUS_RANK: Record<string, number> = { cancelled: 0, on_order: 1, on_production: 2, ready: 3, in_shipment: 4 };
     for (const o of orders) {
       if (!o.productId || !o.supplierStatus) continue;
-      const num = String(o.productId).replace(/\D/g, "");
+      const num = rowNumericKey(String(o.productId));
       if (!num) continue;
       const cur = restockStatus[num];
       if (!cur || (STATUS_RANK[o.supplierStatus] ?? 0) > (STATUS_RANK[cur] ?? 0)) restockStatus[num] = o.supplierStatus;
     }
     for (const line of lines) {
       if (!line.productId) continue;
-      const prodNum = String(line.productId).replace(/\D/g, "");
+      const prodNum = rowNumericKey(String(line.productId));
       if (!prodNum) continue;
       const ship = (line.packingList.invoiceNumber || line.packingList.title || `${line.packingList.id}`).trim();
       const qtys = normalizeQtys(line.qtys);
@@ -670,7 +671,7 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
     getReorderReports(session.shop, session.accessToken, back(3), iso(untilD), false).catch(() => null),
     getReorderReports(session.shop, session.accessToken, back(90), iso(untilD), false).catch(() => null),
   ]);
-  const numId = (id: string) => id.replace(/[^0-9]/g, "");
+  const numId = (id: string) => rowNumericKey(id);
   const rateOf = (r: typeof r30, id: string, win: number) => {
     const sold = Math.max(0, Number(r.soldByProduct?.[id] ?? 0) || 0);
     const days = Math.max(1, Math.min(win, Number(r.sellingDaysByProd?.[id] ?? win) || win));
@@ -1630,7 +1631,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // everywhere (Packing, exports). Only fetches products that actually have a
   // gap, so once codes exist it stops doing Shopify work.
   if (page === "restock" && allOrders.length) {
-    const toGid = (p: string) => { const t = (p ?? "").trim(); if (t.startsWith("gid://")) return t; const n = t.replace(/\D/g, ""); return n ? `gid://shopify/Product/${n}` : ""; };
+    // Row key: real gid, plus "#length=…" for Length rows (variant-group.ts).
+    const toGid = (p: string) => { const g = realProductGid(p ?? ""); if (!g) return ""; const grp = parseVirtualProductId(p ?? "").group; return grp ? `${g}#length=${encodeURIComponent(grp)}` : g; };
     const gapProductGids = new Set<string>();
     for (const o of allOrders) {
       const pg = toGid(o.productId ?? "");
@@ -1644,24 +1646,28 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       if (sess?.shop && sess.accessToken) {
         type Code = { sku: string | null; barcode: string | null };
         const codesByProduct = new Map<string, { byId: Map<string, Code>; bySize: Map<string, Code> }>();
-        const gids = Array.from(gapProductGids);
+        const rowKeys = Array.from(gapProductGids);
+        const gids = Array.from(new Set(rowKeys.map((k) => realProductGid(k)).filter(Boolean)));
         for (let i = 0; i < gids.length; i += 10) {
-          const res = await shopifyGraphql<{ data?: { nodes?: Array<{ id?: string; variants?: { nodes?: Array<{ id?: string; title?: string; sku?: string | null; barcode?: string | null }> } } | null> } }>(
+          const res = await shopifyGraphql<{ data?: { nodes?: Array<{ id?: string; options?: any; variants?: { nodes?: Array<{ id?: string; title?: string; sku?: string | null; barcode?: string | null; selectedOptions?: Array<{ name?: string; value?: string }> }> } } | null> } }>(
             sess.shop, sess.accessToken,
-            `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id variants(first:50){ nodes { id title sku barcode } } } } }`,
+            `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id options { name optionValues { name } } variants(first:50){ nodes { id title sku barcode selectedOptions { name value } } } } } }`,
             { ids: gids.slice(i, i + 10) },
           ).catch(() => null);
           for (const n of res?.data?.nodes ?? []) {
             if (!n?.id) continue;
-            const byId = new Map<string, Code>();
-            const bySize = new Map<string, Code>();
-            for (const v of n.variants?.nodes ?? []) {
-              const code: Code = { sku: (v.sku ?? "").trim() || null, barcode: (v.barcode ?? "").trim() || null };
-              if (v.id) byId.set(String(v.id), code);
-              const sizeKey = normalizeVariantSizeLabel(String(v.title ?? ""));
-              if (sizeKey) bySize.set(sizeKey, code);
+            // One code map per row (Regular row = real id, Tall row = "#length=Tall").
+            for (const rowKey of rowKeys.filter((k) => realProductGid(k) === n.id)) {
+              const byId = new Map<string, Code>();
+              const bySize = new Map<string, Code>();
+              for (const v of rowVariantNodes(rowKey, n.options, n.variants?.nodes ?? [])) {
+                const code: Code = { sku: (v.sku ?? "").trim() || null, barcode: (v.barcode ?? "").trim() || null };
+                if (v.id) byId.set(String(v.id), code);
+                const sizeKey = normalizeVariantSizeLabel(String(v.title ?? ""));
+                if (sizeKey) bySize.set(sizeKey, code);
+              }
+              codesByProduct.set(rowKey, { byId, bySize });
             }
-            codesByProduct.set(n.id, { byId, bySize });
           }
         }
         for (const o of allOrders) {
@@ -1913,12 +1919,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   ]);
   let orders = filteredOrders;
   if (page === "usa-stock") {
-    const toGid = (p: string) => {
-      const t = (p ?? "").trim();
-      if (t.startsWith("gid://")) return t;
-      const n = t.replace(/\D/g, "");
-      return n ? `gid://shopify/Product/${n}` : "";
-    };
+    // Real Shopify product gid (Length rows "…#length=Tall" → the real product).
+    const toGid = (p: string) => realProductGid(p ?? "");
     const usaOrders = normalizedOrders.filter((order) => usaDestinationValues.has((order.destination ?? "").trim()));
     // 1) REFETCH the live Shopify product type for the USA products — the
     //    authoritative source. Small set, so one batched GraphQL call.
@@ -1969,12 +1971,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // shows. Display-only — the stored value (incl. any manual image on custom
   // rows without a productId) is left untouched.
   if (page === "restock") {
-    const toGid = (p: string) => {
-      const t = (p ?? "").trim();
-      if (t.startsWith("gid://")) return t;
-      const n = t.replace(/\D/g, "");
-      return n ? `gid://shopify/Product/${n}` : "";
-    };
+    // Real Shopify product gid (Length rows "…#length=Tall" → the real product).
+    const toGid = (p: string) => realProductGid(p ?? "");
     const gids = Array.from(new Set(orders.map((o) => toGid(o.productId ?? "")).filter(Boolean)));
     if (gids.length) {
       const sess = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" }, select: { shop: true, accessToken: true } }).catch(() => null);
@@ -3175,7 +3173,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           // batch on the same product intact (overlap-safe). The hourly sweep is
           // the backstop. Fire-and-forget so the load response stays fast.
           const closedOrders = await prisma.supplierOrder.findMany({ where: { id: { in: closedIds } }, select: { productId: true } });
-          const closedProductNums = Array.from(new Set(closedOrders.map((o) => String(o.productId ?? "").replace(/\D/g, "")).filter(Boolean)));
+          const closedProductNums = Array.from(new Set(closedOrders.map((o) => realProductGid(String(o.productId ?? "")).replace(/\D/g, "")).filter(Boolean)));
           for (const pnum of closedProductNums) {
             void reconcilePreorderForProduct(session.shop, pnum).catch((e) => console.warn("[preorder on-load reconcile] failed:", e instanceof Error ? e.message : e));
           }
@@ -4117,7 +4115,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const sellingDaysByProd = reports.sellingDaysByProd;
     const sellingDaysDirect = reports.sellingDaysDirect;
     const lookbackDays = Math.max(1, Math.round((new Date(until).getTime() - new Date(since).getTime()) / 86400000));
-    const numId = (id: string) => id.replace(/[^0-9]/g, "");
+    const numId = (id: string) => rowNumericKey(id);
     const enriched = stockProducts.map((p) => {
       // Product-level sold total (per-size breakdown is loaded lazily on expand).
       const totalSold = Math.max(0, Math.round(Number(soldByProduct?.[numId(p.id)] ?? 0)) || 0);
@@ -4290,7 +4288,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const pt = await shopifyGraphql<{ data?: { product?: { productType?: string } } }>(
         shop, codeSession.accessToken,
         `query($id:ID!){ product(id:$id){ productType } }`,
-        { id: product.id },
+        { id: realProductGid(product.id) },
       ).then((r) => (r?.data?.product?.productType ?? "").trim()).catch(() => "");
       if (pt) resolvedProductType = normalizeProductGroup(pt);
     }
@@ -12477,17 +12475,47 @@ async function fetchReorderVariantSales(productId: string, productTitle: string,
   const key = process.env.PORTAL_API_KEY;
   if (!key) return null;
   const params = new URLSearchParams({ since, until });
-  const numericId = String(productId ?? "").replace(/[^0-9]/g, "");
+  // Length rows: ask for the real product, then keep only this row's length.
+  const numericId = realProductGid(productId).replace(/[^0-9]/g, "");
+  const { group } = parseVirtualProductId(productId);
+  const realTitle = group && productTitle.endsWith(` - ${group}`) ? productTitle.slice(0, -(` - ${group}`).length) : productTitle;
   if (numericId) params.set("productId", numericId);
-  if (productTitle) params.set("productTitle", productTitle);
+  if (realTitle) params.set("productTitle", realTitle);
   try {
     const res = await fetch(`${REORDER_DASHBOARD_URL}/api/reorder/sales-by-variant?${params.toString()}`, { headers: { "X-Portal-Key": key } });
     if (!res.ok) return null;
     const json = await res.json() as { ok?: boolean; rows?: Array<{ variant: string; unitsSold: number }> };
-    return Array.isArray(json.rows) ? json.rows : null;
+    if (!Array.isArray(json.rows)) return null;
+    const groups = numericId ? await lengthGroupsForProduct(numericId) : new Map();
+    if (!groups.size) return json.rows;
+    const want = rowNumericKey(productId);
+    return json.rows
+      .map((r) => { const k = salesRowKey(numericId, String(r.variant ?? ""), groups); return { key: k.key, variant: k.size, unitsSold: r.unitsSold }; })
+      .filter((r) => r.key === want)
+      .map(({ variant, unitsSold }) => ({ variant, unitsSold }));
   } catch {
     return null;
   }
+}
+
+// Length option info for one product, from the snapshot cache or one small
+// Shopify call. Empty map = no Length option (sales stay product-level).
+const _lengthGroupChecked = new Map<string, number>();
+async function lengthGroupsForProduct(numeric: string): Promise<Map<string, { def: string | null; values: string[] }>> {
+  const out = new Map<string, { def: string | null; values: string[] }>();
+  const known = _lengthGroupsByNumeric.get(numeric);
+  if (known) { out.set(numeric, known); return out; }
+  const checkedAt = _lengthGroupChecked.get(numeric);
+  if (checkedAt && Date.now() - checkedAt < REORDER_STOCK_TTL_MS) return out;
+  const sess = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" }, select: { shop: true, accessToken: true } }).catch(() => null);
+  if (!sess?.shop || !sess.accessToken) return out;
+  const json = await shopifyGraphql<{ data?: { product?: { options?: Array<{ name?: string; optionValues?: Array<{ name?: string }> }> } } }>(
+    sess.shop, sess.accessToken, `query($id:ID!){ product(id:$id){ options { name optionValues { name } } } }`, { id: `gid://shopify/Product/${numeric}` },
+  );
+  _lengthGroupChecked.set(numeric, Date.now());
+  const info = productGroupInfo(json?.data?.product?.options);
+  if (info) { _lengthGroupsByNumeric.set(numeric, info); out.set(numeric, info); }
+  return out;
 }
 
 // Bulk sell-through for the whole catalogue in one dashboard call, used by the
@@ -12537,10 +12565,11 @@ async function fetchReorderSalesAllVariantsDirect(shop: string, token: string, s
     const rows = await runReorderShopifyQL(shop, token, `FROM sales SHOW net_items_sold GROUP BY product_id, product_variant_title SINCE ${since} UNTIL ${until} LIMIT 100000`);
     const out: Record<string, Record<string, number>> = {};
     for (const r of rows) {
-      const pid = (r.product_id || "").replace(/[^0-9]/g, "");
-      const variant = (r.product_variant_title || "").trim();
+      const num = (r.product_id || "").replace(/[^0-9]/g, "");
       const units = Math.max(0, parseInt(r.net_items_sold || "0", 10) || 0);
-      if (!pid || units <= 0) continue;
+      if (!num || units <= 0) continue;
+      // Length products: "M / Tall" → row "123#length=tall", size "M".
+      const { key: pid, size: variant } = salesRowKey(num, (r.product_variant_title || "").trim(), _lengthGroupsByNumeric);
       (out[pid] ??= {})[variant] = (out[pid][variant] ?? 0) + units;
     }
     return out;
@@ -12560,13 +12589,18 @@ async function fetchReorderSalesByProductDirect(shop: string, token: string, sin
     // net_sales is after discounts & returns but WITHOUT tax; the store's prices
     // include GST, so add taxes back to get what customers actually paid — the
     // number that compares with the price on the site.
-    const rows = await runReorderShopifyQL(shop, token, `FROM sales SHOW net_items_sold, net_sales, taxes GROUP BY product_id SINCE ${since} UNTIL ${until} LIMIT 100000`);
+    // Products with a Length option are grouped by variant title too, so each
+    // length row (Regular / Tall) gets its own sales. Others stay product-level.
+    const grouped = _lengthGroupsByNumeric;
+    const byVariant = grouped.size > 0;
+    const rows = await runReorderShopifyQL(shop, token, `FROM sales SHOW net_items_sold, net_sales, taxes GROUP BY product_id${byVariant ? ", product_variant_title" : ""} SINCE ${since} UNTIL ${until} LIMIT 100000`);
     const out: Record<string, number> = {};
     const paid: Record<string, number> = {};
     for (const r of rows) {
-      const pid = (r.product_id || "").replace(/[^0-9]/g, "");
+      const num = (r.product_id || "").replace(/[^0-9]/g, "");
       const units = Math.max(0, parseInt(r.net_items_sold || "0", 10) || 0);
-      if (!pid || units <= 0) continue;
+      if (!num || units <= 0) continue;
+      const pid = byVariant ? salesRowKey(num, r.product_variant_title || "", grouped).key : num;
       out[pid] = (out[pid] ?? 0) + units;
       const money = (parseFloat(r.net_sales || "0") || 0) + (parseFloat(r.taxes || "0") || 0);
       paid[pid] = (paid[pid] ?? 0) + money;
@@ -12656,6 +12690,9 @@ async function getReorderReports(shop: string, token: string, since: string, unt
   if (!force && c && c.shop === shop && c.since === since && c.until === until && Date.now() - c.at < REORDER_REPORT_TTL_MS) {
     return c.data;
   }
+  // Length rows need to know which products have a Length option before the
+  // sales are split; the snapshot is cached, so this is usually free.
+  if (!_lengthGroupsByNumeric.size) await getAllShopifyProductsWithInventory(shop, token).catch(() => null);
   // Direct ShopifyQL first (in parallel); dashboard endpoints are the fallback and
   // are only awaited when the direct query failed (never on the hot path).
   const [soldDirect, sellingDaysDirect] = await Promise.all([
@@ -12669,6 +12706,15 @@ async function getReorderReports(shop: string, token: string, since: string, unt
     ? Object.fromEntries(Object.entries(sellingDaysDirect).map(([k, v]) => [k, v.days]))
     : null;
   if (sellingDaysByProd === null) sellingDaysByProd = await fetchReorderSellingDays(since, until);
+  // Selling days are per product; every length row of a product shares them.
+  for (const [num, g] of _lengthGroupsByNumeric) {
+    for (const v of g.values) {
+      const k = rowNumericKey(`gid://shopify/Product/${num}#length=${encodeURIComponent(v)}`);
+      if (k === num) continue;
+      if (sellingDaysByProd && sellingDaysByProd[num] != null && sellingDaysByProd[k] == null) sellingDaysByProd[k] = sellingDaysByProd[num];
+      if (sellingDaysDirect && sellingDaysDirect[num] && !sellingDaysDirect[k]) sellingDaysDirect[k] = sellingDaysDirect[num];
+    }
+  }
   const data: ReorderReports = { soldByProduct, paidByProduct, sellingDaysByProd, sellingDaysDirect };
   // Don't cache a total failure (both null) — let the next load retry.
   if (soldByProduct || sellingDaysByProd) _reorderReportCache = { at: Date.now(), shop, since, until, data };
@@ -12682,6 +12728,9 @@ async function getReorderReports(shop: string, token: string, since: string, unt
 // list so they line up with the sell-through variant labels.
 type ReorderStockProduct = { id: string; title: string; imageUrl: string | null; productType: string; vendor: string; tags: string[]; publishedAt: string | null; sizes: Array<{ size: string; stock: number }>; fullPrice: number | null };
 let _reorderStockCache: { at: number; shop: string; products: ReorderStockProduct[] } | null = null;
+// Products that have a Length option: numeric id → { default length, all lengths }.
+// Filled by the all-products snapshot; used to split sales per length row.
+const _lengthGroupsByNumeric = new Map<string, { def: string | null; values: string[] }>();
 const REORDER_STOCK_TTL_MS = 10 * 60 * 1000;
 async function getAllShopifyProductsWithInventory(shop: string, accessToken: string, force = false): Promise<ReorderStockProduct[]> {
   if (!force && _reorderStockCache && _reorderStockCache.shop === shop && Date.now() - _reorderStockCache.at < REORDER_STOCK_TTL_MS) {
@@ -12701,6 +12750,7 @@ async function getAllShopifyProductsWithInventory(shop: string, accessToken: str
             publishedAt
             createdAt
             featuredImage { url }
+            options { name optionValues { name } }
             variants(first: 100) {
               nodes { title sku inventoryQuantity price compareAtPrice selectedOptions { name value } }
             }
@@ -12711,6 +12761,7 @@ async function getAllShopifyProductsWithInventory(shop: string, accessToken: str
     }
   `;
   const products: ReorderStockProduct[] = [];
+  _lengthGroupsByNumeric.clear();
   let cursor: string | null = null;
   for (let page = 0; page < 40; page++) {   // hard cap ~4000 products
     const json: any = await shopifyGraphql<any>(shop, accessToken, query, { cursor });
@@ -12719,11 +12770,16 @@ async function getAllShopifyProductsWithInventory(shop: string, accessToken: str
     for (const edge of conn.edges ?? []) {
       const node = edge?.node;
       if (!node?.id) continue;
-      const variantNodes: any[] = node.variants?.nodes ?? [];
+      const allVariantNodes: any[] = node.variants?.nodes ?? [];
+      const gInfo = productGroupInfo(node.options);
+      if (gInfo) _lengthGroupsByNumeric.set(String(node.id).replace(/\D/g, ""), gInfo);
+      // A product with a Length option becomes one row per length (variant-group.ts).
+      for (const row of splitProductIntoRows({ id: String(node.id), title: String(node.title ?? ""), options: node.options }, allVariantNodes)) {
+      const variantNodes: any[] = row.variants;
       const seen = new Set<string>();
       const sizes: Array<{ size: string; stock: number }> = [];
       for (const v of variantNodes) {
-        const size = extractShopifySizeLabel(v.selectedOptions, variantNodes.length);
+        const size = extractShopifySizeLabel(v.selectedOptions, allVariantNodes.length);
         if (!size || seen.has(size)) continue;
         seen.add(size);
         sizes.push({ size, stock: Math.max(0, Number(v.inventoryQuantity ?? 0) || 0) });
@@ -12735,7 +12791,8 @@ async function getAllShopifyProductsWithInventory(shop: string, accessToken: str
         const pr = Math.max(Number(v.price) || 0, Number(v.compareAtPrice) || 0);
         if (pr > 0 && (fullPrice == null || pr > fullPrice)) fullPrice = pr;
       }
-      products.push({ fullPrice, id: String(node.id), title: String(node.title ?? ""), productType: String(node.productType ?? "").trim(), vendor: String(node.vendor ?? "").trim(), tags: Array.isArray(node.tags) ? node.tags.map((t: unknown) => String(t)) : [], publishedAt: node.publishedAt ?? node.createdAt ?? null, imageUrl: node.featuredImage?.url ?? null, sizes });
+      products.push({ fullPrice, id: row.id, title: row.title, productType: String(node.productType ?? "").trim(), vendor: String(node.vendor ?? "").trim(), tags: Array.isArray(node.tags) ? node.tags.map((t: unknown) => String(t)) : [], publishedAt: node.publishedAt ?? node.createdAt ?? null, imageUrl: node.featuredImage?.url ?? null, sizes });
+      }
     }
     if (!conn.pageInfo?.hasNextPage) break;
     cursor = conn.pageInfo.endCursor ?? null;
@@ -12771,6 +12828,7 @@ async function searchShopifyProducts(query: string): Promise<ShopifySearchProduc
             id
             title
             featuredImage { url }
+            options { name optionValues { name } }
             variants(first: 100) {
               edges {
                 node {
@@ -12787,12 +12845,16 @@ async function searchShopifyProducts(query: string): Promise<ShopifySearchProduc
     }
   `;
 
-  const mapProducts = (json: any): ShopifySearchProduct[] => (json?.data?.products?.edges ?? []).map((edge: any) => {
-    const rawVariants: any[] = (edge.node.variants?.edges ?? []).map((variantEdge: any) => variantEdge.node);
+  // A product with a Length option comes back as one result per length
+  // ("X" = Regular, "X - Tall"), each with only its own size variants.
+  const mapProducts = (json: any): ShopifySearchProduct[] => (json?.data?.products?.edges ?? []).flatMap((edge: any) => {
+    const allVariants: any[] = (edge.node.variants?.edges ?? []).map((variantEdge: any) => variantEdge.node);
+    return splitProductIntoRows({ id: String(edge.node.id), title: String(edge.node.title ?? ""), options: edge.node.options }, allVariants).map((row) => {
+    const rawVariants: any[] = row.variants;
 
     const seen = new Set<string>();
     const sizeVariants = rawVariants
-      .map((v: any) => ({ raw: v, sizeValue: extractShopifySizeLabel(v.selectedOptions, rawVariants.length) }))
+      .map((v: any) => ({ raw: v, sizeValue: extractShopifySizeLabel(v.selectedOptions, allVariants.length) }))
       .filter(({ sizeValue }) => {
         if (!sizeValue || seen.has(sizeValue)) return false;
         seen.add(sizeValue);
@@ -12807,14 +12869,15 @@ async function searchShopifyProducts(query: string): Promise<ShopifySearchProduc
       .filter((v: ShopifyVariantInfo) => v.id && v.title);
 
     return {
-      id: edge.node.id,
+      id: row.id,
       shop: session.shop,
-      title: edge.node.title,
+      title: row.title,
       imageUrl: edge.node.featuredImage?.url ?? null,
       skus: Array.from(new Set(sizeVariants.map((v: ShopifyVariantInfo) => v.sku).filter(Boolean))),
       sizes: sizeVariants.map((v: ShopifyVariantInfo) => v.title),
       variants: sizeVariants,
     };
+    });
   });
 
   const needle = trimmedQuery.toLowerCase();
@@ -12894,11 +12957,13 @@ async function getShopifyProductVariants(shop: string, productId: string): Promi
   const graphqlQuery = `
     query ProductVariants($id: ID!) {
       product(id: $id) {
+        options { name optionValues { name } }
         variants(first: 100) {
           nodes {
             id
             title
             sku
+            selectedOptions { name value }
             inventoryItem {
               inventoryLevels(first: 20) {
                 nodes {
@@ -12914,8 +12979,9 @@ async function getShopifyProductVariants(shop: string, productId: string): Promi
       }
     }
   `;
+  // Length option: keep only this row's length, titled by size (variant-group.ts).
   const mapVariants = (json: any): ShopifyVariantInfo[] =>
-    (json.data?.product?.variants?.nodes ?? [])
+    rowVariantNodes(productId, json.data?.product?.options, json.data?.product?.variants?.nodes ?? [])
       .map((variant: any) => ({
         id: String(variant.id ?? ""),
         title: String(variant.title ?? ""),
@@ -12932,7 +12998,7 @@ async function getShopifyProductVariants(shop: string, productId: string): Promi
           "Content-Type": "application/json",
           "X-Shopify-Access-Token": session.accessToken,
         },
-        body: JSON.stringify({ query: graphqlQuery, variables: { id: productId } }),
+        body: JSON.stringify({ query: graphqlQuery, variables: { id: realProductGid(productId) } }),
       });
       if (!response.ok) return [];
       return mapVariants(await response.json());
@@ -12943,7 +13009,7 @@ async function getShopifyProductVariants(shop: string, productId: string): Promi
 
   try {
     const { admin } = await unauthenticated.admin(session.shop);
-    const response = await admin.graphql(graphqlQuery, { variables: { id: productId } });
+    const response = await admin.graphql(graphqlQuery, { variables: { id: realProductGid(productId) } });
     const variants = mapVariants(await response.json());
     if (variants.length) return variants;
     return directFetch();
@@ -13008,11 +13074,12 @@ async function getShopifyVariantCodes(shop: string, accessToken: string, product
   }>(shop, accessToken, `
     query VariantCodes($id: ID!) {
       product(id: $id) {
-        variants(first: 100) { nodes { id title sku barcode } }
+        options { name optionValues { name } }
+        variants(first: 100) { nodes { id title sku barcode selectedOptions { name value } } }
       }
     }
-  `, { id: productId });
-  return (json?.data?.product?.variants?.nodes ?? [])
+  `, { id: realProductGid(productId) });
+  return rowVariantNodes(productId, (json?.data?.product as any)?.options, (json?.data?.product?.variants?.nodes ?? []) as Array<{ id?: string; title?: string; sku?: string | null; barcode?: string | null; selectedOptions?: Array<{ name?: string; value?: string }> }>)
     .map((v) => ({
       id: String(v.id ?? ""),
       title: String(v.title ?? ""),
@@ -13029,10 +13096,12 @@ async function getShopifyProductTitleImage(shop: string, accessToken: string, pr
   const json = await shopifyGraphql<{ data?: { product?: { title?: string | null; featuredImage?: { url?: string | null } | null } } }>(
     shop, accessToken,
     `query ProductTitleImage($id: ID!) { product(id: $id) { title featuredImage { url } } }`,
-    { id: productId },
+    { id: realProductGid(productId) },
   );
   const p = json?.data?.product;
-  return { title: (p?.title ?? "").trim() || null, imageUrl: (p?.featuredImage?.url ?? "").trim() || null };
+  const { group } = parseVirtualProductId(productId);
+  const t = (p?.title ?? "").trim();
+  return { title: t ? (group ? `${t} - ${group}` : t) : null, imageUrl: (p?.featuredImage?.url ?? "").trim() || null };
 }
 
 async function shopifyGraphql<T>(
@@ -13220,6 +13289,7 @@ async function getShopifyInventoryVariants(shop: string, productId: string): Pro
   const graphqlQuery = `
     query ProductInventoryVariants($id: ID!) {
       product(id: $id) {
+        options { name optionValues { name } }
         variants(first: 100) {
           nodes {
             id
@@ -13242,8 +13312,8 @@ async function getShopifyInventoryVariants(shop: string, productId: string): Pro
       }
     }
   `;
-  const json = await shopifyGraphql<any>(session.shop, session.accessToken, graphqlQuery, { id: productId });
-  return mapInventoryVariantNodes(json?.data?.product?.variants?.nodes ?? []);
+  const json = await shopifyGraphql<any>(session.shop, session.accessToken, graphqlQuery, { id: realProductGid(productId) });
+  return mapInventoryVariantNodes(rowVariantNodes(productId, json?.data?.product?.options, json?.data?.product?.variants?.nodes ?? []));
 }
 
 /**
@@ -13293,6 +13363,7 @@ async function getShopifyProductForLoad(
     query ProductForLoad($id: ID!) {
       product(id: $id) {
         title
+        options { name optionValues { name } }
         variants(first: 100) {
           nodes {
             id
@@ -13310,10 +13381,14 @@ async function getShopifyProductForLoad(
       }
     }
   `;
-  const json = await shopifyGraphql<any>(shop, accessToken, graphqlQuery, { id: productId });
+  const json = await shopifyGraphql<any>(shop, accessToken, graphqlQuery, { id: realProductGid(productId) });
+  // A Length row ("…#length=Tall") gets its row title ("X - Tall") so the
+  // mislinked-row guard compares like with like, and only its own variants.
+  const { group } = parseVirtualProductId(productId);
+  const realTitle: string | null = json?.data?.product?.title ?? null;
   return {
-    title: json?.data?.product?.title ?? null,
-    variants: mapInventoryVariantNodes(json?.data?.product?.variants?.nodes ?? []),
+    title: realTitle && group ? `${realTitle} - ${group}` : realTitle,
+    variants: mapInventoryVariantNodes(rowVariantNodes(productId, json?.data?.product?.options, json?.data?.product?.variants?.nodes ?? [])),
   };
 }
 
@@ -34575,7 +34650,7 @@ function PackingListLineRow({
         <PackingTd rowIndex={rowIndex} colIndex={11 + sizes.length} center>
           {isAdmin && line.productId && shopDomain ? (
             <a
-              href={`https://${shopDomain}/admin/products/${line.productId.replace(/^gid:\/\/shopify\/Product\//, "")}`}
+              href={`https://${shopDomain}/admin/products/${realProductGid(line.productId).replace(/\D/g, "")}`}
               target="_blank"
               rel="noopener noreferrer"
               title="Open product in Shopify admin"
@@ -34729,7 +34804,7 @@ function PackingCombinedRow({
   const allSizesLoaded = Object.entries(row.qtys).every(([size, qty]) => qty <= 0 || isLoadedForSize(size));
   const canLoadThisRow = isAdmin && Boolean(row.productId) && !row.isCustom && !allSizesLoaded;
   const adminUrl = isAdmin && row.productId && shopDomain
-    ? `https://${shopDomain}/admin/products/${row.productId.replace(/^gid:\/\/shopify\/Product\//, "")}`
+    ? `https://${shopDomain}/admin/products/${realProductGid(row.productId).replace(/\D/g, "")}`
     : null;
   const total = packingTotal(row.qtys);
   const value = total * (row.totalPrice / Math.max(1, row.boxNumbers.length || 1));
@@ -38742,7 +38817,7 @@ function JJOrderRow({
 // column choice persists in localStorage.
 const USA_COLS_KEY = "usa-stock-cols-v1";
 function usaAdminProductUrl(productId: string, shopDomain: string | null): string {
-  const numeric = productId.replace(/^gid:\/\/shopify\/Product\//, "").replace(/\D/g, "");
+  const numeric = realProductGid(productId).replace(/\D/g, "");
   if (!numeric) return "";
   const domain = (shopDomain ?? "").trim();
   // store.myshopify.com/admin lets Shopify resolve the correct store itself.

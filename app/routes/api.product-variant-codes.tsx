@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { realProductGid, rowVariantNodes } from "../variant-group";
 
 // On-demand Shopify variant SKU + barcode for a single product. Used by the
 // "Print barcodes" popup to fill in any barcodes the portal is missing (they
@@ -15,11 +16,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   }).catch(() => null);
   if (!session?.shop || !session.accessToken) return Response.json({ variants: [], error: "no_session" });
 
-  const numeric = productId.replace(/\D/g, "");
-  const gid = productId.startsWith("gid://") ? productId : (numeric ? `gid://shopify/Product/${numeric}` : "");
+  // Length rows ("…#length=Tall") → the real product, this length only.
+  const gid = realProductGid(productId);
   if (!gid) return Response.json({ variants: [] });
 
-  const gql = `query VariantCodes($id: ID!) { product(id: $id) { variants(first: 100) { nodes { title sku barcode selectedOptions { name value } } } } }`;
+  const gql = `query VariantCodes($id: ID!) { product(id: $id) { options { name optionValues { name } } variants(first: 100) { nodes { title sku barcode selectedOptions { name value } } } } }`;
   let json: { data?: { product?: { variants?: { nodes?: unknown[] } } } } | null = null;
   try {
     const res = await fetch(`https://${session.shop}/admin/api/2025-10/graphql.json`, {
@@ -32,7 +33,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     console.warn("[api.product-variant-codes] graphql failed:", e);
   }
 
-  const nodes = (json?.data?.product?.variants?.nodes ?? []) as Array<{
+  const nodes = rowVariantNodes(productId, (json?.data?.product as { options?: Array<{ name?: string; optionValues?: Array<{ name?: string }> }> } | undefined)?.options, (json?.data?.product?.variants?.nodes ?? []) as Array<{ title?: string; selectedOptions?: Array<{ name?: string; value?: string }> }>) as Array<{
     title?: string; sku?: string | null; barcode?: string | null;
     selectedOptions?: Array<{ name?: string; value?: string }>;
   }>;

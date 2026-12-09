@@ -1,6 +1,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { requirePreorderPortalUser } from "../preorder/preorder-portal-auth.server";
+import { rowNumericKey } from "../variant-group";
 
 // Admin READ-ONLY audit. Between 2026-10-20 and 2026-10-23 the restock page's
 // "in shipment" linking rebuilt a product's packing-list line from the restock
@@ -34,7 +35,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     where: { packingListId: { not: null }, productId: { not: "" } },
     select: { packingListId: true, productId: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
   });
-  const numOf = (s: unknown) => String(s ?? "").replace(/\D/g, "");
+  // Row key: keeps Regular and Tall (Length option) rows apart.
+  const numOf = (s: unknown) => rowNumericKey(String(s ?? ""));
   const orderSumByKey = new Map<string, number>(); // `${listId}::${numericProductId}` → total ordered
   for (const o of linkedOrders) {
     if (o.packingListId == null) continue;

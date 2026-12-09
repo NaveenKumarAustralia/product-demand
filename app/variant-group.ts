@@ -84,6 +84,84 @@ export function isVirtualProductId(id: string): boolean {
   return String(id ?? "").includes(VIRTUAL_MARK);
 }
 
+/** The real Shopify product id behind a row id (unchanged for normal ids). */
+export function realProductId(id: string): string {
+  return parseVirtualProductId(id).realId;
+}
+
+/** Real Shopify product gid for any row id / numeric id; "" if none. */
+export function realProductGid(id: string): string {
+  const real = realProductId(String(id ?? "").trim());
+  if (real.startsWith("gid://shopify/Product/")) return real;
+  const n = real.replace(/\D/g, "");
+  return n ? `gid://shopify/Product/${n}` : "";
+}
+
+/**
+ * Key used for maps that are keyed by NUMERIC product id (sales, stock, ship
+ * detail). Normal rows: "123". Length rows: "123#length=tall". Never collides
+ * with the Regular row.
+ */
+export function rowNumericKey(id: string): string {
+  const { realId, group } = parseVirtualProductId(String(id ?? ""));
+  const n = realId.replace(/\D/g, "");
+  if (!n) return "";
+  return group ? `${n}${VIRTUAL_MARK}${group.trim().toLowerCase()}` : n;
+}
+
+/**
+ * Filter a product's variant nodes to one row and relabel them to the plain
+ * size ("M") so the rest of the portal keeps working on size-only titles.
+ *
+ * - Product with no Length option: nodes returned unchanged (today's behaviour).
+ * - Product with a Length option: only the row's length, title = Size value.
+ * - Length row id but the product no longer has that length: [] (never push
+ *   stock into the wrong length).
+ */
+export function rowVariantNodes<V extends { title?: string | null; selectedOptions?: SelectedOption[] | null }>(
+  rowId: string,
+  productOptions: Parameters<typeof defaultGroup>[0],
+  nodes: V[],
+): V[] {
+  const { group } = parseVirtualProductId(String(rowId ?? ""));
+  const hasGroup = nodes.some((n) => groupFromOptions(n.selectedOptions) != null);
+  if (!hasGroup) return group ? [] : nodes;
+  const def = defaultGroup(productOptions) ?? groupFromOptions(nodes[0]?.selectedOptions);
+  return nodes
+    .filter((n) => variantInGroup(n.selectedOptions, group, def))
+    .map((n) => ({ ...n, title: sizeFromOptions(n.selectedOptions) ?? n.title }));
+}
+
+/**
+ * Sales rows come back as (product_id, product_variant_title). For a product
+ * with a Length option the variant title is "M / Tall". Return the row key
+ * (rowNumericKey form) and plain size for one sales row.
+ * `groups` maps numeric product id → { def, values } for products that have a
+ * Length option; others pass through unchanged.
+ */
+export function salesRowKey(
+  numericProductId: string,
+  variantTitle: string,
+  groups: Map<string, { def: string | null; values: string[] }>,
+): { key: string; size: string } {
+  const g = groups.get(numericProductId);
+  const title = String(variantTitle ?? "").trim();
+  if (!g) return { key: numericProductId, size: title };
+  const parts = title.split(" / ").map((p) => p.trim());
+  const lengthPart = parts.find((p) => g.values.some((v) => v.toLowerCase() === p.toLowerCase())) ?? null;
+  const size = parts.filter((p) => p !== lengthPart).join(" / ") || title;
+  const isDefault = !lengthPart || (g.def != null && lengthPart.toLowerCase() === g.def.toLowerCase());
+  return { key: isDefault ? numericProductId : `${numericProductId}${VIRTUAL_MARK}${lengthPart!.toLowerCase()}`, size };
+}
+
+/** Length option info for a product (null when it has none). */
+export function productGroupInfo(productOptions: Array<{ name?: string | null; values?: string[] | null; optionValues?: Array<{ name?: string | null }> | null }> | null | undefined): { def: string | null; values: string[] } | null {
+  const opt = (productOptions ?? []).find((o) => isGroupOptionName(o?.name));
+  if (!opt) return null;
+  const values = (opt.values ?? (opt.optionValues ?? []).map((v) => String(v?.name ?? ""))).map((v) => String(v).trim()).filter(Boolean);
+  return { def: values[0] ?? null, values };
+}
+
 function sameGroup(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
 }

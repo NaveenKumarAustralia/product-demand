@@ -2,6 +2,7 @@ import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { requirePreorderPortalUser } from "../preorder/preorder-portal-auth.server";
 import { getOfflineToken } from "../preorder/preorder-fulfillment.server";
+import { realProductGid, rowVariantNodes } from "../variant-group";
 
 // Admin "Unload packing-list inventory" — cleanly reverses an ACCIDENTAL "Load
 // inventory" for ONE packing list. It subtracts from Shopify exactly what that
@@ -64,6 +65,7 @@ async function getVariants(shop: string, token: string, productId: string): Prom
   const json = await graphql<any>(shop, token, `
     query UnloadVariants($id: ID!) {
       product(id: $id) {
+        options { name optionValues { name } }
         variants(first: 100) {
           nodes {
             id title
@@ -73,8 +75,9 @@ async function getVariants(shop: string, token: string, productId: string): Prom
         }
       }
     }
-  `, { id: productId.startsWith("gid://") ? productId : `gid://shopify/Product/${productId.replace(/\D/g, "")}` });
-  const nodes: any[] = json?.data?.product?.variants?.nodes ?? [];
+  `, { id: realProductGid(productId) });
+  // Length rows ("…#length=Tall"): only that length, titled by size.
+  const nodes: any[] = rowVariantNodes(productId, json?.data?.product?.options, json?.data?.product?.variants?.nodes ?? []);
   const isFreeSize = nodes.length === 1 && (() => {
     const opts = (nodes[0]?.selectedOptions ?? []) as { name?: string; value?: string }[];
     if (!opts.length) return true;

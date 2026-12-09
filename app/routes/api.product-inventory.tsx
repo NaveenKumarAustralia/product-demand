@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { realProductGid, rowVariantNodes } from "../variant-group";
 
 // On-demand Shopify variant inventory for a single product. Called when
 // staff click the ▼ on a restock row to expand the "Shopify available"
@@ -78,6 +79,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const gql = `#graphql
     query ProductInventory($id: ID!) {
       product(id: $id) {
+        options { name optionValues { name } }
         variants(first: 100) {
           nodes {
             id
@@ -105,14 +107,15 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         "Content-Type": "application/json",
         "X-Shopify-Access-Token": session.accessToken,
       },
-      body: JSON.stringify({ query: gql, variables: { id: productId } }),
+      body: JSON.stringify({ query: gql, variables: { id: realProductGid(productId) } }),
     });
     if (res.ok) json = await res.json();
   } catch (e) {
     console.warn("[api.product-inventory] graphql failed:", e);
   }
 
-  const nodes = (json?.data?.product?.variants?.nodes ?? []) as Array<{
+  // Length rows: only this row's length, titled by size (variant-group.ts).
+  const nodes = rowVariantNodes(productId, (json?.data?.product as { options?: Array<{ name?: string; optionValues?: Array<{ name?: string }> }> } | undefined)?.options, (json?.data?.product?.variants?.nodes ?? []) as Array<{ title?: string; selectedOptions?: Array<{ name?: string; value?: string }> }>) as Array<{
     title?: string;
     selectedOptions?: Array<{ name?: string; value?: string }>;
     inventoryItem?: {

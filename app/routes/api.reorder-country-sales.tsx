@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { productGroupInfo, realProductGid, rowNumericKey, salesRowKey } from "../variant-group";
 
 // Per-variant, per-country units sold for one product over a date range, for the
 // Reorder Planner's expanded breakdown. Uses ShopifyQL (same as the dashboard),
@@ -55,6 +56,22 @@ async function runShopifyQL(shop: string, token: string, shopifyql: string): Pro
   });
 }
 
+// Length option info for one product (empty map when it has none).
+async function lengthGroupsFor(shop: string, token: string, numeric: string): Promise<Map<string, { def: string | null; values: string[] }>> {
+  const out = new Map<string, { def: string | null; values: string[] }>();
+  try {
+    const res = await fetch(`https://${shop}/admin/api/2025-10/graphql.json`, {
+      method: "POST",
+      headers: { "X-Shopify-Access-Token": token, "Content-Type": "application/json" },
+      body: JSON.stringify({ query: `query($id:ID!){ product(id:$id){ options { name optionValues { name } } } }`, variables: { id: `gid://shopify/Product/${numeric}` } }),
+    });
+    const json = await res.json() as { data?: { product?: { options?: Array<{ name?: string; optionValues?: Array<{ name?: string }> }> } } };
+    const info = productGroupInfo(json.data?.product?.options);
+    if (info) out.set(numeric, info);
+  } catch { /* no split on failure: product-level rows as before */ }
+  return out;
+}
+
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const url = new URL(request.url);
   const productId = (url.searchParams.get("productId") ?? "").trim();
@@ -65,10 +82,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
   if (!session?.shop || !session.accessToken) return Response.json({ ok: false, rows: [], error: "no_session" });
 
-  const numeric = productId.replace(/[^0-9]/g, "");
+  // Length rows ("…#length=Tall"): query the real product, keep only that length.
+  const rowKey = rowNumericKey(productId);
+  const numeric = realProductGid(productId).replace(/[^0-9]/g, "");
   if (!numeric) return Response.json({ ok: true, rows: [] });
 
-  const cacheKey = `${session.shop}:${numeric}:${since}:${until}`;
+  const cacheKey = `${session.shop}:${rowKey}:${since}:${until}`;
   const cachedRows = getCachedRows(cacheKey);
   if (cachedRows) {
     return Response.json(
@@ -82,13 +101,19 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       session.shop, session.accessToken,
       `FROM sales SHOW net_items_sold WHERE product_id = ${numeric} GROUP BY product_variant_title, shipping_country SINCE ${since} UNTIL ${until}`,
     );
+    const groups = await lengthGroupsFor(session.shop, session.accessToken, numeric);
     const out: CountrySalesRow[] = rows
-      .map((r) => ({
-        variant: (r.product_variant_title || "").trim(),
-        country: (r.shipping_country || "Unknown").trim() || "Unknown",
-        units: Math.max(0, parseInt(r.net_items_sold || "0", 10) || 0),
-      }))
-      .filter((r) => r.units > 0);
+      .map((r) => {
+        const split = salesRowKey(numeric, (r.product_variant_title || "").trim(), groups);
+        return {
+          key: split.key,
+          variant: split.size,
+          country: (r.shipping_country || "Unknown").trim() || "Unknown",
+          units: Math.max(0, parseInt(r.net_items_sold || "0", 10) || 0),
+        };
+      })
+      .filter((r) => r.units > 0 && r.key === rowKey)
+      .map(({ key: _k, ...rest }) => rest);
     setCachedRows(cacheKey, out);
     return Response.json(
       { ok: true, rows: out, cached: false },
