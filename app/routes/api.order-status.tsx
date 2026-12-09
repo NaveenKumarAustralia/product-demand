@@ -154,7 +154,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   try {
     const [orders, usersSetting, restockSettingsSetting] = await Promise.all([
       prisma.supplierOrder.findMany({
-        where: { shop, productId, status: "open" },
+        // Include the product's Length rows ("<gid>#length=Tall") so the block
+        // shows on-order for every length of the product.
+        where: { shop, status: "open", OR: [{ productId }, { productId: { startsWith: `${productId}#length=` } }] },
         select: {
           id: true,
           supplier: true,
