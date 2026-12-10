@@ -78,6 +78,8 @@ export async function syncSampleIterationMessages({
     data: taggedUsers.map((user) => ({
       userId: user.id,
       userName: user.name,
+      // Saved as a samples note so links and labels go to Samples, not Restock.
+      entityType: "sample_iteration",
       orderId: iterationId,
       field: "sample_notes",
       fromName: fromName || null,

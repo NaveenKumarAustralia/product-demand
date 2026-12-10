@@ -2364,26 +2364,35 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         .filter((t) => t.assigneeId === currentUser.id && !t.done)
         .map((t) => ({ id: t.id, text: t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
     : [];
-  // Important coms: what each tagged comment is answering — the note it
-  // replies to, or the to-do it was written under. messageId → { by, text }.
+  // Important coms: the message just before each tagged comment in its
+  // thread (shown under it). messageId → { by, text }.
   const messageContext: Record<number, { by: string | null; text: string }> = {};
   if (currentUser && messages.length) {
     try {
       const taskById = new Map(allTasksForMe.map((t) => [t.id, t] as const));
-      const msgList = messages as Array<{ id: number; parentMessageId?: number | null; entityType?: string; field?: string }>;
-      const parentIds = [...new Set(msgList.map((m) => m.parentMessageId).filter((x): x is number => typeof x === "number"))];
-      const parents: Array<{ id: number; body: string; fromName: string | null }> = parentIds.length
-        ? await prisma.portalMessage.findMany({ where: { id: { in: parentIds } }, select: { id: true, body: true, fromName: true } })
-        : [];
-      const parentById = new Map(parents.map((p) => [p.id, p] as const));
-      for (const m of msgList) {
-        const parent = m.parentMessageId ? parentById.get(m.parentMessageId) : undefined;
-        if (parent) { messageContext[m.id] = { by: parent.fromName ?? null, text: parent.body }; continue; }
-        if (m.entityType === "collection_task" && (m.field ?? "").startsWith("task:")) {
-          const t = taskById.get(String(m.field).slice(5));
-          if (t) messageContext[m.id] = { by: t.createdBy ?? null, text: t.text };
+      const msgList = messages as Array<{ id: number; parentMessageId?: number | null; entityType?: string; entityKey?: string | null; orderId?: number; field?: string; createdAt?: string | Date; body?: string }>;
+      await Promise.all(msgList.slice(0, 40).map(async (m) => {
+        const before = m.createdAt ? new Date(m.createdAt) : new Date();
+        let prev: { body: string; fromName: string | null } | null = null;
+        if (m.parentMessageId) {
+          // Reply thread: the note itself + its replies, latest one before this.
+          prev = await prisma.portalMessage.findFirst({
+            where: { OR: [{ id: m.parentMessageId }, { parentMessageId: m.parentMessageId }], createdAt: { lt: before }, NOT: { body: m.body ?? "" } },
+            orderBy: { createdAt: "desc" }, select: { body: true, fromName: true },
+          }) as { body: string; fromName: string | null } | null;
+        } else if (m.entityType === "collection_task" && (m.field ?? "").startsWith("task:")) {
+          // To-do replies: the reply before this one, else the to-do itself.
+          prev = await prisma.portalMessage.findFirst({
+            where: { entityType: "collection_task", entityKey: m.entityKey ?? null, field: m.field, createdAt: { lt: before } },
+            orderBy: { createdAt: "desc" }, select: { body: true, fromName: true },
+          }) as { body: string; fromName: string | null } | null;
+          if (!prev) {
+            const t = taskById.get(String(m.field).slice(5));
+            if (t) prev = { body: t.text, fromName: t.createdBy ?? null };
+          }
         }
-      }
+        if (prev) messageContext[m.id] = { by: prev.fromName ?? null, text: prev.body };
+      }));
     } catch (e) { console.warn("[important coms] context failed:", e); }
   }
   // The "All Notes" page (?page=notes): every note/message in the system, so a
@@ -19270,7 +19279,12 @@ function formatFieldLabel(field: string): string {
 }
 
 function portalMessageHref(m: PortalMessageItem): string {
-  const entityType = (m as PortalMessageItem & { entityType?: string }).entityType || "supplier_order";
+  const rawType = (m as PortalMessageItem & { entityType?: string }).entityType || "supplier_order";
+  // Sample notes were saved without their "samples" label — treat by field.
+  const entityType = m.field === "sample_notes" ? "sample_iteration" : rawType;
+  if (entityType === "sample_iteration") {
+    return `/portal?${new URLSearchParams({ page: "samples", sampleIteration: String(m.orderId) }).toString()}`;
+  }
   const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
   // A to-do on a collection's notes opens that collection with its notes up.
   if (entityType === "collection_task" && entityKey.startsWith("group:")) {
@@ -19379,7 +19393,7 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
   // Which part of the portal a line lives in, e.g. "Collections · Deep Forest".
   const areaOf = (i: (typeof items)[number]): string => {
     if (i.kind === "task") return ["Collections", i.task.scopeName].filter(Boolean).join(" · ");
-    const et = i.msg.entityType || "supplier_order";
+    const et = i.msg.field === "sample_notes" ? "sample_iteration" : (i.msg.entityType || "supplier_order");
     const area = et.startsWith("collection_") ? "Collections"
       : et === "colour_print" ? "Colour prints"
       : et === "sample_iteration" ? "Samples"
@@ -19402,14 +19416,14 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
           <button type="button" onClick={() => tick(i)} aria-label="Tick off" title="Tick off — clears it"
             style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px solid #c9a227", background: "transparent", cursor: "pointer", flexShrink: 0, marginTop: 4, padding: 0 }} />
           <div style={{ flex: 1, minWidth: 0 }}>
-            {/* What this comment is answering: the original note or to-do. */}
+            <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
+            {/* The message just before this one in its thread. */}
             {i.kind === "tag" && context[i.msg.id] && (
-              <div style={{ fontSize: 12.5, color: "#78716c", borderLeft: "3px solid #e7d8a8", paddingLeft: 8, margin: "0 0 4px", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                <span style={{ fontWeight: 700 }}>{context[i.msg.id].by ? `${context[i.msg.id].by} asked:` : "Original:"}</span>{" "}
+              <div style={{ fontSize: 12.5, color: "#78716c", borderLeft: "3px solid #e7d8a8", paddingLeft: 8, margin: "4px 0 2px", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                <span style={{ fontWeight: 700 }}>{context[i.msg.id].by ? `Before this, ${context[i.msg.id].by}:` : "Before this:"}</span>{" "}
                 {context[i.msg.id].text.length > 280 ? `${context[i.msg.id].text.slice(0, 280)}…` : context[i.msg.id].text}
               </div>
             )}
-            <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
             <div style={{ fontSize: 12, color: "#a8a29e", marginTop: 1 }}>{[who ? `from ${who}` : "", i.kind === "tag" ? fmt(i.msg.createdAt) : ""].filter(Boolean).join(" · ")}{sent.has(i.key) ? " · reply sent ✓" : ""}</div>
           </div>
           <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
@@ -19570,8 +19584,8 @@ function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]
 type AllNoteItem = { id: number; fromName: string | null; userName: string; body: string; productTitle: string | null; entityType: string; orderId: number; entityKey: string | null; field: string; createdAt: string; readAt: string | null };
 function noteThreadHref(n: AllNoteItem): string {
   const entityType = n.entityType || "supplier_order";
-  // Collection notes / to-dos open the collection they came from.
-  if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet") {
+  // Collection notes / to-dos and sample notes open where they came from.
+  if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet" || entityType === "sample_iteration" || n.field === "sample_notes") {
     return portalMessageHref(n as unknown as PortalMessageItem);
   }
   if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
@@ -20226,6 +20240,14 @@ function SamplesPanel({
   // Track IDs removed this session so loader re-runs can't restore them
   const deletedIds = useRef<Set<number>>(new Set());
   const [selectedSampleId, setSelectedSampleId] = useState<number | null>(null);
+  // Opened from a note (?sampleIteration=<id>): open that sample's drawer.
+  const [sampleSearchParams] = useSearchParams();
+  const sampleIterationParam = Number(sampleSearchParams.get("sampleIteration") ?? "") || null;
+  useEffect(() => {
+    if (!sampleIterationParam) return;
+    const hit = samples.find((sm) => sm.iterations.some((it) => it.id === sampleIterationParam));
+    if (hit) setSelectedSampleId(hit.id);
+  }, [sampleIterationParam, samples]);
   const [gridColumns, setGridColumns] = useState<3 | 4 | 5 | 6>(6);
   const [dragSampleId, setDragSampleId] = useState<number | null>(null);
   const [dragOverSampleId, setDragOverSampleId] = useState<number | null>(null);
