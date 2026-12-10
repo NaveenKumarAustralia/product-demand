@@ -2699,7 +2699,14 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     messages,
     messageUnreadTotal,
     myOpenTasks,
-    allNotes,
+    // Collection notes missing a collection name get it from the folder list.
+    allNotes: (() => {
+      if (!allNotes.length) return allNotes;
+      const names = new Map(normalizeCollectionGroups(wrap(COLLECTION_GROUPS_KEY)?.value).map((g) => [g.id, g.name] as const));
+      return allNotes.map((n: (typeof allNotes)[number]) => (!n.productTitle && n.entityType === "collection_task" && (n.entityKey ?? "").startsWith("group:"))
+        ? { ...n, productTitle: names.get((n.entityKey ?? "").slice(6)) ?? null }
+        : (!n.productTitle && n.entityType === "collection_group") ? { ...n, productTitle: names.get(n.entityKey ?? "") ?? null } : n);
+    })(),
     messageOrderId,
     loginBlocked: !currentUser,
     activityLogs,
@@ -17142,6 +17149,16 @@ export default function PortalDashboard() {
           </div>
           <div style={s.headerControls}>
             <div style={s.utilityBar}>
+              {/* My notes — opens the "For you" pop-up from any page. */}
+              {currentUser && (() => {
+                const count = (myOpenTasks ?? []).length + messages.filter((m: PortalMessageItem) => ((m as { fromName?: string | null }).fromName ?? "").trim().toLowerCase() !== (currentUser.name ?? "").trim().toLowerCase() && !((m as { entityType?: string }).entityType === "collection_task" && (m as { field?: string }).field === "task")).length;
+                return (
+                  <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-my-notes"))} title="Everything you're tagged in"
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
+                    📝 My notes{count > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{count}</span> : null}
+                  </button>
+                );
+              })()}
               {(page === "restock" || page === "usa-stock" || page === "packing" || page === "fabric" || page === "productinfo" || page === "samples") && (
                 <label style={s.filterLabel}>
                   Search
@@ -19165,6 +19182,11 @@ function formatFieldLabel(field: string): string {
 function portalMessageHref(m: PortalMessageItem): string {
   const entityType = (m as PortalMessageItem & { entityType?: string }).entityType || "supplier_order";
   const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
+  // A to-do on a collection's notes opens that collection with its notes up.
+  if (entityType === "collection_task" && entityKey.startsWith("group:")) {
+    const gid = entityKey.slice(6);
+    return `/portal?${new URLSearchParams({ page: "collections", groupId: gid, notes: gid }).toString()}`;
+  }
   // A collection task notification opens the Notes+Tasks hub drawer (entityKey
   // holds "<scopeType>:<scopeId>"), not a cell thread.
   if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet") {
@@ -19212,6 +19234,12 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
     ...tasks.map((t) => ({ key: `t:${t.id}`, kind: "task" as const, task: t })),
     ...tagged.map((m) => ({ key: `m:${m.id}`, kind: "tag" as const, msg: m })),
   ].filter((i) => !cleared.has(i.key));
+  // "My notes" button: open on demand from any page.
+  useEffect(() => {
+    const onOpen = () => setOpen(true);
+    window.addEventListener("ke-open-my-notes", onOpen);
+    return () => window.removeEventListener("ke-open-my-notes", onOpen);
+  }, []);
   // Show once per browser session when there's something to see.
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -19427,6 +19455,10 @@ function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]
 type AllNoteItem = { id: number; fromName: string | null; userName: string; body: string; productTitle: string | null; entityType: string; orderId: number; entityKey: string | null; field: string; createdAt: string; readAt: string | null };
 function noteThreadHref(n: AllNoteItem): string {
   const entityType = n.entityType || "supplier_order";
+  // Collection notes / to-dos open the collection they came from.
+  if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet") {
+    return portalMessageHref(n as unknown as PortalMessageItem);
+  }
   if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
   const threadKey = `${entityType}:${n.orderId}:${n.entityKey ?? ""}:${n.field}`;
   const page = entityType === "collection_row" ? "collections"
@@ -19545,7 +19577,7 @@ function AllNotesPage({ notes: rawNotes, currentUserName }: { notes: AllNoteItem
                   <div style={{ fontSize: 11.5, color: "#9ca3af", whiteSpace: "nowrap" }}>{when}</div>
                 </div>
                 <div style={{ fontSize: 14, color: "#111827", lineHeight: 1.4, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{n.body}</div>
-                {n.productTitle ? <div style={{ fontSize: 12, color: "#6b7280", marginTop: 5 }}>on <strong>{n.productTitle}</strong> · open →</div> : <div style={{ fontSize: 12, color: "#6b7280", marginTop: 5 }}>open →</div>}
+                {n.productTitle ? <div style={{ fontSize: 12, color: "#6b7280", marginTop: 5 }}>{(n.entityType === "collection_task" || n.entityType === "collection_group") ? "in collection " : "on "}<strong>{n.productTitle}</strong> · open →</div> : <div style={{ fontSize: 12, color: "#6b7280", marginTop: 5 }}>open →</div>}
               </a>
             );
           })}
@@ -23442,6 +23474,9 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               </div>
               <div style={{ padding: "6px 6px 4px", display: "flex", flexDirection: "column", gap: 4 }}>
                 <div style={{ fontWeight: 800, fontSize: 14, color: "#111827", textAlign: "center" }}>{g.name}</div>
+                {/* Year folders (top-level "2026", "2027 Collections"…) are years, not
+                    collections: no release date, notes or print list on their cover. */}
+                {!(!g.parentId && /\b20\d\d\b/.test(g.name)) && (<>
                 {/* Release date — click to set. */}
                 <button type="button" onClick={(e) => { e.stopPropagation(); setReleaseDraft(g.releaseDate ?? ""); setReleaseEditGroupId(g.id); }} title="Set the release date"
                   style={{ alignSelf: "center", border: "none", background: "transparent", color: g.releaseDate ? "#0f766e" : "#9ca3af", padding: 0, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
@@ -23482,6 +23517,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                     </div>
                   );
                 })()}
+                </>)}
               </div>
               {/* Hide confirm — deliberate, and recoverable via the Undo toast. */}
               {confirmGroupId === g.id && (

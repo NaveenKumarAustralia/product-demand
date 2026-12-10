@@ -216,7 +216,7 @@ export async function groupCoverDataUrl(groupId: string): Promise<string | null>
 export type PrintStatus = "in_stock" | "on_order" | "out";
 // units: garments ordered on the sheet in this print; meters: fabric those garments need.
 export type SheetPrint = { name: string; status: PrintStatus; units: number; meters: number };
-type FabricLike = { name: string; meters: number; kind: "stock" | "order"; fabricType?: string };
+type FabricLike = { name: string; meters: number; kind: "stock" | "order"; fabricType?: string; sheetName?: string };
 
 // Lower-case words, punctuation and line breaks removed, plurals trimmed, so
 // "Indigo Threads" matches the fabric "Indigo Thread".
@@ -236,19 +236,24 @@ export function fabricBase(v: string | null | undefined): string | null {
 const statusOf = (stock: number, order: boolean): PrintStatus => (stock > 0 ? "in_stock" : order ? "on_order" : "out");
 
 // name → display name + per-base stock, plus all bases combined.
-type FabricInfo = { name: string; bases: Map<string, { stock: number; order: boolean }>; stock: number; order: boolean };
+type FabricInfo = { name: string; bases: Map<string, { stock: number; order: boolean }>; untyped: { stock: number; order: boolean } | null; stock: number; order: boolean };
 function fabricInfoByName(fabrics: FabricLike[]): Map<string, FabricInfo> {
   const out = new Map<string, FabricInfo>();
   for (const f of fabrics) {
-    const name = String(f.name ?? "").replace(/\s+/g, " ").trim();
+    const rawName = String(f.name ?? "").replace(/\s+/g, " ").trim();
+    // A thread count written into the name ("Indigo Thread 40/40") is a type, not part of the print name.
+    const nameBase = fabricBase(rawName);
+    const name = rawName.replace(/\(?\s*\d{2}\s*[x/×]\s*\d{2}\s*\)?/gi, " ").replace(/\s+/g, " ").trim();
     const key = normWords(name).trim();
     if (key.length < 3 || NOT_PRINTS.has(key)) continue;
-    const cur = out.get(key) ?? { name, bases: new Map(), stock: 0, order: false };
+    const cur = out.get(key) ?? { name, bases: new Map(), untyped: null, stock: 0, order: false };
     const meters = f.kind === "stock" ? Number(f.meters) || 0 : 0;
     const ordered = f.kind !== "stock";
     cur.stock += meters; cur.order = cur.order || ordered;
-    const base = fabricBase(f.fabricType);
+    // Thread count from the row's Fabric Type, else from its tab name (e.g. "40x40 printed").
+    const base = fabricBase(f.fabricType) ?? nameBase ?? fabricBase(f.sheetName);
     if (base) { const b = cur.bases.get(base) ?? { stock: 0, order: false }; b.stock += meters; b.order = b.order || ordered; cur.bases.set(base, b); }
+    else { const u = cur.untyped ?? { stock: 0, order: false }; u.stock += meters; u.order = u.order || ordered; cur.untyped = u; }
     out.set(key, cur);
   }
   return out;
@@ -291,7 +296,8 @@ export async function printsBySheet(
     s.add(hit); seen.set(id, s);
     const f = info.get(hit)!;
     const base = baseBySheet.get(id) ?? null;
-    const b = base ? f.bases.get(base) : null;
+    // No row of that thread count: fall back to rows with no thread count recorded.
+    const b = base ? (f.bases.get(base) ?? f.untyped) : null;
     const entry: SheetPrint = base
       ? { name: `${f.name} ${base}`, status: b ? statusOf(b.stock, b.order) : "out", units: 0, meters: 0 }
       : { name: f.name, status: statusOf(f.stock, f.order), units: 0, meters: 0 };
