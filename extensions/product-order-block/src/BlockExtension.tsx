@@ -446,6 +446,24 @@ function ProductOrderBlock() {
         .filter((name) => name.toLowerCase().includes(tagQuery))
         .slice(0, 5);
 
+  // Buttons sit ABOVE the size table: Shopify caps a block's height, so on
+  // products with many variants (e.g. 7 sizes x Regular/Tall) anything below
+  // the table gets cut off and the order buttons disappear.
+  const actionButtons = (
+    <InlineStack gap="base">
+      {order && (
+        <Button variant="primary" disabled={(isJJ ? false : !hasProductGroup) || submitting} onPress={() => handleSubmit("existing")}>
+          {submitting ? "Saving..." : "Add to existing order"}
+        </Button>
+      )}
+      <Button variant={order ? "secondary" : "primary"} disabled={(isJJ ? false : !hasProductGroup) || submitting} onPress={() => handleSubmit("new")}>
+        {submitting ? "Saving..." : "Create new order"}
+      </Button>
+      <Button href={PORTAL_URL} target="_blank" variant="secondary">Open portal</Button>
+      <Button variant="tertiary" onPress={() => { setFormError(null); setNotes(""); }}>Cancel</Button>
+    </InlineStack>
+  );
+
   return (
     <BlockStack gap="small">
       {successMsg && <Banner tone="success">{successMsg}</Banner>}
@@ -503,6 +521,7 @@ function ProductOrderBlock() {
           </InlineStack>
         </BlockStack>
       )}
+      {actionButtons}
       <Divider />
 
       {/* Header */}
@@ -554,19 +573,6 @@ function ProductOrderBlock() {
         <Col w={W.total} align="center"><Text fontWeight="bold">{totalStock + totalOnOrder + totalAddOrder}</Text></Col>
       </InlineStack>
 
-      <Divider />
-      <InlineStack gap="base">
-        {order && (
-          <Button variant="primary" disabled={(isJJ ? false : !hasProductGroup) || submitting} onPress={() => handleSubmit("existing")}>
-            {submitting ? "Saving..." : "Add to existing order"}
-          </Button>
-        )}
-        <Button variant={order ? "secondary" : "primary"} disabled={(isJJ ? false : !hasProductGroup) || submitting} onPress={() => handleSubmit("new")}>
-          {submitting ? "Saving..." : "Create new order"}
-        </Button>
-        <Button href={PORTAL_URL} target="_blank" variant="secondary">Open portal</Button>
-        <Button variant="tertiary" onPress={() => { setFormError(null); setNotes(""); }}>Cancel</Button>
-      </InlineStack>
     </BlockStack>
   );
 }
