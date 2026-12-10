@@ -18565,9 +18565,9 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
   if (typeof document === "undefined") return null;
   return createPortal(
     <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 14, width: "min(560px, 94vw)", maxHeight: "86vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "22px 26px", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800, color: "#1c1917" }}>{groupName}</h2>
+          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>{groupName}</h2>
           <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>
         </div>
         <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Type a note and press Enter · @name to assign · ▾ to reply · tick the circle when it's done</div>
