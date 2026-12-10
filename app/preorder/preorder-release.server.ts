@@ -2,7 +2,6 @@ import prisma from "../db.server";
 import { getPreorderLocationSettings, locationForMarket } from "./preorder-locations.server";
 import {
   getOfflineToken,
-  getAvailableAtLocation,
   releaseOrderPreorderHolds,
   addOrderTags,
   removeOrderTags,
@@ -12,8 +11,7 @@ import {
 } from "./preorder-fulfillment.server";
 import { getPreorderCombineWindowDays } from "./preorder-storefront-settings.server";
 import type { PreorderMarket } from "./preorder-rules.server";
-import { selectFifoReleasableOrders, type ReleasableOrder } from "./preorder-release-fifo";
-import { spareForHeldPreorders, overReleasedUnits } from "./preorder-oversell";
+import { readVariantShelf } from "./preorder-shelf.server";
 
 const numericVariant = (v: string) => String(v ?? "").split("/").pop()?.replace(/[^0-9]/g, "") ?? "";
 
@@ -107,208 +105,149 @@ export async function resplitHeldPreorderOrders(opts: { apply?: boolean } = {}):
   return { scanned, fixed, errors, skippedNoScope, applied: opts.apply === true, fixedOrders, errorDetails };
 }
 
-// Release waiting pre-order orders whenever spare units exist at the market's
-// location — whether from the batch landing OR a single return coming back in
-// (Redo / Shopify returns restock the unit → available goes up → the OLDEST
-// waiting order for that size is released, hold removed, so Pick Pack ships it).
-// FIFO: a returned unit goes to the oldest order first. Spare units = the location
-// available MINUS units already released-but-not-yet-picked (so we never promise
-// the same physical unit to two orders). Idempotent via PreorderReservation.readyAt;
-// safe on a timer. Degrades gracefully if fulfilment scopes aren't granted yet.
-export async function releaseArrivedPreorders(): Promise<{ releasedOrders: number; errors: number; skippedNoScope: boolean }> {
-  const pending = await prisma.preorderReservation.findMany({
-    where: { status: "reserved", readyAt: null },
-    select: { id: true, shop: true, shopifyOrderId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, reservedAt: true },
+// ─── Shelf sync: the ONE place that decides held vs released ─────────────────
+// For every size (variant + market location) that has open pre-order
+// reservations, read the shelf (on_hand) and every unshipped order line, then
+// apply FIFO: the oldest lines the shelf fully covers SHIP, the rest WAIT.
+//   • reservation still held + its line ships → RELEASE the order (only when every
+//     held pre-order line of that order ships — never half-ship);
+//   • reservation released + its line waits   → RE-HOLD the order;
+//   • reservation whose line is no longer unshipped (fulfilled / refunded /
+//     removed / cancelled) → close it in the ledger so it stops eating capacity.
+// Release and re-hold come from the SAME allocation, so they can never fight.
+// Any Shopify read error for a size → that size is skipped (change nothing).
+export async function syncPreorderHoldsWithShelf(opts: { orderId?: string } = {}): Promise<{ releasedOrders: number; reheldOrders: number; closedStale: number; errors: number; skippedNoScope: boolean }> {
+  const result = { releasedOrders: 0, reheldOrders: 0, closedStale: 0, errors: 0, skippedNoScope: false };
+  const open = await prisma.preorderReservation.findMany({
+    where: { status: "reserved", releasedAt: null, fulfilledAt: null },
+    select: { id: true, shop: true, shopifyOrderId: true, shopifyLineItemId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, readyAt: true },
   });
-  if (!pending.length) return { releasedOrders: 0, errors: 0, skippedNoScope: false };
-
-  // RULE (Dec 2026): a waiting pre-order ships as soon as there is a REAL spare
-  // piece on the shelf for it — from its batch landing, a return (Redo), or any
-  // stock that turns up — oldest customer first. The spare is sized safely as
-  // on_hand − committed + held (see below), so units already promised to other
-  // orders are never handed out twice. The old "wait until the batch is received"
-  // gate left customers waiting weeks while their size sat on the shelf (and the
-  // website sold those pieces to newer customers instead).
-  const receivable = pending;
-  const byShop = new Map<string, typeof pending>();
-  for (const row of receivable) {
-    const list = byShop.get(row.shop) ?? [];
-    list.push(row);
-    byShop.set(row.shop, list);
-  }
-
-  // Budget per SIZE (variant + market), not per batch: the shelf units of a size
-  // are shared by every waiting pre-order of that size, whichever batch it was
-  // promised from — keying by batch would count the same shelf units twice.
-  const groupKey = (r: { supplierOrderId: number; variantId: string; market: string }) => `${numericVariant(r.variantId)}::${r.market}`;
-  let releasedOrders = 0;
-  let errors = 0;
-  let skippedNoScope = false;
-
-  for (const [shop, rows] of byShop) {
-    const token = await getOfflineToken(shop);
-    if (!token) { skippedNoScope = true; continue; }
-    const locations = await getPreorderLocationSettings();
-
-    // Held (still-awaiting) pre-order units per group — the candidates we might
-    // release. They count in Shopify "committed", so we add them back when sizing
-    // the shippable spare (otherwise the batch's own backlog hides its own stock).
-    const heldUnitsByGroup = new Map<string, number>();
-    for (const r of rows) heldUnitsByGroup.set(groupKey(r), (heldUnitsByGroup.get(groupKey(r)) ?? 0) + r.quantity);
-
-    // Shippable spare per (batch, variant, market):
-    //     spare = on_hand − committed + heldPreorderUnits
-    // on_hand is physical units; committed is EVERY paid-unfulfilled unit (regular
-    // orders + released-not-yet-picked pre-orders + these held pre-orders). So
-    // on_hand − committed is the genuine surplus after everything that will ship,
-    // and adding back the held pre-orders gives exactly the physical units free to
-    // assign to them. This fixes BOTH failure modes:
-    //   • over-release: an OVERSOLD variant (e.g. on_hand 5, committed 10 → -5)
-    //     no longer looks like "5 spare" and releases pre-orders with no real stock;
-    //   • under-release: a unit that lands for a held order (on_hand 1, committed 1,
-    //     held 1 → 1) now correctly releases it (plain "available" netted to 0).
-    const groups = new Map<string, { variantId: string; market: string }>();
-    for (const r of rows) if (!groups.has(groupKey(r))) groups.set(groupKey(r), { variantId: r.variantId, market: r.market });
-    const stockCache = new Map<string, { onHand: number; committed: number }>();
-    const budgetByGroup = new Map<string, number>();
-    for (const [key, g] of groups) {
-      const locationId = locationForMarket(locations, g.market as PreorderMarket);
-      if (!locationId) continue; // market not live → no budget (0)
-      const stockKey = `${g.variantId}::${locationId}`;
-      let qty = stockCache.get(stockKey);
-      if (qty === undefined) {
-        try {
-          const [onHand, committed] = await Promise.all([
-            getAvailableAtLocation(shop, token, g.variantId, locationId, "on_hand"),
-            getAvailableAtLocation(shop, token, g.variantId, locationId, "committed"),
-          ]);
-          qty = { onHand, committed };
-        } catch (error) {
-          console.warn(`[preorder release] stock check failed (${shop} ${g.variantId}):`, error instanceof Error ? error.message : error);
-          errors += 1;
-          qty = { onHand: 0, committed: 0 };
-        }
-        stockCache.set(stockKey, qty);
-      }
-      budgetByGroup.set(key, spareForHeldPreorders(qty.onHand, qty.committed, heldUnitsByGroup.get(key) ?? 0));
-    }
-    if (![...budgetByGroup.values()].some((v) => v > 0)) continue; // no spare units anywhere
-
-    // Build one releasable-order per Shopify order (oldest reservation wins FIFO).
-    const byOrder = new Map<string, ReleasableOrder>();
-    for (const r of rows) {
-      const o = byOrder.get(r.shopifyOrderId) ?? { orderId: r.shopifyOrderId, oldestReservedMs: Number.MAX_SAFE_INTEGER, rowIds: [], needByGroup: {}, readyTags: [] };
-      o.rowIds.push(r.id);
-      o.needByGroup[groupKey(r)] = (o.needByGroup[groupKey(r)] ?? 0) + r.quantity;
-      const ms = r.reservedAt ? new Date(r.reservedAt).getTime() : Number.MAX_SAFE_INTEGER;
-      if (ms < o.oldestReservedMs) o.oldestReservedMs = ms;
-      const tag = `pre-order-ready-batch-${r.supplierOrderId}`;
-      if (!o.readyTags.includes(tag)) o.readyTags.push(tag);
-      byOrder.set(r.shopifyOrderId, o);
-    }
-
-    const toRelease = selectFifoReleasableOrders([...byOrder.values()], budgetByGroup);
-    for (const order of toRelease) {
-      try {
-        await releaseOrderPreorderHolds(shop, token, order.orderId);
-        await addOrderTags(shop, token, order.orderId, order.readyTags);
-        await removeOrderTags(shop, token, order.orderId, ["pre-order-hold"]);
-        await prisma.preorderReservation.updateMany({
-          where: { id: { in: order.rowIds } },
-          data: { readyAt: new Date() },
-        });
-        releasedOrders += 1;
-        console.log(`[preorder release] ${shop} order ${order.orderId}: released (FIFO) + tagged ${order.readyTags.join(", ")}`);
-      } catch (error) {
-        // Most likely a missing scope before re-auth — leave readyAt null to retry.
-        const message = error instanceof Error ? error.message : String(error);
-        if (/access denied|not approved|scope/i.test(message)) skippedNoScope = true;
-        console.warn(`[preorder release] ${shop} order ${order.orderId} failed:`, message);
-        errors += 1;
-      }
-    }
-  }
-
-  return { releasedOrders, errors, skippedNoScope };
-}
-
-// Pull back pre-orders released while their BATCH is still in-shipment (not yet
-// received): clear readyAt and re-apply the hold so they stop sitting in the
-// picking app. A released order whose batch IS received is left to ship.
-export async function reholdPrematurelyReleased(opts: { orderId?: string } = {}): Promise<{ reheld: number; groups: number; errors: number; skippedNoScope: boolean }> {
-  // Safety net: released-but-unshipped pre-orders are pulled back ONLY when the
-  // shelf is genuinely short for them, i.e. for a variant at its market location
-  //     committed − held > on_hand
-  // (more units released to the warehouse than physically exist). Then the NEWEST
-  // released pre-orders go back on hold, just enough to cover the shortfall.
-  // A pre-order that has a real piece on the shelf is left to ship.
-  const released = await prisma.preorderReservation.findMany({
-    where: { status: "reserved", readyAt: { not: null }, releasedAt: null, fulfilledAt: null, ...(opts.orderId ? { shopifyOrderId: opts.orderId } : {}) },
-    select: { shop: true, shopifyOrderId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, readyAt: true },
-  });
-  if (!released.length) return { reheld: 0, groups: 0, errors: 0, skippedNoScope: false };
-  const held = await prisma.preorderReservation.findMany({
-    where: { status: "reserved", readyAt: null, releasedAt: null, fulfilledAt: null },
-    select: { shop: true, variantId: true, market: true, quantity: true },
-  });
+  if (!open.length) return result;
   const locations = await getPreorderLocationSettings();
-  const vkey = (r: { shop: string; variantId: string; market: string }) => `${r.shop}::${numericVariant(r.variantId)}::${r.market}`;
-  const heldByVariant = new Map<string, number>();
-  for (const h of held) heldByVariant.set(vkey(h), (heldByVariant.get(vkey(h)) ?? 0) + h.quantity);
-  const releasedByVariant = new Map<string, typeof released>();
-  for (const r of released) { const k = vkey(r); const a = releasedByVariant.get(k) ?? []; a.push(r); releasedByVariant.set(k, a); }
-
-  const toRehold = new Map<string, { shop: string; orderId: string }>();
-  let errors = 0; let skippedNoScope = false;
   const tokenByShop = new Map<string, string | null>();
-  for (const [k, rows] of releasedByVariant) {
+
+  // Group reservations by size (shop + variant + market).
+  const groups = new Map<string, typeof open>();
+  for (const r of open) {
+    const k = `${r.shop}::${numericVariant(r.variantId)}::${r.market}`;
+    const a = groups.get(k) ?? []; a.push(r); groups.set(k, a);
+  }
+
+  // lineId → "ships" | "waits" | "gone"
+  const verdict = new Map<string, "ships" | "waits" | "gone">();
+  for (const rows of groups.values()) {
     const { shop, variantId, market } = rows[0];
     if (!tokenByShop.has(shop)) tokenByShop.set(shop, await getOfflineToken(shop));
     const token = tokenByShop.get(shop);
-    if (!token) { skippedNoScope = true; continue; }
+    if (!token) { result.skippedNoScope = true; continue; }
     const locationId = locationForMarket(locations, market as PreorderMarket);
     if (!locationId) continue;
-    let short = 0;
     try {
-      const [onHand, committed] = await Promise.all([
-        getAvailableAtLocation(shop, token, variantId, locationId, "on_hand"),
-        getAvailableAtLocation(shop, token, variantId, locationId, "committed"),
-      ]);
-      short = overReleasedUnits(onHand, committed, heldByVariant.get(k) ?? 0);
+      const shelf = await readVariantShelf(shop, token, variantId, locationId);
+      for (const r of rows) {
+        const lid = String(r.shopifyLineItemId ?? "").replace(/[^0-9]/g, "");
+        verdict.set(lid, shelf.allocation.get(lid) ?? "gone");
+      }
     } catch (error) {
-      errors += 1;
-      console.warn(`[preorder re-hold] stock check failed (${shop} ${variantId}):`, error instanceof Error ? error.message : error);
-      continue;
-    }
-    if (short <= 0) continue;
-    const newestFirst = [...rows].sort((a, b) => new Date(b.readyAt ?? 0).getTime() - new Date(a.readyAt ?? 0).getTime());
-    for (const r of newestFirst) {
-      if (short <= 0) break;
-      toRehold.set(`${r.shop}::${r.shopifyOrderId}`, { shop: r.shop, orderId: r.shopifyOrderId });
-      short -= r.quantity;
+      result.errors += 1;
+      console.warn(`[preorder shelf] read failed (${shop} ${variantId}) — size skipped:`, error instanceof Error ? error.message : error);
+      for (const r of rows) verdict.delete(String(r.shopifyLineItemId ?? "").replace(/[^0-9]/g, "")); // unknown → untouched
     }
   }
 
-  let reheld = 0;
-  for (const { shop, orderId } of toRehold.values()) {
-    const token = tokenByShop.get(shop);
+  // Close ledger rows whose line no longer needs shipping. Check the order to
+  // tell "shipped" from "refunded/removed/cancelled".
+  const gone = open.filter((r) => verdict.get(String(r.shopifyLineItemId).replace(/[^0-9]/g, "")) === "gone");
+  for (const r of gone) {
+    const token = tokenByShop.get(r.shop);
     if (!token) continue;
     try {
-      const batchIds = released.filter((r) => r.shopifyOrderId === orderId).map((r) => r.supplierOrderId);
-      await prisma.preorderReservation.updateMany({ where: { shop, shopifyOrderId: orderId, status: "reserved", fulfilledAt: null }, data: { readyAt: null } });
-      const { wholeOrderHeld } = await holdAllReservedPreorderLines(shop, token, orderId);
-      await removeOrderTags(shop, token, orderId, batchIds.map((b) => `pre-order-ready-batch-${b}`)).catch(() => undefined);
-      if (wholeOrderHeld) await addOrderTags(shop, token, orderId, ["pre-order-hold"]);
-      reheld += 1;
-      console.log(`[preorder re-hold] ${shop} order ${orderId}: pulled back (shelf short for this size).`);
+      const state = await readLineState(r.shop, token, r.shopifyOrderId, r.shopifyLineItemId);
+      if (state === "unknown") continue;
+      await prisma.preorderReservation.update({
+        where: { id: r.id },
+        data: state === "fulfilled" ? { status: "fulfilled", fulfilledAt: new Date() } : { status: "released", releasedAt: new Date() },
+      });
+      result.closedStale += 1;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (/access denied|not approved|scope/i.test(message)) skippedNoScope = true;
-      console.warn(`[preorder re-hold] ${shop} order ${orderId} failed:`, message);
-      errors += 1;
+      result.errors += 1;
+      console.warn(`[preorder shelf] could not close stale reservation ${r.id}:`, error instanceof Error ? error.message : error);
     }
   }
-  return { reheld, groups: toRehold.size, errors, skippedNoScope };
+
+  // Decide per ORDER.
+  const byOrder = new Map<string, typeof open>();
+  for (const r of open) {
+    if (opts.orderId && r.shopifyOrderId !== opts.orderId) continue;
+    const k = `${r.shop}::${r.shopifyOrderId}`;
+    const a = byOrder.get(k) ?? []; a.push(r); byOrder.set(k, a);
+  }
+  for (const rows of byOrder.values()) {
+    const { shop, shopifyOrderId: orderId } = rows[0];
+    const token = tokenByShop.get(shop);
+    if (!token) continue;
+    const live = rows.filter((r) => { const v = verdict.get(String(r.shopifyLineItemId).replace(/[^0-9]/g, "")); return v === "ships" || v === "waits"; });
+    if (!live.length) continue;
+    const anyUnknown = rows.some((r) => !verdict.has(String(r.shopifyLineItemId).replace(/[^0-9]/g, "")));
+    const held = live.filter((r) => !r.readyAt);
+    const released = live.filter((r) => r.readyAt);
+    const allShip = live.every((r) => verdict.get(String(r.shopifyLineItemId).replace(/[^0-9]/g, "")) === "ships");
+    const readyTags = Array.from(new Set(live.map((r) => `pre-order-ready-batch-${r.supplierOrderId}`)));
+    try {
+      if (held.length && allShip && !anyUnknown) {
+        await releaseOrderPreorderHolds(shop, token, orderId);
+        await addOrderTags(shop, token, orderId, readyTags);
+        await removeOrderTags(shop, token, orderId, ["pre-order-hold"]);
+        await prisma.preorderReservation.updateMany({ where: { id: { in: held.map((r) => r.id) } }, data: { readyAt: new Date() } });
+        result.releasedOrders += 1;
+        console.log(`[preorder shelf] ${shop} order ${orderId}: RELEASED — shelf covers it (FIFO).`);
+      } else if (released.length && !allShip) {
+        await prisma.preorderReservation.updateMany({ where: { id: { in: live.map((r) => r.id) } }, data: { readyAt: null } });
+        const { wholeOrderHeld } = await holdAllReservedPreorderLines(shop, token, orderId);
+        await removeOrderTags(shop, token, orderId, readyTags).catch(() => undefined);
+        if (wholeOrderHeld) await addOrderTags(shop, token, orderId, ["pre-order-hold"]);
+        result.reheldOrders += 1;
+        console.log(`[preorder shelf] ${shop} order ${orderId}: RE-HELD — shelf doesn't cover it yet (FIFO).`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/access denied|not approved|scope/i.test(message)) result.skippedNoScope = true;
+      result.errors += 1;
+      console.warn(`[preorder shelf] ${shop} order ${orderId} failed:`, message);
+    }
+  }
+  return result;
+}
+
+async function readLineState(shop: string, token: string, orderId: string, lineId: string): Promise<"fulfilled" | "removed" | "unknown"> {
+  const res = await fetch(`https://${shop}/admin/api/2025-10/graphql.json`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": token },
+    body: JSON.stringify({ query: `#graphql
+      query KELineState($id: ID!) { order(id: $id) { cancelledAt lineItems(first: 100) { nodes { id currentQuantity unfulfilledQuantity } } } }`,
+      variables: { id: `gid://shopify/Order/${String(orderId).replace(/[^0-9]/g, "")}` } }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) return "unknown";
+  const json = await res.json() as { data?: { order?: { cancelledAt?: string | null; lineItems?: { nodes?: Array<{ id: string; currentQuantity: number; unfulfilledQuantity: number }> } } | null } };
+  const order = json.data?.order;
+  if (!order) return "unknown";
+  if (order.cancelledAt) return "removed";
+  const li = order.lineItems?.nodes?.find((n) => numericVariant(n.id) === String(lineId).replace(/[^0-9]/g, ""));
+  if (!li) return "unknown";
+  if (Number(li.currentQuantity) <= 0) return "removed";
+  if (Number(li.unfulfilledQuantity) <= 0) return "fulfilled";
+  return "unknown"; // still has units to ship but not at the market location — leave it
+}
+
+// Kept for the existing endpoints / callers: both now run the single shelf sync.
+export async function releaseArrivedPreorders(): Promise<{ releasedOrders: number; errors: number; skippedNoScope: boolean }> {
+  const r = await syncPreorderHoldsWithShelf();
+  return { releasedOrders: r.releasedOrders, errors: r.errors, skippedNoScope: r.skippedNoScope };
+}
+export async function reholdPrematurelyReleased(opts: { orderId?: string } = {}): Promise<{ reheld: number; groups: number; errors: number; skippedNoScope: boolean }> {
+  const r = await syncPreorderHoldsWithShelf(opts);
+  return { reheld: r.reheldOrders, groups: r.reheldOrders, errors: r.errors, skippedNoScope: r.skippedNoScope };
 }
 
 // Run the release check on a timer (the app server is long-lived on Railway).
@@ -319,17 +258,9 @@ export function startPreorderReleaseScheduler() {
   if (g.__kePreorderReleaseStarted) return;
   g.__kePreorderReleaseStarted = true;
   const run = () => {
-    // 1) Release pre-orders whose batch has been RECEIVED (status closed).
-    // 2) Re-hold pre-orders released while their batch is still in-shipment.
-    // These act on disjoint sets (received vs not-received), so they never fight.
-    releaseArrivedPreorders()
-      .then((r) => { if (r.releasedOrders || r.errors) console.log("[preorder release] cycle:", r); })
-      .catch((error) => console.warn("[preorder release] cycle failed:", error instanceof Error ? error.message : error))
-      .finally(() => {
-        reholdPrematurelyReleased()
-          .then((r) => { if (r.reheld || r.errors) console.log("[preorder re-hold premature] cycle:", r); })
-          .catch((error) => console.warn("[preorder re-hold premature] cycle failed:", error instanceof Error ? error.message : error));
-      });
+    syncPreorderHoldsWithShelf()
+      .then((r) => { if (r.releasedOrders || r.reheldOrders || r.closedStale || r.errors) console.log("[preorder shelf] cycle:", r); })
+      .catch((error) => console.warn("[preorder shelf] cycle failed:", error instanceof Error ? error.message : error));
   };
   setTimeout(run, 30_000);
   setInterval(run, 10 * 60 * 1000);

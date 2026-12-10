@@ -1,8 +1,9 @@
 import prisma from "./../db.server";
 import { KARMA_EAST_PREORDER_PLAN_PREFIX } from "./preorder-shopify-order-normalize";
 import { reservePreorderLine, PreorderCapacityError } from "./preorder-allocation.server";
-import { getOfflineToken, getAvailableAtLocation, getSignedQuantityAtLocation, addOrderTags, holdAllReservedPreorderLines } from "./preorder-fulfillment.server";
-import { pickOversoldLines, type OversellLine } from "./preorder-oversell";
+import { getOfflineToken, getAvailableAtLocation, addOrderTags, holdAllReservedPreorderLines } from "./preorder-fulfillment.server";
+import { type OversellLine, allocateShelfFifo } from "./preorder-oversell";
+import { readVariantShelf } from "./preorder-shelf.server";
 import { reconcilePreorderInventoryPolicyForVariants, reconcileAllLivePreorderInventoryPolicies } from "./preorder-inventory-policy.server";
 import { getPreorderSellingPlanRegistryEntries } from "./preorder-selling-plan-registry.server";
 import { getPreorderLocationSettings, locationForMarket } from "./preorder-locations.server";
@@ -98,7 +99,6 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
 
   const reserved = await prisma.preorderReservation.findMany({ where: { status: "reserved" }, select: { shopifyLineItemId: true } });
   const reservedLineIds = new Set(reserved.map((r) => r.shopifyLineItemId));
-  const stockCache = new Map<string, number>(); // `${numericVariant}:${market}` -> available
 
   const sinceIso = new Date(Date.now() - days * 86400000).toISOString();
   const candidates: MissedLine[] = [];
@@ -171,22 +171,21 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
     cursor = pi.endCursor;
   }
 
-  // FIFO: physical stock belongs to the OLDEST unshipped orders. Signed available
-  // −D means only the NEWEST D unshipped units are oversold → only those lines are
-  // pre-orders. A variant at available ≥ 0 has NO pre-orders at all, however many
-  // orders it has (this is what wrongly held in-stock customers before).
-  for (const [vnum, g] of linesByVariant) {
+  // FIFO shelf rule (same as release): read the shelf + EVERY unshipped line of
+  // the size (not just this window), oldest first. Only paid, no-plan, not-yet-
+  // reserved lines that the shelf does NOT cover become pre-orders.
+  for (const [, g] of linesByVariant) {
     const locationId = locationForMarket(locations, g.market);
     if (!locationId) continue;
-    let available: number;
-    try { available = await getSignedQuantityAtLocation(shop, accessToken, g.variantId, locationId); }
-    catch { continue; } // on error, capture nothing (stay safe)
-    if (available >= 0) continue;
-    for (const key of pickOversoldLines(g.lines, -available)) {
-      const info = lineInfo.get(key);
-      if (info) candidates.push({ ...info, available });
+    let alloc: Map<string, "ships" | "waits">;
+    try { alloc = (await readVariantShelf(shop, accessToken, g.variantId, locationId)).allocation; }
+    catch (e) { errors.push({ order: "-", error: `shelf read ${g.variantId}: ${e instanceof Error ? e.message : String(e)}` }); continue; }
+    for (const l of g.lines) {
+      if (l.alreadyPreorder) continue;
+      if (alloc.get(l.key) !== "waits") continue;
+      const info = lineInfo.get(l.key);
+      if (info) candidates.push({ ...info, available: 0 });
     }
-    void stockCache; void vnum;
   }
 
   if (!apply) return { scannedOrders, candidates, converted: 0, errors, applied: false, skippedNoScope: false };
@@ -306,7 +305,7 @@ export async function captureNoPlanLinesForOrder(
   const token = await getOfflineToken(shop);
   if (!token) return { captured: 0, items: [] };
   const alreadyReserved = new Set((await prisma.preorderReservation.findMany({ where: { shopifyOrderId: orderIdNumeric }, select: { shopifyLineItemId: true } })).map((r) => r.shopifyLineItemId));
-  const stockCache = new Map<string, number>();
+  const shelfCache = new Map<string, Map<string, "ships" | "waits"> | null>();
   let captured = 0;
   const capturedLineIds: string[] = [];
   const capturedBatchIds = new Set<number>();
@@ -319,16 +318,26 @@ export async function captureNoPlanLinesForOrder(
     const locationId = locationForMarket(locations, hit.market);
     if (!locationId) continue;
     const stockKey = `${vnum}:${hit.market}`;
-    let available = stockCache.get(stockKey);
-    if (available === undefined) {
-      // SIGNED available, read just after this order committed its units. Only a
-      // NEGATIVE value means this order sold beyond the shelf. available 0 = the
-      // customer bought the LAST real piece(s) → normal in-stock sale (the old
-      // "≤ 0" test wrongly held those customers as pre-orders).
-      try { available = await getSignedQuantityAtLocation(shop, token, line.variantId, locationId); } catch { available = 1; }
-      stockCache.set(stockKey, available);
+    // FIFO shelf rule: does the shelf cover this line once every OLDER unshipped
+    // order of this size is served? Covered → normal in-stock sale (incl. the
+    // customer who bought the LAST real piece). Not covered → pre-order. Shop
+    // Pay / express / quick-add / any checkout path all land here the same way.
+    let verdictMap = shelfCache.get(stockKey);
+    if (verdictMap === undefined) {
+      try {
+        const shelf = await readVariantShelf(shop, token, line.variantId, locationId);
+        // Shopify's order search can lag a few seconds behind the webhook: if THIS
+        // order isn't indexed yet, add its lines as the newest before allocating.
+        const missing = lines.filter((l) => numericId(l.variantId) === vnum && !shelf.lines.some((x) => x.lineId === String(l.lineId).replace(/[^0-9]/g, "")));
+        verdictMap = missing.length
+          ? allocateShelfFifo(shelf.onHand, [...shelf.lines, ...missing.map((l) => ({ lineId: String(l.lineId).replace(/[^0-9]/g, ""), createdMs: Date.now(), qty: l.qty }))])
+          : shelf.allocation;
+      }
+      catch (e) { console.warn("[preorder realtime capture] shelf read failed — not capturing:", e instanceof Error ? e.message : e); verdictMap = null; }
+      shelfCache.set(stockKey, verdictMap);
     }
-    if (available >= 0) continue; // fully covered by physical stock → normal sale
+    if (!verdictMap) continue; // unknown → leave as a normal order (the 3-hour sweep re-checks)
+    if (verdictMap.get(String(line.lineId).replace(/[^0-9]/g, "")) !== "waits") continue;
     try {
       await reservePreorderLine({ shop, shopifyOrderId: orderIdNumeric, shopifyOrderName: orderName, shopifyLineItemId: line.lineId, productId: null, variantId: line.variantId, variantTitle: line.size, sku: null, market: hit.market, quantity: line.qty, customerEmail, preferredSupplierOrderId: hit.batchId });
       captured += 1;
