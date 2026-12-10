@@ -227,7 +227,7 @@ function ReleaseForm({ release, month, collections, releaseProducts, onDone }: {
           <input type="date" value={date} min={first} max={last} onChange={(e) => setDate(e.target.value)} style={ui.input} />
           <span style={{ fontWeight: 400, color: "#6b7280" }}>Leave blank until it's set</span>
         </label>
-        <label style={ui.label}>Collections – Current sheet
+        <label style={ui.label}>Collection sheet
           <select value={collectionId} onChange={(e) => chooseSheet(e.target.value)} style={ui.input}>
             <option value="">Not linked</option>
             {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}

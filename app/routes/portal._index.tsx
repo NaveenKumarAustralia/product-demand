@@ -2296,6 +2296,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
   // Collection groups (reversible folders) for the Collections pages.
   const collectionGroups = isCollectionsPage ? normalizeCollectionGroups(wrap(COLLECTION_GROUPS_KEY)?.value) : [];
+  // Sidebar: year folders under Collections (e.g. "2026 Collections"). Any
+  // visible top-level group whose name holds a year becomes a menu item that
+  // opens straight inside that group. Needed on every page, so it's loaded
+  // here regardless of isCollectionsPage. Read-only — groups are not changed.
+  const collectionNavGroups = normalizeCollectionGroups(wrap(COLLECTION_GROUPS_KEY)?.value)
+    .map((g) => ({ id: g.id, name: g.name, ...(g.parentId ? { parentId: g.parentId } : {}), ...(g.hidden ? { hidden: true } : {}) }));
   // Unified drag order for the Collections tile grid (groups + collections).
   const collectionTileOrder = isCollectionsPage ? normalizeTileOrder(wrap(COLLECTION_TILE_ORDER_KEY)?.value) : [];
   // Open-task counts per group/sheet (for the tile task badges). One cheap read.
@@ -2475,6 +2481,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     globalSearchQuery,
     globalSearch,
     collectionGroups,
+    collectionNavGroups,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -15913,6 +15920,7 @@ export default function PortalDashboard() {
     globalSearchQuery,
     globalSearch,
     collectionGroups,
+    collectionNavGroups,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -16581,9 +16589,32 @@ export default function PortalDashboard() {
             // Pre-orders gets a dropdown submenu (its former horizontal tabs),
             // open while the Pre-orders page is showing. Sub-tabs switch the view
             // client-side via ?preorderTab= (no full reload).
-            // Collections gets a dropdown: Yearly overview + Collections – Current.
+            // Collections gets a dropdown: Yearly overview, then one item per
+            // year folder (a visible top-level group whose name holds a year,
+            // e.g. "2027 Collections"), each opening straight inside that
+            // group. "All collections" keeps the top level reachable, so any
+            // sheet or group not yet filed under a year is never hidden.
             if (item.id === "collections") {
               const inCollections = page === "collections" || page === "collections-yearly";
+              type NavGroup = { id: string; name: string; parentId?: string; hidden?: boolean };
+              const navGroups = (collectionNavGroups ?? []) as NavGroup[];
+              const navById = new Map(navGroups.map((g) => [g.id, g] as const));
+              const yearFolders = navGroups
+                .filter((g) => !g.hidden && (!g.parentId || !navById.has(g.parentId)))
+                .map((g) => ({ g, m: g.name.match(/\b(20\d\d)\b/) }))
+                .filter((x): x is { g: NavGroup; m: RegExpMatchArray } => Boolean(x.m))
+                .map(({ g, m }) => ({ id: g.id, year: Number(m[1]), label: `${m[1]} Collections` }))
+                .sort((x, y) => x.year - y.year);
+              // Which year folder the open group sits in (walk up its parents).
+              const openGid = page === "collections" ? searchParams.get("groupId") : null;
+              let rootGid: string | null = null;
+              { const seen = new Set<string>(); let cur = openGid ? navById.get(openGid) : undefined;
+                while (cur && !seen.has(cur.id)) { seen.add(cur.id); rootGid = cur.id; cur = cur.parentId ? navById.get(cur.parentId) : undefined; } }
+              const subItems: { key: string; label: string; href: string; active: boolean }[] = [
+                { key: "collections-yearly", label: "Yearly overview", href: "/portal?page=collections-yearly", active: page === "collections-yearly" },
+                ...yearFolders.map((y) => ({ key: `year-${y.id}`, label: y.label, href: `/portal?page=collections&groupId=${encodeURIComponent(y.id)}`, active: page === "collections" && rootGid === y.id })),
+                { key: "collections-all", label: "All collections", href: "/portal?page=collections", active: page === "collections" && !yearFolders.some((y) => y.id === rootGid) },
+              ];
               return (
                 <div key={item.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                   <a href={item.href} style={{ ...s.navItem, ...(inCollections ? s.navItemActive : {}), display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -16592,9 +16623,9 @@ export default function PortalDashboard() {
                   </a>
                   {(
                     <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                      {[{ id: "collections-yearly", label: "Yearly overview" }, { id: "collections", label: "Collections – Current" }].map((sub) => (
-                        <a key={sub.id} href={`/portal?page=${sub.id}`}
-                          style={{ ...s.navSubItem, textAlign: "left", background: page === sub.id ? "rgba(255,255,255,0.15)" : "transparent", color: "inherit", opacity: page === sub.id ? 1 : 0.82, textDecoration: "none", display: "block", boxSizing: "border-box" }}
+                      {subItems.map((sub) => (
+                        <a key={sub.key} href={sub.href}
+                          style={{ ...s.navSubItem, textAlign: "left", background: sub.active ? "rgba(255,255,255,0.15)" : "transparent", color: "inherit", opacity: sub.active ? 1 : 0.82, textDecoration: "none", display: "block", boxSizing: "border-box" }}
                         >{sub.label}</a>
                       ))}
                     </div>
