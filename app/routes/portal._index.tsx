@@ -34704,20 +34704,36 @@ function PackingListDetail({
       row.height = 28;
       const bold = rowIndex === 0 || rowIndex === allRows.length - 1;
       row.eachCell({ includeEmpty: true }, (cell) => {
-        cell.font = { size: 20, bold };
+        cell.font = { name: "Arial", size: 20, bold };
       });
     });
-    // Width in Excel units is roughly characters at 11pt; 20pt text needs
-    // about twice that, plus room so the longest name is never cut off.
+    // Widths come from measuring the text in 20pt Arial (what Excel and
+    // Google Sheets draw it in), so Name is exactly wide enough and no wider.
+    // A column unit is ~7px; +1.5 leaves the cell's own padding.
+    const measure = document.createElement("canvas").getContext("2d");
+    const textUnits = (text: string, bold: boolean) => {
+      if (!measure) return text.length * 2;
+      measure.font = `${bold ? "bold " : ""}${(20 * 96) / 72}px Arial, Helvetica, sans-serif`;
+      return measure.measureText(text).width / 7;
+    };
+    const lastRow = allRows.length - 1;
+    const notesCol = headers.length - 1;
+    let usedUnits = 0;
     headers.forEach((_, col) => {
-      // Box ignores the TOTAL label, which spills into the empty Name cell, so
-      // the column stays just wide enough for the box numbers.
-      const sized = col === 0 ? allRows.slice(0, -1) : allRows;
-      const longest = Math.max(...sized.map((values) => String(values[col] ?? "").length));
-      sheet.getColumn(col + 1).width = Math.ceil(longest * 2.2 + 2);
+      if (col === notesCol) return;
+      // Box ignores the TOTAL label, which spills into the empty Name cell.
+      const widest = Math.max(
+        ...allRows.map((values, rowIndex) =>
+          col === 0 && rowIndex === lastRow ? 0 : textUnits(String(values[col] ?? ""), rowIndex === 0 || rowIndex === lastRow),
+        ),
+      );
+      const width = Math.ceil(widest + 1.5);
+      sheet.getColumn(col + 1).width = width;
+      usedUnits += width;
     });
-    // Notes is blank, for writing on the printout.
-    sheet.getColumn(headers.length).width = 30;
+    // Notes takes whatever is left of an A4 landscape page (~140 units at
+    // 100%), so spare room goes to writing space, never to Name.
+    sheet.getColumn(notesCol + 1).width = Math.max(30, 140 - usedUnits);
     const buffer = await workbook.xlsx.writeBuffer();
     const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
     const url = URL.createObjectURL(blob);
