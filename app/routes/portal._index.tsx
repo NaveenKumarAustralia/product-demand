@@ -19196,6 +19196,9 @@ function portalMessageHref(m: PortalMessageItem): string {
       : entityType === "collection_group" ? `group:${entityKey}`
       : `collection:${m.orderId}`;
     const hp = new URLSearchParams({ page: "collections", hub: hubVal, hubtab: entityType === "collection_task" ? "tasks" : "notes" });
+    // A note on a print sheet opens that sheet as well.
+    if (hubVal.startsWith("collection:")) hp.set("collectionId", hubVal.slice(11));
+    else if (hubVal.startsWith("group:")) hp.set("groupId", hubVal.slice(6));
     const pt = (m as PortalMessageItem & { productTitle?: string | null }).productTitle;
     if (pt) hp.set("hubname", String(pt));
     return `/portal?${hp.toString()}`;
@@ -19281,6 +19284,18 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
       ? `/portal?page=collections&groupId=${encodeURIComponent(i.task.scopeId)}&notes=${encodeURIComponent(i.task.scopeId)}`
       : `/portal?page=collections&collectionId=${encodeURIComponent(i.task.scopeId)}&hub=collection:${encodeURIComponent(i.task.scopeId)}&hubtab=tasks`)
     : portalMessageHref(i.msg);
+  // Which part of the portal a line lives in, e.g. "Collections · Deep Forest".
+  const areaOf = (i: (typeof items)[number]): string => {
+    if (i.kind === "task") return ["Collections", i.task.scopeName].filter(Boolean).join(" · ");
+    const et = i.msg.entityType || "supplier_order";
+    const area = et.startsWith("collection_") ? "Collections"
+      : et === "colour_print" ? "Colour prints"
+      : et === "sample_iteration" ? "Samples"
+      : et === "fabric_row" ? "Fabric"
+      : et === "factory_order" ? "Factory ops"
+      : "Restock";
+    return [area, i.msg.productTitle].filter(Boolean).join(" · ");
+  };
   const fmt = (d: string | Date | null | undefined) => d ? new Date(typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}T00:00:00` : d).toLocaleDateString("en-AU", { day: "numeric", month: "short" }) : "";
   const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "4px 12px", fontSize: 14, fontWeight: 600, minHeight: 28, display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", whiteSpace: "nowrap", textDecoration: "none" };
   const lines = (kind: "task" | "tag") => items.filter((i) => i.kind === kind).map((i) => {
@@ -19296,9 +19311,10 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
             style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px solid #c9a227", background: "transparent", cursor: "pointer", flexShrink: 0, marginTop: 4, padding: 0 }} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
-            <div style={{ fontSize: 12, color: "#a8a29e", marginTop: 1 }}>{[where, who ? `from ${who}` : "", i.kind === "tag" ? fmt(i.msg.createdAt) : ""].filter(Boolean).join(" · ")}{sent.has(i.key) ? " · reply sent ✓" : ""}</div>
+            <div style={{ fontSize: 12, color: "#a8a29e", marginTop: 1 }}>{[who ? `from ${who}` : "", i.kind === "tag" ? fmt(i.msg.createdAt) : ""].filter(Boolean).join(" · ")}{sent.has(i.key) ? " · reply sent ✓" : ""}</div>
           </div>
           <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
+            <span title="Where this note is" style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(i)}</span>
             {date && <span style={{ ...chip, cursor: "default", background: "#fdf0db", color: "#b45309" }}>📅 {fmt(date)}</span>}
             {canReply && <button type="button" onClick={() => { setReplyFor(replyFor === i.key ? null : i.key); setReplyText(""); }} style={{ ...chip, background: "#f5f5f4", color: "#44403c" }}>💬 Reply {replyFor === i.key ? "▴" : "▾"}</button>}
             <a href={hrefFor(i)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
