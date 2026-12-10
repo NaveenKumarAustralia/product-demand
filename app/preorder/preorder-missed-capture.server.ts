@@ -1,12 +1,14 @@
 import prisma from "./../db.server";
 import { KARMA_EAST_PREORDER_PLAN_PREFIX } from "./preorder-shopify-order-normalize";
 import { reservePreorderLine, PreorderCapacityError } from "./preorder-allocation.server";
-import { getOfflineToken, getAvailableAtLocation, addOrderTags, holdAllReservedPreorderLines } from "./preorder-fulfillment.server";
+import { getOfflineToken, getAvailableAtLocation, getSignedQuantityAtLocation, addOrderTags, holdAllReservedPreorderLines } from "./preorder-fulfillment.server";
+import { pickOversoldLines, type OversellLine } from "./preorder-oversell";
 import { reconcilePreorderInventoryPolicyForVariants, reconcileAllLivePreorderInventoryPolicies } from "./preorder-inventory-policy.server";
 import { getPreorderSellingPlanRegistryEntries } from "./preorder-selling-plan-registry.server";
 import { getPreorderLocationSettings, locationForMarket } from "./preorder-locations.server";
 import { marketFromDestination, type PreorderMarket } from "./preorder-rules.server";
 import { preorderExpectedLabel } from "./preorder-selling-plan";
+import { sendPreorderPlacedEvent } from "./preorder-klaviyo.server";
 
 // One pre-order line as the Klaviyo "Pre-order Placed" email needs it: the
 // product name, the size, and the batch's expected dispatch date (label text).
@@ -101,6 +103,10 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
   const sinceIso = new Date(Date.now() - days * 86400000).toISOString();
   const candidates: MissedLine[] = [];
   const errors: Array<{ order: string; error: string }> = [];
+  // Every still-unshipped line per variant (pre-orders included), and the details
+  // of the paid no-plan lines that COULD be captured.
+  const linesByVariant = new Map<string, { market: PreorderMarket; variantId: string; lines: OversellLine[] }>();
+  const lineInfo = new Map<string, MissedLine>();
   let scannedOrders = 0;
   let cursor: string | null = null;
   for (let page = 0; page < 15; page += 1) {
@@ -113,22 +119,25 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
             orders(first: 60, after: $cursor, query: $q, sortKey: CREATED_AT, reverse: true) {
               pageInfo { hasNextPage endCursor }
               nodes {
-                id name email cancelledAt
+                id name email cancelledAt createdAt displayFinancialStatus
                 shippingAddress { countryCodeV2 }
                 billingAddress { countryCodeV2 }
-                lineItems(first: 50) { nodes { id quantity title variant { id title } sellingPlan { name } } }
+                lineItems(first: 50) { nodes { id quantity unfulfilledQuantity title variant { id title } sellingPlan { name } } }
               }
             }
           }`,
         // Newest first, paid, still unfulfilled.
-        variables: { q: `created_at:>=${sinceIso} financial_status:paid fulfillment_status:unfulfilled`, cursor },
+        // ALL still-unshipped orders (any payment state, incl. partially
+        // fulfilled) — they all hold Shopify "committed" units, so all of them
+        // are needed to work out FIFO which units are really oversold.
+        variables: { q: `created_at:>=${sinceIso} (fulfillment_status:unfulfilled OR fulfillment_status:partial)`, cursor },
       }),
     });
     const json = await res.json() as { data?: { orders?: { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }; nodes?: Array<{
-      id: string; name: string; email: string | null; cancelledAt: string | null;
+      id: string; name: string; email: string | null; cancelledAt: string | null; createdAt?: string | null; displayFinancialStatus?: string | null;
       shippingAddress?: { countryCodeV2?: string | null } | null;
       billingAddress?: { countryCodeV2?: string | null } | null;
-      lineItems?: { nodes?: Array<{ id: string; quantity: number; title: string | null; variant?: { id?: string | null; title?: string | null } | null; sellingPlan?: { name?: string | null } | null }> };
+      lineItems?: { nodes?: Array<{ id: string; quantity: number; unfulfilledQuantity?: number | null; title: string | null; variant?: { id?: string | null; title?: string | null } | null; sellingPlan?: { name?: string | null } | null }> };
     }> } }; errors?: Array<{ message?: string }> };
     if (json.errors?.length) return { scannedOrders, candidates, converted: 0, errors: [{ order: "-", error: json.errors.map((e) => e.message).join("; ") }], applied: apply, skippedNoScope: false };
     const nodes = json.data?.orders?.nodes ?? [];
@@ -138,35 +147,46 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
       const country = String(order.shippingAddress?.countryCodeV2 || order.billingAddress?.countryCodeV2 || "").toUpperCase();
       const market: PreorderMarket = country === "US" ? "USA" : "AU";
       const orderIdNumeric = numericId(order.id);
+      const createdMs = order.createdAt ? new Date(order.createdAt).getTime() : 0;
+      const paid = String(order.displayFinancialStatus ?? "").toUpperCase() === "PAID";
       for (const line of order.lineItems?.nodes ?? []) {
-        if ((line.sellingPlan?.name ?? "").startsWith(KARMA_EAST_PREORDER_PLAN_PREFIX)) continue;
         const vnum = numericId(String(line.variant?.id ?? ""));
         const hits = variantToBatches.get(vnum);
         if (!hits?.length) continue;
-        // Prefer a batch in the customer's own market; else fall back to any live
-        // batch (e.g. a US order for an AU-only batch → ships from AU stock).
+        const openQty = Number(line.unfulfilledQuantity ?? line.quantity ?? 0);
+        if (openQty <= 0) continue;
         const hit = hits.find((h) => h.market === market) ?? hits[0];
         const lineId = numericId(line.id);
-        if (reservedLineIds.has(lineId)) continue;
-        // Confirm the variant is actually out of stock now (an in-stock sale
-        // would still have stock). This is what separates a missed pre-order
-        // from a normal order of a product that also has an incoming batch.
-        const locationId = locationForMarket(locations, hit.market);
-        if (!locationId) continue;
-        const stockKey = `${vnum}:${hit.market}`;
-        let available = stockCache.get(stockKey);
-        if (available === undefined) {
-          try { available = await getAvailableAtLocation(shop, accessToken, String(line.variant?.id ?? ""), locationId); }
-          catch { available = 1; } // on error, assume in-stock (skip) to stay safe
-          stockCache.set(stockKey, available);
+        const isPlanLine = (line.sellingPlan?.name ?? "").startsWith(KARMA_EAST_PREORDER_PLAN_PREFIX);
+        const g = linesByVariant.get(vnum) ?? { market: hit.market, variantId: String(line.variant?.id ?? ""), lines: [] };
+        g.lines.push({ key: lineId, createdMs, qty: openQty, alreadyPreorder: isPlanLine || reservedLineIds.has(lineId) });
+        linesByVariant.set(vnum, g);
+        if (!isPlanLine && !reservedLineIds.has(lineId) && paid) {
+          lineInfo.set(lineId, { order: order.name, orderIdNumeric, lineId, variantId: String(line.variant?.id ?? ""), title: line.title, size: line.variant?.title ?? null, qty: Number(line.quantity), market: hit.market, batchId: hit.batchId, available: 0, email: order.email ?? null });
         }
-        if (available > 0) continue; // had stock → normal sale, not a pre-order
-        candidates.push({ order: order.name, orderIdNumeric, lineId, variantId: String(line.variant?.id ?? ""), title: line.title, size: line.variant?.title ?? null, qty: Number(line.quantity), market: hit.market, batchId: hit.batchId, available, email: order.email ?? null });
       }
     }
     const pi = json.data?.orders?.pageInfo;
     if (!pi?.hasNextPage || !pi.endCursor) break;
     cursor = pi.endCursor;
+  }
+
+  // FIFO: physical stock belongs to the OLDEST unshipped orders. Signed available
+  // −D means only the NEWEST D unshipped units are oversold → only those lines are
+  // pre-orders. A variant at available ≥ 0 has NO pre-orders at all, however many
+  // orders it has (this is what wrongly held in-stock customers before).
+  for (const [vnum, g] of linesByVariant) {
+    const locationId = locationForMarket(locations, g.market);
+    if (!locationId) continue;
+    let available: number;
+    try { available = await getSignedQuantityAtLocation(shop, accessToken, g.variantId, locationId); }
+    catch { continue; } // on error, capture nothing (stay safe)
+    if (available >= 0) continue;
+    for (const key of pickOversoldLines(g.lines, -available)) {
+      const info = lineInfo.get(key);
+      if (info) candidates.push({ ...info, available });
+    }
+    void stockCache; void vnum;
   }
 
   if (!apply) return { scannedOrders, candidates, converted: 0, errors, applied: false, skippedNoScope: false };
@@ -210,6 +230,19 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
         await addOrderTags(shop, token, orderIdNumeric, ["pre-order", ...batchTags, ...(wholeOrderHeld ? ["pre-order-hold"] : [])]);
       } catch (error) {
         errors.push({ order: cs[0].order, error: `tag/hold: ${error instanceof Error ? error.message : String(error)}` });
+      }
+      // Tell the customer. Orders caught here (not at checkout) never got the
+      // Klaviyo "Pre-order Placed" email before, so they were held silently.
+      // Idempotent per order (Klaviyo unique_id), so a re-run can't double-send.
+      const email = cs.find((c) => c.email)?.email;
+      if (email) {
+        const captured = cs.filter((c) => capturedLineIds.includes(c.lineId));
+        const items = captured.map((c) => {
+          const ms = dispatchMsForBatch(c.batchId);
+          return { title: c.title, size: c.size, dispatch: ms != null ? preorderExpectedLabel(new Date(ms)) : null, image: null };
+        });
+        await sendPreorderPlacedEvent({ shop, orderId: orderIdNumeric, orderName: cs[0].order, email, customerName: null, market: cs[0].market, items })
+          .catch((e) => console.warn("[preorder missed capture] Klaviyo pre-order email skipped:", e instanceof Error ? e.message : e));
       }
     }
   }
@@ -288,10 +321,14 @@ export async function captureNoPlanLinesForOrder(
     const stockKey = `${vnum}:${hit.market}`;
     let available = stockCache.get(stockKey);
     if (available === undefined) {
-      try { available = await getAvailableAtLocation(shop, token, line.variantId, locationId); } catch { available = 1; }
+      // SIGNED available, read just after this order committed its units. Only a
+      // NEGATIVE value means this order sold beyond the shelf. available 0 = the
+      // customer bought the LAST real piece(s) → normal in-stock sale (the old
+      // "≤ 0" test wrongly held those customers as pre-orders).
+      try { available = await getSignedQuantityAtLocation(shop, token, line.variantId, locationId); } catch { available = 1; }
       stockCache.set(stockKey, available);
     }
-    if (available > 0) continue; // in-stock size → normal sale, not a pre-order
+    if (available >= 0) continue; // fully covered by physical stock → normal sale
     try {
       await reservePreorderLine({ shop, shopifyOrderId: orderIdNumeric, shopifyOrderName: orderName, shopifyLineItemId: line.lineId, productId: null, variantId: line.variantId, variantTitle: line.size, sku: null, market: hit.market, quantity: line.qty, customerEmail, preferredSupplierOrderId: hit.batchId });
       captured += 1;

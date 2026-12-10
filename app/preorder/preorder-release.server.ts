@@ -13,6 +13,9 @@ import {
 import { getPreorderCombineWindowDays } from "./preorder-storefront-settings.server";
 import type { PreorderMarket } from "./preorder-rules.server";
 import { selectFifoReleasableOrders, type ReleasableOrder } from "./preorder-release-fifo";
+import { spareForHeldPreorders, overReleasedUnits } from "./preorder-oversell";
+
+const numericVariant = (v: string) => String(v ?? "").split("/").pop()?.replace(/[^0-9]/g, "") ?? "";
 
 // Backfill for the "combine mixed orders" feature: hold the in-stock items of
 // EXISTING open pre-order orders (whose pre-order is due within the combine
@@ -119,18 +122,14 @@ export async function releaseArrivedPreorders(): Promise<{ releasedOrders: numbe
   });
   if (!pending.length) return { releasedOrders: 0, errors: 0, skippedNoScope: false };
 
-  // CORE RULE: a pre-order only releases once its BATCH has been RECEIVED
-  // (SupplierOrder.status "closed" — set when staff load the shipment). While the
-  // batch is still open / in-shipment it stays HELD, even if stray on-hand units
-  // appear. This is what stops the premature releases that left pre-orders unheld.
-  const batchIds = Array.from(new Set(pending.map((r) => r.supplierOrderId).filter((n): n is number => Number.isFinite(n))));
-  const batchStatus = new Map(
-    (await prisma.supplierOrder.findMany({ where: { id: { in: batchIds } }, select: { id: true, status: true } })).map((o) => [o.id, o.status]),
-  );
-  // A missing batch (deleted) is treated as received so its orders aren't stuck forever.
-  const receivable = pending.filter((r) => (batchStatus.get(r.supplierOrderId) ?? "closed") === "closed");
-  if (!receivable.length) return { releasedOrders: 0, errors: 0, skippedNoScope: false };
-
+  // RULE (Dec 2026): a waiting pre-order ships as soon as there is a REAL spare
+  // piece on the shelf for it — from its batch landing, a return (Redo), or any
+  // stock that turns up — oldest customer first. The spare is sized safely as
+  // on_hand − committed + held (see below), so units already promised to other
+  // orders are never handed out twice. The old "wait until the batch is received"
+  // gate left customers waiting weeks while their size sat on the shelf (and the
+  // website sold those pieces to newer customers instead).
+  const receivable = pending;
   const byShop = new Map<string, typeof pending>();
   for (const row of receivable) {
     const list = byShop.get(row.shop) ?? [];
@@ -138,7 +137,10 @@ export async function releaseArrivedPreorders(): Promise<{ releasedOrders: numbe
     byShop.set(row.shop, list);
   }
 
-  const groupKey = (r: { supplierOrderId: number; variantId: string; market: string }) => `${r.supplierOrderId}::${r.variantId}::${r.market}`;
+  // Budget per SIZE (variant + market), not per batch: the shelf units of a size
+  // are shared by every waiting pre-order of that size, whichever batch it was
+  // promised from — keying by batch would count the same shelf units twice.
+  const groupKey = (r: { supplierOrderId: number; variantId: string; market: string }) => `${numericVariant(r.variantId)}::${r.market}`;
   let releasedOrders = 0;
   let errors = 0;
   let skippedNoScope = false;
@@ -188,8 +190,7 @@ export async function releaseArrivedPreorders(): Promise<{ releasedOrders: numbe
         }
         stockCache.set(stockKey, qty);
       }
-      const spare = qty.onHand - qty.committed + (heldUnitsByGroup.get(key) ?? 0);
-      budgetByGroup.set(key, Math.max(0, spare));
+      budgetByGroup.set(key, spareForHeldPreorders(qty.onHand, qty.committed, heldUnitsByGroup.get(key) ?? 0));
     }
     if (![...budgetByGroup.values()].some((v) => v > 0)) continue; // no spare units anywhere
 
@@ -235,43 +236,75 @@ export async function releaseArrivedPreorders(): Promise<{ releasedOrders: numbe
 // received): clear readyAt and re-apply the hold so they stop sitting in the
 // picking app. A released order whose batch IS received is left to ship.
 export async function reholdPrematurelyReleased(opts: { orderId?: string } = {}): Promise<{ reheld: number; groups: number; errors: number; skippedNoScope: boolean }> {
-  // Released-but-unpicked pre-orders whose BATCH has NOT been received yet
-  // (status != "closed") were let go prematurely — pull them back and re-hold.
+  // Safety net: released-but-unshipped pre-orders are pulled back ONLY when the
+  // shelf is genuinely short for them, i.e. for a variant at its market location
+  //     committed − held > on_hand
+  // (more units released to the warehouse than physically exist). Then the NEWEST
+  // released pre-orders go back on hold, just enough to cover the shortfall.
+  // A pre-order that has a real piece on the shelf is left to ship.
   const released = await prisma.preorderReservation.findMany({
     where: { status: "reserved", readyAt: { not: null }, releasedAt: null, fulfilledAt: null, ...(opts.orderId ? { shopifyOrderId: opts.orderId } : {}) },
-    select: { shop: true, shopifyOrderId: true, supplierOrderId: true },
+    select: { shop: true, shopifyOrderId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, readyAt: true },
   });
   if (!released.length) return { reheld: 0, groups: 0, errors: 0, skippedNoScope: false };
-  const batchIds = Array.from(new Set(released.map((r) => r.supplierOrderId).filter((n): n is number => Number.isFinite(n))));
-  const batchStatus = new Map(
-    (await prisma.supplierOrder.findMany({ where: { id: { in: batchIds } }, select: { id: true, status: true } })).map((o) => [o.id, o.status]),
-  );
-  // Orders to re-hold: any whose batch is still open (not received). A deleted
-  // batch (missing) is treated as received, so we leave those alone.
-  const toRehold = new Map<string, string>(); // `${shop}::${orderId}` -> shop
-  const orderIdByKey = new Map<string, string>();
-  for (const r of released) {
-    const st = batchStatus.get(r.supplierOrderId);
-    if (st && st !== "closed") { const k = `${r.shop}::${r.shopifyOrderId}`; toRehold.set(k, r.shop); orderIdByKey.set(k, r.shopifyOrderId); }
-  }
-  let reheld = 0; let errors = 0; let skippedNoScope = false;
+  const held = await prisma.preorderReservation.findMany({
+    where: { status: "reserved", readyAt: null, releasedAt: null, fulfilledAt: null },
+    select: { shop: true, variantId: true, market: true, quantity: true },
+  });
+  const locations = await getPreorderLocationSettings();
+  const vkey = (r: { shop: string; variantId: string; market: string }) => `${r.shop}::${numericVariant(r.variantId)}::${r.market}`;
+  const heldByVariant = new Map<string, number>();
+  for (const h of held) heldByVariant.set(vkey(h), (heldByVariant.get(vkey(h)) ?? 0) + h.quantity);
+  const releasedByVariant = new Map<string, typeof released>();
+  for (const r of released) { const k = vkey(r); const a = releasedByVariant.get(k) ?? []; a.push(r); releasedByVariant.set(k, a); }
+
+  const toRehold = new Map<string, { shop: string; orderId: string }>();
+  let errors = 0; let skippedNoScope = false;
   const tokenByShop = new Map<string, string | null>();
-  for (const [k, shop] of toRehold) {
-    const orderId = orderIdByKey.get(k)!;
+  for (const [k, rows] of releasedByVariant) {
+    const { shop, variantId, market } = rows[0];
     if (!tokenByShop.has(shop)) tokenByShop.set(shop, await getOfflineToken(shop));
     const token = tokenByShop.get(shop);
     if (!token) { skippedNoScope = true; continue; }
+    const locationId = locationForMarket(locations, market as PreorderMarket);
+    if (!locationId) continue;
+    let short = 0;
     try {
+      const [onHand, committed] = await Promise.all([
+        getAvailableAtLocation(shop, token, variantId, locationId, "on_hand"),
+        getAvailableAtLocation(shop, token, variantId, locationId, "committed"),
+      ]);
+      short = overReleasedUnits(onHand, committed, heldByVariant.get(k) ?? 0);
+    } catch (error) {
+      errors += 1;
+      console.warn(`[preorder re-hold] stock check failed (${shop} ${variantId}):`, error instanceof Error ? error.message : error);
+      continue;
+    }
+    if (short <= 0) continue;
+    const newestFirst = [...rows].sort((a, b) => new Date(b.readyAt ?? 0).getTime() - new Date(a.readyAt ?? 0).getTime());
+    for (const r of newestFirst) {
+      if (short <= 0) break;
+      toRehold.set(`${r.shop}::${r.shopifyOrderId}`, { shop: r.shop, orderId: r.shopifyOrderId });
+      short -= r.quantity;
+    }
+  }
+
+  let reheld = 0;
+  for (const { shop, orderId } of toRehold.values()) {
+    const token = tokenByShop.get(shop);
+    if (!token) continue;
+    try {
+      const batchIds = released.filter((r) => r.shopifyOrderId === orderId).map((r) => r.supplierOrderId);
       await prisma.preorderReservation.updateMany({ where: { shop, shopifyOrderId: orderId, status: "reserved", fulfilledAt: null }, data: { readyAt: null } });
       const { wholeOrderHeld } = await holdAllReservedPreorderLines(shop, token, orderId);
       await removeOrderTags(shop, token, orderId, batchIds.map((b) => `pre-order-ready-batch-${b}`)).catch(() => undefined);
       if (wholeOrderHeld) await addOrderTags(shop, token, orderId, ["pre-order-hold"]);
       reheld += 1;
-      console.log(`[preorder re-hold premature] ${shop} order ${orderId}: pulled back (batch not received yet).`);
+      console.log(`[preorder re-hold] ${shop} order ${orderId}: pulled back (shelf short for this size).`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/access denied|not approved|scope/i.test(message)) skippedNoScope = true;
-      console.warn(`[preorder re-hold premature] ${shop} order ${orderId} failed:`, message);
+      console.warn(`[preorder re-hold] ${shop} order ${orderId} failed:`, message);
       errors += 1;
     }
   }
