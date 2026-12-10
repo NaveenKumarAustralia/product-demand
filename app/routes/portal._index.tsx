@@ -6499,7 +6499,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!id) return null;
     const existing = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_FABRIC_STATUS_KEY }, select: { value: true } });
     const map: Record<string, string> = (existing?.value && typeof existing.value === "object" && !Array.isArray(existing.value)) ? { ...(existing.value as Record<string, string>) } : {};
-    if (status === "in_stock" || status === "on_order") map[String(id)] = status; else delete map[String(id)];
+    if (status === "in_stock" || status === "on_order" || status === "on_sampling") map[String(id)] = status; else delete map[String(id)];
     await prisma.portalSetting.upsert({
       where: { key: COLLECTION_FABRIC_STATUS_KEY },
       create: { key: COLLECTION_FABRIC_STATUS_KEY, value: map },
@@ -23826,14 +23826,15 @@ function CollectionCard({
                   title="Fabric status for this sheet"
                   style={{
                     width: "100%", fontSize: 11, fontWeight: 700, padding: "5px 6px", borderRadius: 6, cursor: "pointer", outline: "none",
-                    border: `1px solid ${fabricStatus === "in_stock" ? "#10b981" : fabricStatus === "on_order" ? "#f59e0b" : "#e5e7eb"}`,
-                    background: fabricStatus === "in_stock" ? "#d1fae5" : fabricStatus === "on_order" ? "#fef3c7" : "#fff",
-                    color: fabricStatus === "in_stock" ? "#065f46" : fabricStatus === "on_order" ? "#92400e" : "#6b7280",
+                    border: `1px solid ${fabricStatus === "in_stock" ? "#10b981" : fabricStatus === "on_order" ? "#f59e0b" : fabricStatus === "on_sampling" ? "#a78bfa" : "#e5e7eb"}`,
+                    background: fabricStatus === "in_stock" ? "#d1fae5" : fabricStatus === "on_order" ? "#fef3c7" : fabricStatus === "on_sampling" ? "#ede9fe" : "#fff",
+                    color: fabricStatus === "in_stock" ? "#065f46" : fabricStatus === "on_order" ? "#92400e" : fabricStatus === "on_sampling" ? "#5b21b6" : "#6b7280",
                   }}
                 >
                   <option value="">— set —</option>
                   <option value="in_stock">In stock</option>
                   <option value="on_order">On order</option>
+                  <option value="on_sampling">On sampling</option>
                 </select>
               </label>
               {onSetOrderStatus && (
