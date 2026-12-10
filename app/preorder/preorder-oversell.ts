@@ -44,3 +44,24 @@ export function spareForHeldPreorders(onHand: number, committed: number, heldUni
 export function overReleasedUnits(onHand: number, committed: number, heldUnits: number): number {
   return Math.max(0, Math.floor(committed) - Math.floor(heldUnits) - Math.floor(onHand));
 }
+
+// ─── FIFO shelf allocation (the ONE rule for capture, release and re-hold) ─────
+// Physical units on the shelf go to the OLDEST unshipped order lines first. A
+// line ships only if the shelf fully covers it; everything after the shelf runs
+// out waits for the batch. This is computed from the shelf count (on_hand) and
+// the real unshipped order lines — NOT from Shopify's "committed" figure, which
+// does not match order lines 1:1 (Redo exchanges, edited orders) and made the
+// old formula release and then re-hold the same orders.
+export type ShelfLine = { lineId: string; createdMs: number; qty: number };
+export function allocateShelfFifo(onHand: number, lines: ShelfLine[]): Map<string, "ships" | "waits"> {
+  let shelf = Math.max(0, Math.floor(onHand));
+  const out = new Map<string, "ships" | "waits">();
+  const ordered = [...lines].sort((a, b) => a.createdMs - b.createdMs || a.lineId.localeCompare(b.lineId));
+  for (const l of ordered) {
+    const qty = Math.max(0, Math.floor(l.qty));
+    if (qty <= 0) continue;
+    if (qty <= shelf) { out.set(l.lineId, "ships"); shelf -= qty; }
+    else { out.set(l.lineId, "waits"); shelf = 0; } // FIFO: once short, everyone after waits
+  }
+  return out;
+}

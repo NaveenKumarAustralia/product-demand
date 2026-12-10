@@ -38,3 +38,22 @@ test("over-released units", () => {
   assert.equal(overReleasedUnits(5, 8, 3), 0); // 5 shipping, 5 on shelf → fine
   assert.equal(overReleasedUnits(5, 8, 1), 2); // 7 shipping, 5 on shelf → 2 must go back on hold
 });
+
+import { allocateShelfFifo } from "./preorder-oversell.ts";
+test("FIFO shelf: Boxy M — 5 on shelf, 11 unshipped → oldest 5 ship, rest wait", () => {
+  const lines = Array.from({ length: 11 }, (_, i) => ({ lineId: `l${String(i).padStart(2, "0")}`, createdMs: i, qty: 1 }));
+  const r = allocateShelfFifo(5, lines);
+  assert.deepEqual([...r.entries()].filter(([, v]) => v === "ships").map(([k]) => k), ["l00", "l01", "l02", "l03", "l04"]);
+  assert.equal([...r.values()].filter((v) => v === "waits").length, 6);
+});
+test("FIFO shelf: returns put 5 back, 1 waiting customer → ships", () => {
+  assert.equal(allocateShelfFifo(5, [{ lineId: "kate", createdMs: 1, qty: 1 }]).get("kate"), "ships");
+});
+test("FIFO shelf: a 2-qty line that doesn't fit waits, and so does everyone after it", () => {
+  const r = allocateShelfFifo(2, [{ lineId: "a", createdMs: 1, qty: 1 }, { lineId: "b", createdMs: 2, qty: 2 }, { lineId: "c", createdMs: 3, qty: 1 }]);
+  assert.deepEqual([r.get("a"), r.get("b"), r.get("c")], ["ships", "waits", "waits"]);
+});
+test("FIFO shelf: nothing on shelf → everyone waits", () => {
+  const r = allocateShelfFifo(0, [{ lineId: "a", createdMs: 1, qty: 1 }]);
+  assert.equal(r.get("a"), "waits");
+});
