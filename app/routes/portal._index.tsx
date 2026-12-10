@@ -34628,7 +34628,7 @@ function PackingListDetail({
     const first = (sku ?? "").split(/[\s,]+/).find(Boolean) ?? "";
     return first.replace(/(?<=\d)(XXXL|XXL|XL|XS|SLXL|LXL|SM|ML|S|M|L)$/i, "");
   };
-  const exportWsList = (order: "alphabetical" | "numerical") => {
+  const exportWsList = async (order: "alphabetical" | "numerical") => {
     // A line with no SKU borrows one from another line of the same product.
     const wsSourceLines: { id: number; productTitle: string; sku: string | null; qtys: unknown }[] = packingList.lines;
     const skuByName = new Map<string, string>();
@@ -34641,12 +34641,17 @@ function PackingListDetail({
       const n = parseFloat(box);
       return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
     };
-    const lines = wsSourceLines.map((line, index) => ({
-      line,
-      index,
-      box: packingInheritedBoxById.get(line.id) ?? "",
-      sku: wsBaseSku(line.sku) || skuByName.get(line.productTitle.trim().toLowerCase()) || "",
-    }));
+    // Blank rows left in the packing list (no name, nothing packed) would
+    // otherwise sort to the top of the alphabetical list.
+    const lines = wsSourceLines
+      .map((line, index) => ({
+        line,
+        index,
+        qtys: normalizeQtys(line.qtys),
+        box: packingInheritedBoxById.get(line.id) ?? "",
+        sku: wsBaseSku(line.sku) || skuByName.get(line.productTitle.trim().toLowerCase()) || "",
+      }))
+      .filter(({ line, qtys }) => line.productTitle.trim() || packingTotal(qtys) > 0);
     if (order === "alphabetical") {
       lines.sort(
         (a, b) =>
@@ -34655,16 +34660,60 @@ function PackingListDetail({
           a.index - b.index,
       );
     }
-    const headers = ["Box", "Name", "SKU", ...packingSizes, "Total"];
-    const rows = lines.map(({ line, box, sku }) => {
-      const qtys = normalizeQtys(line.qtys);
-      const total = packingTotal(qtys);
-      return [box, line.productTitle, sku, ...packingSizes.map((size) => qtys[size] || ""), total || ""];
+    // Only sizes this list actually uses, to keep the printed page narrow.
+    const sizes = packingSizes.filter((size) => lines.some(({ qtys }) => (qtys[size] || 0) > 0));
+    const headers = ["Box", "Name", "SKU", ...sizes, "Total", "Notes"];
+    const asNumber = (value: string) => (/^\d+(\.\d+)?$/.test(value.trim()) ? Number(value) : value);
+    const rows: (string | number)[][] = lines.map(({ line, qtys, box, sku }) => [
+      asNumber(box),
+      line.productTitle,
+      sku,
+      ...sizes.map((size) => qtys[size] || ""),
+      packingTotal(qtys) || "",
+      "",
+    ]);
+    const totalQty = lines.reduce((acc, { qtys }) => acc + packingTotal(qtys), 0);
+    const totalsRow: (string | number)[] = ["TOTAL", "", "", ...sizes.map(() => ""), totalQty || "", ""];
+
+    // xlsx rather than CSV: the warehouse prints these, and a CSV can't carry
+    // the 20pt font, fitted widths or the header repeated on every page.
+    const ExcelJS = (await import("exceljs")).default;
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("WS list", {
+      views: [{ state: "frozen", ySplit: 1 }],
+      pageSetup: {
+        paperSize: 9,
+        orientation: "landscape",
+        fitToPage: true,
+        fitToWidth: 1,
+        fitToHeight: 0,
+        margins: { left: 0.25, right: 0.25, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 },
+      },
     });
-    const totalQty = wsSourceLines.reduce((acc, line) => acc + packingTotal(normalizeQtys(line.qtys)), 0);
-    const totalsRow = ["TOTAL", "", "", ...packingSizes.map(() => ""), totalQty || ""];
-    const csv = [headers, ...rows, totalsRow].map((row) => (row as (string | number)[]).map(csvCell).join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    sheet.pageSetup.printTitlesRow = "1:1";
+    const allRows = [headers, ...rows, totalsRow];
+    allRows.forEach((values, rowIndex) => {
+      const row = sheet.addRow(values);
+      // Excel sizes rows for its default 11pt font, which would clip 20pt text.
+      row.height = 28;
+      const bold = rowIndex === 0 || rowIndex === allRows.length - 1;
+      row.eachCell({ includeEmpty: true }, (cell) => {
+        cell.font = { size: 20, bold };
+      });
+    });
+    // Width in Excel units is roughly characters at 11pt; 20pt text needs
+    // about twice that, plus room so the longest name is never cut off.
+    headers.forEach((_, col) => {
+      // Box ignores the TOTAL label, which spills into the empty Name cell, so
+      // the column stays just wide enough for the box numbers.
+      const sized = col === 0 ? allRows.slice(0, -1) : allRows;
+      const longest = Math.max(...sized.map((values) => String(values[col] ?? "").length));
+      sheet.getColumn(col + 1).width = Math.ceil(longest * 2.2 + 2);
+    });
+    // Notes is blank, for writing on the printout.
+    sheet.getColumn(headers.length).width = 30;
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     const fileName = `${packingList.invoiceNumber || packingList.title || `packing-list-${packingList.id}`}`
@@ -34672,7 +34721,7 @@ function PackingListDetail({
       .replace(/^-+|-+$/g, "")
       .toLowerCase() || `packing-list-${packingList.id}`;
     link.href = url;
-    link.download = `${fileName}-ws-${order}.csv`;
+    link.download = `${fileName}-ws-${order}.xlsx`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -34724,8 +34773,8 @@ function PackingListDetail({
           <button type="button" style={s.secondaryButton} onClick={exportPackingList}>Export packing list</button>
           <a href={`/portal/packing/${packingList.id}/stickers`} target="_blank" rel="noopener noreferrer" style={s.secondaryButton}>Download box stickers (PDF)</a>
           <a href={`/portal/packing/${packingList.id}/shipping-labels`} target="_blank" rel="noopener noreferrer" style={s.secondaryButton}>Download shipping labels (PDF)</a>
-          <button type="button" style={s.secondaryButton} onClick={() => exportWsList("alphabetical")}>WS ALPHABETICAL LIST</button>
-          <button type="button" style={s.secondaryButton} onClick={() => exportWsList("numerical")}>WS NUMERICAL LIST</button>
+          <button type="button" style={s.secondaryButton} onClick={() => void exportWsList("alphabetical")}>WS ALPHABETICAL LIST</button>
+          <button type="button" style={s.secondaryButton} onClick={() => void exportWsList("numerical")}>WS NUMERICAL LIST</button>
           <label style={s.packingToolbarLabel}>
             <span>Invoice number</span>
             <input
