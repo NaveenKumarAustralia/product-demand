@@ -34707,6 +34707,8 @@ function PackingListDetail({
       const bold = rowIndex === 0 || rowIndex === allRows.length - 1;
       row.eachCell({ includeEmpty: true }, (cell) => {
         cell.font = { name: "Arial", size: 20, bold };
+        // Default thin black line under every row, to guide the eye across.
+        cell.border = { bottom: { style: "thin" } };
       });
     });
     // Widths come from measuring the text in 20pt Arial (what Excel and
