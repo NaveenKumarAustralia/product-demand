@@ -18511,6 +18511,8 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
   const open = list.filter((t) => !t.done);
   const done = list.filter((t) => t.done);
   const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "1px 8px", fontSize: 11.5, cursor: "pointer", whiteSpace: "nowrap" };
+  // Bigger chips on the line itself, filling most of the ruled line's height.
+  const lineChip: React.CSSProperties = { ...chip, padding: "4px 12px", fontSize: 14, fontWeight: 600, minHeight: 28, display: "inline-flex", alignItems: "center", gap: 4 };
   const line = (t: ChecklistTask) => (
     <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", position: "relative", borderBottom: "1px solid #efe4c8" }}>
       <button type="button" onClick={() => toggle(t)} aria-label={t.done ? "Mark not done" : "Tick off"}
@@ -18528,9 +18530,9 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
         </div>
         {!t.done && (
           <div style={{ display: "flex", gap: 6, flexShrink: 0, justifyContent: "flex-end", alignItems: "center", marginTop: 1 }}>
-            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} style={{ ...chip, background: t.due ? "#fdf0db" : "transparent", color: t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}</button>
-            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...chip, background: t.assigneeName ? "#e0f2fe" : "transparent", color: t.assigneeName ? "#075985" : "#a8a29e" }}>@ {t.assigneeName ?? "Assign"}</button>
-            <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...chip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
+            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} style={{ ...lineChip, background: t.due ? "#fdf0db" : "transparent", color: t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}</button>
+            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: t.assigneeName ? "#e0f2fe" : "transparent", color: t.assigneeName ? "#075985" : "#a8a29e" }}>@ {t.assigneeName ?? "Assign"}</button>
+            <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...lineChip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
           </div>
         )}
         </div>
