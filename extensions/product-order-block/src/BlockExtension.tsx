@@ -181,6 +181,7 @@ function ProductOrderBlock() {
   const [orderPriority, setOrderPriority] = useState("");
   const [orderProductGroup, setOrderProductGroup] = useState(PRODUCT_GROUP_PLACEHOLDER_VALUE);
   const [customProductGroup, setCustomProductGroup] = useState("");
+  const [activeGroup, setActiveGroup] = useState(0);
 
   const applyOrderStatus = useCallback((nextOrder: OrderStatus, nextOrders: OrderStatusItem[]) => {
     const visibleOrders = nextOrders.slice(0, ORDER_LIMIT);
@@ -466,7 +467,6 @@ function ProductOrderBlock() {
     const half = Math.ceil(variants.length / 2);
     return [variants.slice(0, half), variants.slice(half)].map((list) => list.map((v) => ({ ...v, groupLabel: "" })));
   })();
-  const isSplit = variantGroups.length > 1;
   const shortTitle = (v: GroupedVariant) => (
     v.groupLabel && v.title.endsWith(` / ${v.groupLabel}`)
       ? v.title.slice(0, -(` / ${v.groupLabel}`).length)
@@ -477,7 +477,7 @@ function ProductOrderBlock() {
     <>
       <InlineStack gap={GAP} blockAlignment="center">
         <Col w={W.size}><Text fontWeight="bold">{heading || "Size"}</Text></Col>
-        <Col w={W.stock} align="center"><Text fontWeight="bold">{isSplit ? "Stock" : "In stock"}</Text></Col>
+        <Col w={W.stock} align="center"><Text fontWeight="bold">In stock</Text></Col>
         {orderColumns.map((item) => (
           <Col key={item.id} w={W.order} align="center">
             <BlockStack gap="none">
@@ -487,7 +487,7 @@ function ProductOrderBlock() {
             </BlockStack>
           </Col>
         ))}
-        <Col w={W.addOrder} align="center"><Text fontWeight="bold">{isSplit ? "Add" : "Add order"}</Text></Col>
+        <Col w={W.addOrder} align="center"><Text fontWeight="bold">Add order</Text></Col>
         <Col w={W.total} align="center"><Text fontWeight="bold">Total</Text></Col>
       </InlineStack>
       <Divider />
@@ -589,15 +589,27 @@ function ProductOrderBlock() {
       <Divider />
 
       {variantGroups.length > 1 ? (
-        // Many variants (e.g. 7 sizes x Regular/Tall): show two tables side by
-        // side so every row fits inside Shopify's fixed block height.
-        <InlineStack gap="base" blockAlignment="start">
-          {variantGroups.map((group, i) => (
-            <Box key={i} inlineSize="48%">
-              <BlockStack gap="small">{renderTable(group, group[0]?.groupLabel)}</BlockStack>
-            </Box>
-          ))}
-        </InlineStack>
+        // Shopify caps the block height and the admin components have no
+        // scroll box, so long variant lists are shown one page at a time
+        // (e.g. Regular | Tall). Quantities typed on any page are kept.
+        <BlockStack gap="small">
+          <InlineStack gap="small" blockAlignment="center">
+            {variantGroups.map((group, i) => {
+              const label = group[0]?.groupLabel || `Sizes ${i * Math.ceil(variants.length / variantGroups.length) + 1}-${i * Math.ceil(variants.length / variantGroups.length) + group.length}`;
+              const added = group.reduce((sum, v) => sum + (Number(v.qtyOrdered) || 0), 0);
+              return (
+                <Button
+                  key={i}
+                  variant={i === activeGroup ? "primary" : "secondary"}
+                  onPress={() => setActiveGroup(i)}
+                >
+                  {added > 0 ? `${label} (+${added})` : label}
+                </Button>
+              );
+            })}
+          </InlineStack>
+          {renderTable(variantGroups[Math.min(activeGroup, variantGroups.length - 1)], variantGroups[Math.min(activeGroup, variantGroups.length - 1)][0]?.groupLabel)}
+        </BlockStack>
       ) : (
         renderTable(variants.map((v) => ({ ...v, groupLabel: "" })), "")
       )}
