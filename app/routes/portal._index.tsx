@@ -18516,6 +18516,8 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
       <button type="button" onClick={() => toggle(t)} aria-label={t.done ? "Mark not done" : "Tick off"}
         style={{ width: 18, height: 18, borderRadius: 999, border: t.done ? "none" : "1.6px solid #c9a227", background: t.done ? "#e0a82e" : "transparent", color: "#fff", fontSize: 12, lineHeight: "18px", cursor: "pointer", flexShrink: 0, marginTop: 2, padding: 0 }}>{t.done ? "✓" : ""}</button>
       <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
         {editing === t.id ? (
           <input autoFocus value={editText} onChange={(e) => setEditText(e.target.value)} onBlur={() => saveEdit(t)}
             onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setEditing(null); }}
@@ -18523,13 +18525,15 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
         ) : (
           <div onClick={() => { setEditing(t.id); setEditText(t.text); }} style={{ fontSize: 15, color: t.done ? "#a8a29e" : "#1c1917", textDecoration: t.done ? "line-through" : "none", cursor: "text", wordBreak: "break-word" }}>{t.text}</div>
         )}
+        </div>
         {!t.done && (
-          <div style={{ display: "flex", gap: 6, marginTop: 3, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, justifyContent: "flex-end", alignItems: "center", marginTop: 1 }}>
             <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} style={{ ...chip, background: t.due ? "#fdf0db" : "transparent", color: t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}</button>
             <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...chip, background: t.assigneeName ? "#e0f2fe" : "transparent", color: t.assigneeName ? "#075985" : "#a8a29e" }}>@ {t.assigneeName ?? "Assign"}</button>
             <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...chip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
           </div>
         )}
+        </div>
         {/* Replies drop-down: the thread under this note; @name in a reply pings that person. */}
         {openReplies === t.id && (
           <div style={{ marginTop: 6, marginLeft: 2, paddingLeft: 10, borderLeft: "2px solid #f3ead3", display: "flex", flexDirection: "column", gap: 6 }}>
@@ -18545,13 +18549,13 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
           </div>
         )}
         {menu?.id === t.id && menu.kind === "date" && (
-          <div style={{ marginTop: 6, display: "flex", gap: 6, alignItems: "center" }}>
+          <div style={{ marginTop: 6, display: "flex", gap: 6, alignItems: "center", justifyContent: "flex-end" }}>
             <input type="date" autoFocus defaultValue={t.due ?? ""} onChange={(e) => { update(t.id, { due: e.target.value }); setMenu(null); }} style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 6px", fontSize: 13 }} />
             {t.due && <button type="button" onClick={() => { update(t.id, { due: "" }); setMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
           </div>
         )}
         {menu?.id === t.id && menu.kind === "person" && (
-          <div style={{ marginTop: 6, display: "flex", gap: 5, flexWrap: "wrap" }}>
+          <div style={{ marginTop: 6, display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
             {active.map((u) => (
               <button key={u.id} type="button" onClick={() => { update(t.id, { assigneeId: u.id }); setMenu(null); }} style={{ ...chip, background: t.assigneeId === u.id ? "#0369a1" : "#f0f9ff", color: t.assigneeId === u.id ? "#fff" : "#075985" }}>{u.name}</button>
             ))}
