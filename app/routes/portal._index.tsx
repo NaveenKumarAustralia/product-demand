@@ -9061,6 +9061,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (intent === "vb_get_item" || intent === "get_sample_full"
     || intent === "get_sample_iteration_thumbnails"
     || intent === "get_collection_full" || intent === "ps_get_shoot"
+    || intent === "get_collection_cover_candidates" || intent === "set_collection_group_cover_image"
     || intent === "reorder_search" || intent === "reorder_plan" || intent === "reorder_overview"
     || intent === "product_sales") return false;
   return defaultShouldRevalidate;
@@ -22146,27 +22147,40 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   const [pickerImages, setPickerImages] = useState<Array<{ collectionId: number; sheetName: string; src: string }> | null>(null);
   const [pickerBusy, setPickerBusy] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
-  const postCoverAction = async (body: Record<string, string>) => {
-    const r = await postPortalAction<{ ok: boolean; error?: string; at?: number | null; images?: Array<{ collectionId: number; sheetName: string; src: string }> }>(body);
-    return r.data ?? { ok: false, error: "Couldn't reach the portal" };
-  };
-  const openImagePicker = async (target: { kind: "group"; id: string } | { kind: "sheet"; id: number }) => {
+  // Cover picker talks to the action through fetchers (same route handling as
+  // the rest of the Collections page).
+  type CoverListData = { ok: boolean; error?: string; images?: Array<{ collectionId: number; sheetName: string; src: string }> };
+  type CoverSetData = { ok: boolean; error?: string; at?: number | null };
+  const coverListFetcher = useFetcher<CoverListData>();
+  const coverSetFetcher = useFetcher<CoverSetData>();
+  const pendingGroupCoverRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (coverListFetcher.state !== "idle") return;
+    const d = coverListFetcher.data;
+    if (!d) return;
+    setPickerImages(d.images ?? []);
+    setPickerError(d.ok ? null : (d.error ?? "Couldn't load images"));
+  }, [coverListFetcher.state, coverListFetcher.data]);
+  useEffect(() => {
+    if (coverSetFetcher.state !== "idle") return;
+    const gid = pendingGroupCoverRef.current;
+    if (!gid) return;
+    pendingGroupCoverRef.current = null;
+    setPickerBusy(null);
+    const d = coverSetFetcher.data;
+    if (!d?.ok) { setPickerError(d?.error ?? "Couldn't set cover"); return; }
+    setGroupCoverAt((cur) => { const n = { ...cur }; if (d.at) n[gid] = d.at; else delete n[gid]; return n; });
+    setImagePicker(null);
+  }, [coverSetFetcher.state, coverSetFetcher.data]);
+  const openImagePicker = (target: { kind: "group"; id: string } | { kind: "sheet"; id: number }) => {
     setImagePicker(target); setPickerImages(null); setPickerError(null);
-    try {
-      const ids = target.kind === "group" ? sheetIdsIn(target.id) : [target.id];
-      const r = await postCoverAction({ intent: "get_collection_cover_candidates", collectionIds: JSON.stringify(ids) });
-      setPickerImages(r.images ?? []);
-      if (!r.ok) setPickerError(r.error ?? "Couldn't load images");
-    } catch { setPickerImages([]); setPickerError("Couldn't load images"); }
+    const ids = target.kind === "group" ? sheetIdsIn(target.id) : [target.id];
+    coverListFetcher.submit({ intent: "get_collection_cover_candidates", collectionIds: JSON.stringify(ids) }, { method: "post" });
   };
-  const pickGroupCoverImage = async (gid: string, src: string | null) => {
+  const pickGroupCoverImage = (gid: string, src: string | null) => {
     setPickerBusy(src ?? "clear"); setPickerError(null);
-    try {
-      const r = await postCoverAction({ intent: "set_collection_group_cover_image", groupId: gid, src: src ?? "" });
-      if (!r.ok) { setPickerError(r.error ?? "Couldn't set cover"); return; }
-      setGroupCoverAt((cur) => { const n = { ...cur }; if (r.at) n[gid] = r.at; else delete n[gid]; return n; });
-      setImagePicker(null);
-    } catch { setPickerError("Couldn't set cover"); } finally { setPickerBusy(null); }
+    pendingGroupCoverRef.current = gid;
+    coverSetFetcher.submit({ intent: "set_collection_group_cover_image", groupId: gid, src: src ?? "" }, { method: "post" });
   };
   // A sheet's cover: reuse the normal cover upload with the chosen photo, or
   // clear it (null) so the first model photo is used automatically.
@@ -22322,7 +22336,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     saveGroups(groups.map((g) => g.id === groupId ? { ...g, coverCollectionId: collectionId ?? undefined } : g));
     setCoverPickerGroupId(null);
     // A print-sheet choice replaces any picked image.
-    if (groupCoverAt[groupId]) void pickGroupCoverImage(groupId, null);
+    if (groupCoverAt[groupId]) pickGroupCoverImage(groupId, null);
   };
   // The group folder currently open (if any) — drives the toolbar (its nav +
   // title + rename/ungroup + count all live in the bar instead of a separate row).
@@ -22838,7 +22852,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                       )}
                     </button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setPreviewGroupId(g.id); }} style={menuItemBtn}>👁 Preview inside</button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); void openImagePicker({ kind: "group", id: g.id }); }} style={menuItemBtn}>🖼 Pick image for cover</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); openImagePicker({ kind: "group", id: g.id }); }} style={menuItemBtn}>🖼 Pick image for cover</button>
                     <div style={{ height: 1, background: "#eef0f2", margin: "4px 2px" }} />
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setConfirmGroupId(g.id); }} style={{ ...menuItemBtn, color: "#b91c1c" }}>🙈 Hide collection…</button>
                   </div>
@@ -22896,7 +22910,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               onClearCover={() => handleClearCover(c.id)}
               // Several prints/colours on one sheet (more than one fabric attached) = a collection sheet.
               typeLabel={Object.keys(c.fabricLinks ?? {}).length > 1 ? "Collection sheet" : "Print sheet"}
-              onPickModelCover={() => void openImagePicker({ kind: "sheet", id: c.id })}
+              onPickModelCover={() => openImagePicker({ kind: "sheet", id: c.id })}
               selectable={!c.hidden}
               selected={selectedIds.has(c.id)}
               onToggleSelected={() => toggleSelect(c.id)}
@@ -22999,7 +23013,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         const target = imagePicker;
         const title = target.kind === "group" ? (groups.find((x) => x.id === target.id)?.name ?? "") : (collections.find((x) => x.id === target.id)?.name ?? "");
         const isAuto = target.kind === "group" ? !groupCoverAt[target.id] : Boolean(collections.find((x) => x.id === target.id)?.autoCover);
-        const pick = (src: string | null) => void (target.kind === "group" ? pickGroupCoverImage(target.id, src) : pickSheetCoverImage(target.id, src));
+        const pick = (src: string | null) => { if (target.kind === "group") pickGroupCoverImage(target.id, src); else void pickSheetCoverImage(target.id, src); };
         const close = () => { if (!pickerBusy) setImagePicker(null); };
         const card: React.CSSProperties = { background: "#fff", borderRadius: 8, padding: 6, cursor: pickerBusy ? "wait" : "pointer", border: "1px solid #e5e7eb" };
         return createPortal(
