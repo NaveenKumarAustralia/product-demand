@@ -248,10 +248,14 @@ export async function resolveReplyRecipients({
   parentMessageId,
   fromUserId,
   body,
+  replyToName,
 }: {
   parentMessageId: number;
   fromUserId: string;
   body: string;
+  // Set when replying to one person (the "For you" pop-up): the reply goes only
+  // to that person plus anyone @tagged — not to everyone in the thread.
+  replyToName?: string | null;
 }) {
   const parent = await prisma.portalMessage.findUnique({ where: { id: parentMessageId } });
   if (!parent) return null;
@@ -262,6 +266,16 @@ export async function resolveReplyRecipients({
   });
   const users = normalizePortalMessageUsers(usersSetting?.value);
   const explicitlyTagged = taggedUsersFromText(body, users);
+
+  if (replyToName != null) {
+    const want = replyToName.trim().toLowerCase();
+    const recipientsByUserId = new Map<string, PortalMessageUser>();
+    for (const u of explicitlyTagged) recipientsByUserId.set(u.id, u);
+    const to = want ? users.find((u) => u.name.trim().toLowerCase() === want) : undefined;
+    if (to) recipientsByUserId.set(to.id, to);
+    recipientsByUserId.delete(fromUserId);
+    return { parent, recipientsByUserId };
+  }
 
   // A reply that @-tags someone goes ONLY to the people it tags — not to
   // everyone who ever wrote in this cell (Kat was getting Girish→Chhavi
@@ -347,14 +361,16 @@ export async function createReplyMessage({
   fromName,
   body,
   expectedRecipientIds,
+  replyToName,
 }: {
   parentMessageId: number;
   fromUserId: string;
   fromName: string;
   body: string;
   expectedRecipientIds?: string[];
+  replyToName?: string | null;
 }): Promise<{ replyIds: number[] }> {
-  const resolved = await resolveReplyRecipients({ parentMessageId, fromUserId, body });
+  const resolved = await resolveReplyRecipients({ parentMessageId, fromUserId, body, replyToName });
   if (!resolved) return { replyIds: [] };
   const { parent, recipientsByUserId } = resolved;
   if (expectedRecipientIds && JSON.stringify([...recipientsByUserId.keys()].sort()) !== JSON.stringify(expectedRecipientIds)) {

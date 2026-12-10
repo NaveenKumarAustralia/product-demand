@@ -4799,7 +4799,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!body) return jsonResponse({ ok: false });
     const scopeName = String(form.get("scopeName") ?? "").trim() || null;
     const createdAt = new Date();
-    const tagged = taggedUsersFromText(body, users).filter((u) => u.id !== currentUser.id);
+    // Replying from the pop-up also pings the person being replied to.
+    const hubReplyToName = String(form.get("replyToName") ?? "").trim().toLowerCase();
+    const hubReplyTo = hubReplyToName ? users.find((u) => u.name.trim().toLowerCase() === hubReplyToName) : undefined;
+    const hubTagged = taggedUsersFromText(body, users);
+    const tagged = [...hubTagged, ...(hubReplyTo && !hubTagged.some((u) => u.id === hubReplyTo.id) ? [hubReplyTo] : [])].filter((u) => u.id !== currentUser.id);
     const rows: Array<{ userId: string; userName: string; readAt: Date | null }> = [
       { userId: currentUser.id, userName: currentUser.name, readAt: createdAt },
       ...tagged.map((u) => ({ userId: u.id, userName: u.name, readAt: null as Date | null })),
@@ -4837,7 +4841,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!body) return jsonResponse({ ok: false });
     const scopeName = String(form.get("scopeName") ?? "").trim() || null;
     const createdAt = new Date();
-    const tagged = taggedUsersFromText(body, users).filter((u) => u.id !== currentUser.id);
+    // A reply pings the person being replied to (default: whoever wrote the
+    // note) plus anyone @tagged — nobody else.
+    let replyToName = String(form.get("replyToName") ?? "").trim();
+    if (!replyToName) replyToName = (await readAllCollectionTasks()).find((t) => t.id === taskId)?.createdBy ?? "";
+    const replyTo = replyToName ? users.find((u) => u.name.trim().toLowerCase() === replyToName.toLowerCase()) : undefined;
+    const taggedOnly = taggedUsersFromText(body, users);
+    const tagged = [...taggedOnly, ...(replyTo && !taggedOnly.some((u) => u.id === replyTo.id) ? [replyTo] : [])].filter((u) => u.id !== currentUser.id);
     const rows: Array<{ userId: string; userName: string; readAt: Date | null }> = [
       { userId: currentUser.id, userName: currentUser.name, readAt: createdAt },
       ...tagged.map((u) => ({ userId: u.id, userName: u.name, readAt: null as Date | null })),
@@ -5483,11 +5493,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const parentMessageId = Number(form.get("parentMessageId"));
     const body = String(form.get("body") ?? "").trim();
     if (!parentMessageId || !body || !currentUser) return null;
+    // From the "For you" pop-up: only the person replied to + anyone @tagged.
+    const replyToName = form.has("replyToName") ? String(form.get("replyToName") ?? "") : null;
     const { replyIds } = await createReplyMessage({
       parentMessageId,
       fromUserId: currentUser.id,
       fromName: currentUser.name,
       body,
+      replyToName,
     });
     return jsonResponse({ ok: true, replyIds });
   }
@@ -17259,7 +17272,7 @@ export default function PortalDashboard() {
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
               <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
-              <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} />
+              <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
               <ColourPrintsModal />
@@ -18665,6 +18678,58 @@ function hubDueInfo(due: string | null): { label: string; color: string; bg: str
   return { label: fmt, color: "#475569", bg: "#f1f4f7", over: false };
 }
 
+// Text box with an @ name picker: typing "@" (or "@ko") lists the team, and
+// clicking a name inserts "@Koku". Enter sends unless the list is open.
+function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, style, autoFocus, onBlur }: {
+  value: string; onChange: (v: string) => void; onEnter?: () => void; onEscape?: () => void; onBlur?: () => void;
+  users: Array<{ id: string; name: string; active?: boolean }>; placeholder?: string; style?: React.CSSProperties; autoFocus?: boolean;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const [caret, setCaret] = useState(0);
+  const [pick, setPick] = useState(0);
+  const before = value.slice(0, caret);
+  const m = before.match(/(^|\s)@([\w.-]*)$/);
+  const query = m ? m[2].toLowerCase() : null;
+  const active = users.filter((u) => u.active !== false);
+  const firstCounts = new Map<string, number>();
+  for (const u of active) { const f = u.name.split(/\s+/)[0].toLowerCase(); firstCounts.set(f, (firstCounts.get(f) ?? 0) + 1); }
+  const tagFor = (u: { name: string }) => { const f = u.name.split(/\s+/)[0]; return (firstCounts.get(f.toLowerCase()) ?? 0) > 1 ? u.name.replace(/\s+/g, "") : f; };
+  const matches = query === null ? [] : active.filter((u) => u.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(query)) || u.name.toLowerCase().replace(/\s+/g, "").startsWith(query)).slice(0, 8);
+  const insert = (u: { name: string }) => {
+    const start = caret - (m ? m[2].length + 1 : 0);
+    const next = `${value.slice(0, start)}@${tagFor(u)} ${value.slice(caret)}`;
+    onChange(next);
+    const pos = start + tagFor(u).length + 2;
+    requestAnimationFrame(() => { ref.current?.focus(); ref.current?.setSelectionRange(pos, pos); setCaret(pos); });
+  };
+  return (
+    <div style={{ position: "relative", flex: (style as { flex?: number })?.flex }}>
+      <input ref={ref} autoFocus={autoFocus} value={value} placeholder={placeholder} onBlur={() => setTimeout(() => onBlur?.(), 120)}
+        onChange={(e) => { onChange(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length); setPick(0); }}
+        onKeyUp={(e) => setCaret((e.target as HTMLInputElement).selectionStart ?? 0)}
+        onClick={(e) => setCaret((e.target as HTMLInputElement).selectionStart ?? 0)}
+        onKeyDown={(e) => {
+          if (matches.length) {
+            if (e.key === "ArrowDown") { e.preventDefault(); setPick((p) => (p + 1) % matches.length); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); setPick((p) => (p - 1 + matches.length) % matches.length); return; }
+            if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); insert(matches[Math.min(pick, matches.length - 1)]); return; }
+          }
+          if (e.key === "Enter") onEnter?.();
+          if (e.key === "Escape") onEscape?.();
+        }}
+        style={{ ...style, width: "100%", boxSizing: "border-box" }} />
+      {matches.length > 0 && (
+        <div style={{ position: "absolute", left: 0, top: "100%", marginTop: 4, background: "#fff", border: "1px solid #e7e5e4", borderRadius: 10, boxShadow: "0 10px 24px rgba(0,0,0,0.12)", zIndex: 10, minWidth: 200, overflow: "hidden" }}>
+          {matches.map((u, k) => (
+            <button key={u.id} type="button" onMouseDown={(e) => { e.preventDefault(); insert(u); }}
+              style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: k === pick ? "#f0f9ff" : "#fff", padding: "7px 12px", fontSize: 14, cursor: "pointer", color: "#1c1917" }}>@{u.name}</button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Collection checklist (notes-app style) ──────────────────────────────────
 // Dot-point checklist for a collection, like Apple Notes: type a line and press
 // Enter; tick it off; each line can have a date and someone assigned (type
@@ -18783,8 +18848,8 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
                 <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{r.body}</div>
               </div>
             ))}
-            <input autoFocus value={replyDraft} onChange={(e) => setReplyDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") sendReply(t); if (e.key === "Escape") setOpenReplies(null); }}
-              placeholder="Reply…  @name to tag someone" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 13, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+            <MentionInput autoFocus value={replyDraft} onChange={setReplyDraft} onEnter={() => sendReply(t)} onEscape={() => setOpenReplies(null)} users={active}
+              placeholder="Reply…  type @ to tag someone else" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 13, background: "#fff", outline: "none", fontFamily: "inherit" }} />
           </div>
         )}
         {menu?.id === t.id && menu.kind === "date" && (
@@ -18818,7 +18883,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
         {open.map(line)}
         <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
           <span style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px dashed #e7d8a8", flexShrink: 0 }} />
-          <input value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="New note…"
+          <MentionInput value={draft} onChange={setDraft} onEnter={add} users={active} placeholder="New note…  type @ to assign"
             style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
         </div>
         {done.length > 0 && (
@@ -19222,7 +19287,7 @@ function portalMessageHref(m: PortalMessageItem): string {
 // items remain). Ticking an item clears it: an assigned note is marked done; a
 // tag is marked read. Each line can be replied to or opened where it lives.
 type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
-function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; currentUserName: string | null }) {
+function TaggedPopup({ messages, tasks, currentUserName, users = [] }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; currentUserName: string | null; users?: PortalUser[] }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
   const [replyFor, setReplyFor] = useState<string | null>(null);
@@ -19276,7 +19341,9 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
   const sendReply = (i: (typeof items)[number]) => {
     const t = replyTarget(i); const body = replyText.trim();
     if (!t || !body) return;
-    post({ ...t, body });
+    // Only the person being replied to (plus anyone @tagged) is pinged.
+    const replyToName = (i.kind === "task" ? i.task.createdBy : i.msg.fromName) ?? "";
+    post({ ...t, body, replyToName });
     setSent((c) => new Set(c).add(i.key)); setReplyText(""); setReplyFor(null);
   };
   const hrefFor = (i: (typeof items)[number]) => i.kind === "task"
@@ -19322,8 +19389,8 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
         </div>
         {replyFor === i.key && (
           <div style={{ marginTop: 6, marginLeft: 28 }}>
-            <input autoFocus value={replyText} onChange={(e) => setReplyText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") sendReply(i); if (e.key === "Escape") setReplyFor(null); }}
-              placeholder="Reply…  @name to tag someone · Enter to send" style={{ width: "100%", boxSizing: "border-box", border: "1px solid #eee7d6", borderRadius: 8, padding: "7px 10px", fontSize: 14, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+            <MentionInput autoFocus value={replyText} onChange={setReplyText} onEnter={() => sendReply(i)} onEscape={() => setReplyFor(null)} users={users}
+              placeholder={`Reply to ${(i.kind === "task" ? i.task.createdBy : i.msg.fromName) ?? "them"}…  type @ to bring someone else in · Enter to send`} style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "7px 10px", fontSize: 14, background: "#fff", outline: "none", fontFamily: "inherit" }} />
           </div>
         )}
       </div>
