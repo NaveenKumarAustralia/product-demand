@@ -1,6 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { groupCoverDataUrl } from "../collection-covers.server";
+import { groupCoverDataUrl, ensureAutoCover } from "../collection-covers.server";
 
 // Serves a single thumbnail (or first image) as a real binary image response
 // with long-lived cache headers. Cards reference this via <img src=...> so the
@@ -81,6 +81,13 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
         select: { thumbnail: true },
       });
       if (c?.thumbnail) dataUrl = c.thumbnail;
+      else if (c) {
+        // No cover yet: make one from the sheet's first model photo.
+        if (await ensureAutoCover(id).catch(() => false)) {
+          const again = await prisma.collection.findUnique({ where: { id }, select: { thumbnail: true } });
+          if (again?.thumbnail) dataUrl = again.thumbnail;
+        }
+      }
     }
   } catch {
     return new Response("Lookup failed", { status: 500 });

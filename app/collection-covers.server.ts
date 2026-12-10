@@ -23,6 +23,7 @@ type Entry = { thumb: string; key?: string; kind?: string; filename?: string; sr
 type Row = Record<string, unknown>;
 
 function parseEntries(value: unknown): Entry[] {
+  if (Array.isArray(value)) return parseEntries(JSON.stringify(value));
   const v = typeof value === "string" ? value.trim() : "";
   if (!v) return [];
   if (v.startsWith("[")) {
@@ -54,10 +55,11 @@ export function modelPhotos(rows: unknown): Entry[] {
   }
   return out;
 }
-// Browser-loadable URL for an entry (null for inline data — too heavy to list).
+// Browser-loadable URL for an entry (stored image, Shopify CDN, or inline thumb).
 export function entryUrl(e: Entry): string | null {
   if (e.key) return `/portal/collection-image/${e.key}`;
   if (/^https?:\/\//i.test(e.thumb)) return e.thumb;
+  if (/^data:image\//i.test(e.thumb)) return e.thumb;
   return null;
 }
 
@@ -158,7 +160,9 @@ export async function backfillAutoCovers(): Promise<number> {
 }
 
 // Model photos available to pick from, for the given sheets.
-export async function coverCandidates(collectionIds: number[], perSheet = 12, total = 120) {
+export async function coverCandidates(collectionIds: number[], perSheetIn?: number, total = 120) {
+  const perSheet = perSheetIn ?? (collectionIds.length === 1 ? 80 : 12);
+  let inlineBytes = 0; // cap inline (data:) thumbs so the response stays small
   const out: Array<{ collectionId: number; sheetName: string; src: string }> = [];
   if (!collectionIds.length) return out;
   const sheets: Array<{ id: number; name: string; rows: unknown }> = await prisma.collection.findMany({ where: { id: { in: collectionIds } }, select: { id: true, name: true, rows: true } });
@@ -170,6 +174,7 @@ export async function coverCandidates(collectionIds: number[], perSheet = 12, to
     for (const e of modelPhotos(s.rows)) {
       const src = entryUrl(e);
       if (!src || seen.has(src)) continue;
+      if (src.startsWith("data:")) { if (inlineBytes + src.length > 6_000_000) continue; inlineBytes += src.length; }
       seen.add(src); out.push({ collectionId: s.id, sheetName: s.name, src });
       if (++n >= perSheet || out.length >= total) break;
     }
@@ -188,7 +193,7 @@ export async function setGroupCoverImage(groupId: string, src: string | null): P
     return null;
   }
   // Only images the portal already holds (or Shopify's CDN) — never arbitrary URLs.
-  if (!/^\/portal\/collection-image\//.test(src) && !/^https:\/\/cdn\.shopify\.com\//i.test(src)) throw new Error("unsupported image");
+  if (!/^\/portal\/collection-image\//.test(src) && !/^https:\/\/cdn\.shopify\.com\//i.test(src) && !/^data:image\//i.test(src)) throw new Error("unsupported image");
   const buf = await bytesForSrc(src);
   const dataUrl = buf ? await toCoverDataUrl(buf) : null;
   if (!dataUrl) throw new Error("could not load image");

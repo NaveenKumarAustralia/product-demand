@@ -1323,12 +1323,25 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       try { await syncUnlinkedJJOrdersToNewProducts(); } catch (e) { console.warn("[jj-new auto-sync] loader failed:", e); }
     }
   }
-  const collectionsPromise = isCollectionsPage
-    ? prisma.$queryRawUnsafe<Array<{
-        id: number; name: string; sortOrder: number;
-        hasThumbnail: boolean; rowCount: number;
-        createdAt: Date; updatedAt: Date;
-      }>>(`
+  // Listing SQL. The model-photo flag is tried first; if that query ever fails
+  // the plain listing is used, so the sheets can never disappear because of it.
+  const collectionsListSql = `
+        SELECT id, name, "sortOrder",
+          (thumbnail IS NOT NULL) AS "hasThumbnail",
+          EXISTS (
+            SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(rows) = 'array' THEN rows ELSE '[]'::jsonb END) AS mp(r)
+            WHERE jsonb_typeof(mp.r) = 'object' AND (
+              (jsonb_typeof(mp.r->'modelPicture') = 'string' AND (mp.r->>'modelPicture') LIKE '[%')
+              OR jsonb_typeof(mp.r->'modelPicture') = 'array'
+            )
+          ) AS "hasModelPhoto",
+          CASE WHEN jsonb_typeof(rows) = 'array' THEN jsonb_array_length(rows) ELSE 0 END AS "rowCount",
+          "createdAt", "updatedAt"
+        FROM "Collection"
+        WHERE "kind" = '${collectionKind}'
+        ORDER BY "sortOrder" ASC, "createdAt" ASC
+      `;
+  const collectionsListSqlPlain = `
         SELECT id, name, "sortOrder",
           (thumbnail IS NOT NULL) AS "hasThumbnail",
           CASE WHEN jsonb_typeof(rows) = 'array' THEN jsonb_array_length(rows) ELSE 0 END AS "rowCount",
@@ -1336,7 +1349,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         FROM "Collection"
         WHERE "kind" = '${collectionKind}'
         ORDER BY "sortOrder" ASC, "createdAt" ASC
-      `).then((rows) => {
+      `;
+  type CollectionsListRow = {
+        id: number; name: string; sortOrder: number;
+        hasThumbnail: boolean; hasModelPhoto?: boolean; rowCount: number;
+        createdAt: Date; updatedAt: Date;
+      };
+  const collectionsPromise = isCollectionsPage
+    ? prisma.$queryRawUnsafe<CollectionsListRow[]>(collectionsListSql)
+      .catch((e: unknown) => { console.warn("[covers] listing with model-photo flag failed, using plain listing:", e); return prisma.$queryRawUnsafe<CollectionsListRow[]>(collectionsListSqlPlain); })
+      .then((rows) => {
         const hiddenIds = new Set(
           (Array.isArray(settingsMap.get(COLLECTION_HIDDEN_KEY)) ? settingsMap.get(COLLECTION_HIDDEN_KEY) as unknown[] : [])
             .map((v) => Number(v)).filter((n) => Number.isFinite(n)),
@@ -1357,7 +1379,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           const fabricLinks = (rawLink && typeof rawLink === "object" && !Array.isArray(rawLink)) ? rawLink as Record<string, string> : {};
           return {
             id: r.id, name: r.name, sortOrder: r.sortOrder,
-            hasThumbnail: Boolean(r.hasThumbnail),
+            // A sheet with a model photo always has a cover: the thumbnail route
+            // makes one from its first model photo when none is set.
+            hasThumbnail: Boolean(r.hasThumbnail || r.hasModelPhoto),
+            autoCover: !r.hasThumbnail && Boolean(r.hasModelPhoto),
             rowCount: Number(r.rowCount),
             createdAt: r.createdAt, updatedAt: r.updatedAt,
             hidden: hiddenIds.has(r.id),
@@ -20896,6 +20921,8 @@ type CollectionListItem = {
   name: string;
   sortOrder: number;
   hasThumbnail: boolean;
+  // No cover set yet, but it has a model photo (cover made automatically).
+  autoCover?: boolean;
   rowCount: number;
   createdAt: Date | string;
   updatedAt: Date | string;
@@ -22029,6 +22056,22 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     if (id) next.set("groupId", id); else next.delete("groupId");
     setSearchParams(next, { replace: false });
   };
+  // A collection holding just one sheet (even inside a sub-folder) opens
+  // straight to that sheet instead of showing a folder with one tile.
+  const openGroupOrOnlySheet = (gid: string) => {
+    const visible = (id: number) => collections.some((c) => c.id === id && !c.hidden);
+    const walk = (id: string, seen: Set<string>): Array<{ sheet: number; folder: string }> => {
+      if (seen.has(id)) return []; seen.add(id);
+      const g = groups.find((x) => x.id === id); if (!g || g.hidden) return [];
+      return [...g.collectionIds.filter(visible).map((sheet) => ({ sheet, folder: id })), ...groups.filter((x) => x.parentId === id).flatMap((x) => walk(x.id, seen))];
+    };
+    const sheets = walk(gid, new Set());
+    if (sheets.length !== 1) { openGroupNav(gid); return; }
+    const next = new URLSearchParams(searchParams);
+    next.set("groupId", sheets[0].folder);
+    next.set("collectionId", String(sheets[0].sheet));
+    setSearchParams(next, { replace: false });
+  };
   const groupedIds = useMemo(() => { const s = new Set<number>(); groups.forEach((g) => g.collectionIds.forEach((id) => s.add(id))); return s; }, [groups]);
   // ── Nested-group tree helpers ────────────────────────────────────────────
   const groupById = useMemo(() => new Map(groups.map((g) => [g.id, g] as const)), [groups]);
@@ -22069,7 +22112,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   // A collection id in a group or any descendant with a thumbnail (for the cover).
   // Model-photo (auto) covers are preferred, so a collection's cover becomes a
   // model photo as soon as any print sheet inside it has one.
-  const autoCoverSet = useMemo(() => new Set(collectionAutoCoverIds), [collectionAutoCoverIds]);
+  const autoCoverSet = useMemo(() => new Set([...collectionAutoCoverIds, ...collections.filter((c) => c.autoCover).map((c) => c.id)]), [collectionAutoCoverIds, collections]);
   const firstThumbWhere = (gid: string, ok: (id: number) => boolean, seen = new Set<string>()): number | null => {
     if (seen.has(gid)) return null; seen.add(gid);
     const g = groupById.get(gid); if (!g) return null;
@@ -22098,7 +22141,8 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     const g = groupById.get(gid); if (!g) return [];
     return [...g.collectionIds, ...childGroups(gid).flatMap((c) => sheetIdsIn(c.id, seen))];
   };
-  const [imagePickerGroupId, setImagePickerGroupId] = useState<string | null>(null);
+  // Image picker target: a collection folder or a single sheet.
+  const [imagePicker, setImagePicker] = useState<{ kind: "group"; id: string } | { kind: "sheet"; id: number } | null>(null);
   const [pickerImages, setPickerImages] = useState<Array<{ collectionId: number; sheetName: string; src: string }> | null>(null);
   const [pickerBusy, setPickerBusy] = useState<string | null>(null);
   const [pickerError, setPickerError] = useState<string | null>(null);
@@ -22106,10 +22150,11 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     const r = await postPortalAction<{ ok: boolean; error?: string; at?: number | null; images?: Array<{ collectionId: number; sheetName: string; src: string }> }>(body);
     return r.data ?? { ok: false, error: "Couldn't reach the portal" };
   };
-  const openImagePicker = async (gid: string) => {
-    setImagePickerGroupId(gid); setPickerImages(null); setPickerError(null);
+  const openImagePicker = async (target: { kind: "group"; id: string } | { kind: "sheet"; id: number }) => {
+    setImagePicker(target); setPickerImages(null); setPickerError(null);
     try {
-      const r = await postCoverAction({ intent: "get_collection_cover_candidates", collectionIds: JSON.stringify(sheetIdsIn(gid)) });
+      const ids = target.kind === "group" ? sheetIdsIn(target.id) : [target.id];
+      const r = await postCoverAction({ intent: "get_collection_cover_candidates", collectionIds: JSON.stringify(ids) });
       setPickerImages(r.images ?? []);
       if (!r.ok) setPickerError(r.error ?? "Couldn't load images");
     } catch { setPickerImages([]); setPickerError("Couldn't load images"); }
@@ -22120,9 +22165,24 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
       const r = await postCoverAction({ intent: "set_collection_group_cover_image", groupId: gid, src: src ?? "" });
       if (!r.ok) { setPickerError(r.error ?? "Couldn't set cover"); return; }
       setGroupCoverAt((cur) => { const n = { ...cur }; if (r.at) n[gid] = r.at; else delete n[gid]; return n; });
-      setImagePickerGroupId(null);
+      setImagePicker(null);
     } catch { setPickerError("Couldn't set cover"); } finally { setPickerBusy(null); }
   };
+  // A sheet's cover: reuse the normal cover upload with the chosen photo, or
+  // clear it (null) so the first model photo is used automatically.
+  const pickSheetCoverImage = async (id: number, src: string | null) => {
+    setPickerBusy(src ?? "clear"); setPickerError(null);
+    try {
+      if (!src) { handleClearCover(id); setImagePicker(null); return; }
+      const res = await fetch(src);
+      if (!res.ok) throw new Error("load");
+      const blob = await res.blob();
+      await handleSetCover(id, new File([blob], "cover.jpg", { type: blob.type || "image/jpeg" }));
+      setCollections((prev) => prev.map((c) => c.id === id ? { ...c, autoCover: false } : c));
+      setImagePicker(null);
+    } catch { setPickerError("Couldn't set cover"); } finally { setPickerBusy(null); }
+  };
+
   // Progressive reveal of the (potentially long) tile list so the page paints
   // instantly and fills in batch-by-batch. The cap is based on the number of
   // collections IN THE CURRENT VIEW — the open group's members when inside a
@@ -22740,7 +22800,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
           return (
             <div
               key={g.id}
-              onClick={() => { if (menuGroupId === g.id || confirmGroupId === g.id) return; if (!dragToken && !justDraggedRef.current) openGroupNav(g.id); }}
+              onClick={() => { if (menuGroupId === g.id || confirmGroupId === g.id) return; if (!dragToken && !justDraggedRef.current) openGroupOrOnlySheet(g.id); }}
               onMouseEnter={() => setHoverGroupId(g.id)}
               onMouseLeave={() => setHoverGroupId((cur) => cur === g.id ? null : cur)}
               onDragOver={dp.onDragOver}
@@ -22778,8 +22838,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                       )}
                     </button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setPreviewGroupId(g.id); }} style={menuItemBtn}>👁 Preview inside</button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); void openImagePicker(g.id); }} style={menuItemBtn}>🖼 Pick image for cover</button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setCoverPickerGroupId(g.id); }} style={menuItemBtn}>📄 Use a print sheet's cover</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); void openImagePicker({ kind: "group", id: g.id }); }} style={menuItemBtn}>🖼 Pick image for cover</button>
                     <div style={{ height: 1, background: "#eef0f2", margin: "4px 2px" }} />
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setConfirmGroupId(g.id); }} style={{ ...menuItemBtn, color: "#b91c1c" }}>🙈 Hide collection…</button>
                   </div>
@@ -22835,7 +22894,9 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               onSetReleaseDate={(d) => handleSetReleaseDate(c.id, d)}
               onSetCover={(file) => handleSetCover(c.id, file)}
               onClearCover={() => handleClearCover(c.id)}
-              typeLabel="Print sheet"
+              // Several prints/colours on one sheet (more than one fabric attached) = a collection sheet.
+              typeLabel={Object.keys(c.fabricLinks ?? {}).length > 1 ? "Collection sheet" : "Print sheet"}
+              onPickModelCover={() => void openImagePicker({ kind: "sheet", id: c.id })}
               selectable={!c.hidden}
               selected={selectedIds.has(c.id)}
               onToggleSelected={() => toggleSelect(c.id)}
@@ -22934,29 +22995,31 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
       })()}
 
       {/* Pick image for cover: model photos from every print sheet in the collection. */}
-      {imagePickerGroupId && typeof document !== "undefined" && (() => {
-        const g = groups.find((x) => x.id === imagePickerGroupId);
-        if (!g) return null;
-        const close = () => { if (!pickerBusy) setImagePickerGroupId(null); };
+      {imagePicker && typeof document !== "undefined" && (() => {
+        const target = imagePicker;
+        const title = target.kind === "group" ? (groups.find((x) => x.id === target.id)?.name ?? "") : (collections.find((x) => x.id === target.id)?.name ?? "");
+        const isAuto = target.kind === "group" ? !groupCoverAt[target.id] : Boolean(collections.find((x) => x.id === target.id)?.autoCover);
+        const pick = (src: string | null) => void (target.kind === "group" ? pickGroupCoverImage(target.id, src) : pickSheetCoverImage(target.id, src));
+        const close = () => { if (!pickerBusy) setImagePicker(null); };
         const card: React.CSSProperties = { background: "#fff", borderRadius: 8, padding: 6, cursor: pickerBusy ? "wait" : "pointer", border: "1px solid #e5e7eb" };
         return createPortal(
           <div onClick={close} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
             <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 20, width: "min(820px, 94vw)", maxHeight: "86vh", overflow: "auto", boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-                <h3 style={{ margin: 0, fontSize: 16 }}>Pick image for cover — {g.name}</h3>
+                <h3 style={{ margin: 0, fontSize: 16 }}>Pick image for cover — {title}</h3>
                 <button type="button" onClick={close} style={{ background: "#f3f4f6", border: "none", borderRadius: 6, padding: "6px 10px", fontSize: 13, cursor: "pointer" }}>Close</button>
               </div>
-              <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 14 }}>Model photos from the print sheets in this collection. Choose “Automatic” to go back to the first model photo.</div>
+              <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 14 }}>Model photos from the products on this sheet. Choose “Automatic” to use the first model photo.</div>
               {pickerError && <div style={{ fontSize: 13, color: "#b91c1c", marginBottom: 10 }}>{pickerError}</div>}
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(118px, 1fr))", gap: 10 }}>
-                <button type="button" disabled={Boolean(pickerBusy)} onClick={() => void pickGroupCoverImage(g.id, null)} style={{ ...card, border: !groupCoverAt[g.id] ? "2px solid #0f766e" : card.border }}>
+                <button type="button" disabled={Boolean(pickerBusy)} onClick={() => pick(null)} style={{ ...card, border: isAuto ? "2px solid #0f766e" : card.border }}>
                   <div style={{ aspectRatio: "1.3/1.8", background: "#f3f4f6", borderRadius: 6, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12, fontWeight: 800 }}>{pickerBusy === "clear" ? "Saving…" : "Automatic"}</div>
                   <div style={{ fontSize: 11, marginTop: 4, textAlign: "center", color: "#374151" }}>First model photo</div>
                 </button>
                 {pickerImages === null && <div style={{ gridColumn: "1 / -1", fontSize: 13, color: "#6b7280", padding: 12 }}>Loading model photos…</div>}
-                {pickerImages && pickerImages.length === 0 && !pickerError && <div style={{ gridColumn: "1 / -1", fontSize: 13, color: "#6b7280", padding: 12 }}>No model photos on these print sheets yet.</div>}
+                {pickerImages && pickerImages.length === 0 && !pickerError && <div style={{ gridColumn: "1 / -1", fontSize: 13, color: "#6b7280", padding: 12 }}>No model photos on this sheet yet.</div>}
                 {(pickerImages ?? []).map((im) => (
-                  <button key={`${im.collectionId}:${im.src}`} type="button" disabled={Boolean(pickerBusy)} onClick={() => void pickGroupCoverImage(g.id, im.src)} title={im.sheetName} style={card}>
+                  <button key={`${im.collectionId}:${im.src}`} type="button" disabled={Boolean(pickerBusy)} onClick={() => pick(im.src)} title={im.sheetName} style={card}>
                     <div style={{ aspectRatio: "1.3/1.8", background: "#f3f4f6", borderRadius: 6, overflow: "hidden", position: "relative" }}>
                       <img src={im.src} alt={im.sheetName} style={{ width: "100%", height: "100%", objectFit: "cover", opacity: pickerBusy === im.src ? 0.5 : 1 }} loading="lazy" decoding="async" />
                       {pickerBusy === im.src && <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", fontSize: 12, fontWeight: 800 }}>Saving…</div>}
@@ -22985,7 +23048,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 4 }}>
                 <h3 style={{ margin: 0, fontSize: 17 }}>{g.name}</h3>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" onClick={() => { const id = g.id; setPreviewGroupId(null); openGroupNav(id); }} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Open collection</button>
+                  <button type="button" onClick={() => { const id = g.id; setPreviewGroupId(null); openGroupOrOnlySheet(id); }} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Open collection</button>
                   <button type="button" onClick={() => setPreviewGroupId(null)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "7px 12px", fontSize: 13, cursor: "pointer" }}>Close</button>
                 </div>
               </div>
@@ -22994,7 +23057,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                 {subGroups.map((sg) => {
                   const cov = groupCoverUrl(sg);
                   return (
-                    <button key={sg.id} type="button" onClick={() => { const id = sg.id; setPreviewGroupId(null); openGroupNav(id); }} style={{ ...tileCss, padding: 0, cursor: "pointer" }}>
+                    <button key={sg.id} type="button" onClick={() => { const id = sg.id; setPreviewGroupId(null); openGroupOrOnlySheet(id); }} style={{ ...tileCss, padding: 0, cursor: "pointer" }}>
                       <div style={{ aspectRatio: "1.3/1.8", background: "#0f766e", overflow: "hidden", position: "relative" }}>
                         {cov ? <img src={cov} alt={sg.name} style={{ width: "100%", height: "100%", objectFit: "cover", filter: "brightness(0.9)" }} loading="lazy" /> : <div style={{ width: "100%", height: "100%", display: "grid", placeItems: "center", color: "#d1fae5", fontWeight: 800, fontSize: 12 }}>Collection</div>}
                         <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, background: "rgba(15,118,110,0.9)", color: "#fff", fontSize: 10, fontWeight: 800, padding: "3px 6px", textTransform: "uppercase" }}>Collection · {totalCollectionsIn(sg.id)}</div>
@@ -23224,6 +23287,7 @@ function CollectionCard({
   noun = "collection",
   countNoun = "row",
   typeLabel,
+  onPickModelCover,
   selectable = false,
   selected = false,
   onToggleSelected,
@@ -23264,6 +23328,8 @@ function CollectionCard({
   countNoun?: string;
   // Label shown in the bottom bar over the image (e.g. "Sheet"); defaults to noun.
   typeLabel?: string;
+  // Opens the picker of this sheet's model photos for its cover.
+  onPickModelCover?: () => void;
   // Group-selection checkbox (Collections tiles): tick to bundle into a group.
   selectable?: boolean;
   selected?: boolean;
@@ -23351,9 +23417,10 @@ function CollectionCard({
             </button>
           )}
           <button type="button" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); setEditing(true); }} style={menuItemBtn}>✏️ Rename</button>
+          {onPickModelCover && <button type="button" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); onPickModelCover(); }} style={menuItemBtn}>🖼 Pick image for cover</button>}
           {collection.hasThumbnail ? (
             <>
-              <button type="button" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); setCoverPickerOpen(true); }} style={menuItemBtn}>🖼 Replace cover</button>
+              <button type="button" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); setCoverPickerOpen(true); }} style={menuItemBtn}>⬆ Upload cover</button>
               {onClearCover && <button type="button" onClick={(e) => { e.stopPropagation(); setMenuOpen(false); onClearCover(); }} style={menuItemBtn}>🗑 Remove cover</button>}
             </>
           ) : (
