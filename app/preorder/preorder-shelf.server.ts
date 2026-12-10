@@ -60,29 +60,33 @@ export async function readVariantShelf(shop: string, token: string, variantIdRaw
     // line, so a SKU that prefixes another can't leak in.
     const q = `sku:"${sku.replace(/"/g, "")}" (fulfillment_status:unshipped OR fulfillment_status:partial OR fulfillment_status:on_hold OR fulfillment_status:scheduled)`;
     let cursor: string | null = null;
-    for (let page = 0; page < 20; page += 1) {
+    for (let page = 0; page < 80; page += 1) {
       type Resp = { orders: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: Array<{
         id: string; name: string; createdAt: string; cancelledAt: string | null; displayFinancialStatus: string | null; email: string | null;
-        fulfillmentOrders: { nodes: Array<{ status: string; assignedLocation?: { location?: { id?: string } | null } | null;
-          lineItems: { nodes: Array<{ remainingQuantity: number; lineItem: { id: string; title: string | null; variantTitle: string | null; variant?: { id?: string } | null; sellingPlan?: { name?: string | null } | null } }> } }> };
+        fulfillmentOrders: { pageInfo: { hasNextPage: boolean }; nodes: Array<{ status: string; assignedLocation?: { location?: { id?: string } | null } | null;
+          lineItems: { pageInfo: { hasNextPage: boolean }; nodes: Array<{ remainingQuantity: number; lineItem: { id: string; title: string | null; variantTitle: string | null; variant?: { id?: string } | null; sellingPlan?: { name?: string | null } | null } }> } }> };
       }> } };
       const data: Resp = await gql<Resp>(shop, token, `#graphql
         query KEShelfOrders($q: String!, $cursor: String) {
-          orders(first: 50, after: $cursor, query: $q, sortKey: CREATED_AT) {
+          orders(first: 10, after: $cursor, query: $q, sortKey: CREATED_AT) {
             pageInfo { hasNextPage endCursor }
             nodes {
               id name createdAt cancelledAt displayFinancialStatus email
-              fulfillmentOrders(first: 20) { nodes { status assignedLocation { location { id } }
-                lineItems(first: 100) { nodes { remainingQuantity lineItem { id title variantTitle variant { id } sellingPlan { name } } } } } }
+              fulfillmentOrders(first: 4) { pageInfo { hasNextPage } nodes { status assignedLocation { location { id } }
+                lineItems(first: 20) { pageInfo { hasNextPage } nodes { remainingQuantity lineItem { id title variantTitle variant { id } sellingPlan { name } } } } } }
             }
           }
         }`, { q, cursor });
       for (const o of data.orders.nodes) {
         if (o.cancelledAt) continue;
+        if (o.fulfillmentOrders.pageInfo?.hasNextPage) throw new Error(`order ${o.name} has >4 fulfilment orders — size skipped`);
         const byLine = new Map<string, ShelfOrderLine>();
         for (const fo of o.fulfillmentOrders.nodes) {
           if (!OPEN_FO.has(String(fo.status))) continue;
           if (num(fo.assignedLocation?.location?.id) !== lnum) continue;
+          // Query is kept small to stay under Shopify's cost limit; if an order is
+          // bigger than one page, refuse to guess rather than miss a line.
+          if (fo.lineItems.pageInfo?.hasNextPage) throw new Error(`order ${o.name} has >20 lines in one fulfilment order — size skipped`);
           for (const li of fo.lineItems.nodes) {
             if (num(li.lineItem.variant?.id) !== vnum) continue;
             const qty = Number(li.remainingQuantity ?? 0);
@@ -102,7 +106,7 @@ export async function readVariantShelf(shop: string, token: string, variantIdRaw
       }
       if (!data.orders.pageInfo.hasNextPage || !data.orders.pageInfo.endCursor) break;
       cursor = data.orders.pageInfo.endCursor;
-      if (page === 19) throw new Error(`too many open orders for ${sku} — refusing to guess`);
+      if (page === 79) throw new Error(`too many open orders for ${sku} — refusing to guess`);
     }
   }
   return { variantId: vnum, sku, onHand, lines, allocation: allocateShelfFifo(onHand, lines) };
