@@ -208,3 +208,55 @@ export async function groupCoverDataUrl(groupId: string): Promise<string | null>
   const v = await readSetting<{ dataUrl?: string } | null>(GROUP_COVER_PREFIX + groupId, null);
   return v && typeof v.dataUrl === "string" ? v.dataUrl : null;
 }
+
+// ── Prints per sheet, with fabric status ────────────────────────────────────
+// Each product's print is found by matching its Name against the fabric names
+// on the Fabric pages (in stock + on order); the longest matching fabric name
+// wins (so "Indigo Thread" beats "Indigo"). Read-only: names only, no images.
+export type PrintStatus = "in_stock" | "on_order" | "out" ;
+export type SheetPrint = { name: string; status: PrintStatus };
+type FabricLike = { name: string; meters: number; kind: "stock" | "order" };
+
+export function fabricStatusByName(fabrics: FabricLike[]): Map<string, { name: string; status: PrintStatus }> {
+  const out = new Map<string, { name: string; status: PrintStatus; stock: number; order: boolean }>();
+  for (const f of fabrics) {
+    const name = String(f.name ?? "").trim();
+    const key = name.toLowerCase();
+    if (key.length < 3) continue;
+    const cur = out.get(key) ?? { name, status: "out" as PrintStatus, stock: 0, order: false };
+    if (f.kind === "stock") cur.stock += Number(f.meters) || 0; else cur.order = true;
+    cur.status = cur.stock > 0 ? "in_stock" : cur.order ? "on_order" : "out";
+    out.set(key, cur);
+  }
+  return new Map([...out].map(([k, v]) => [k, { name: v.name, status: v.status }]));
+}
+
+export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<number, SheetPrint[]>> {
+  const byName = fabricStatusByName(fabrics);
+  // Longest names first so the most specific fabric matches.
+  const names = [...byName.keys()].sort((a, b) => b.length - a.length);
+  const rows: Array<{ id: number; name: string | null }> = await prisma.$queryRawUnsafe(
+    `SELECT c."id" AS id, r->>'name' AS name
+       FROM "Collection" c, jsonb_array_elements(CASE WHEN jsonb_typeof(c."rows") = 'array' THEN c."rows" ELSE '[]'::jsonb END) AS r
+      WHERE c."kind" = 'collection'`,
+  ).catch(() => []);
+  const out: Record<number, SheetPrint[]> = {};
+  const seen = new Map<number, Set<string>>();
+  const cache = new Map<string, string | null>();
+  for (const r of rows) {
+    const title = String(r.name ?? "").trim().toLowerCase();
+    if (!title) continue;
+    let hit = cache.get(title);
+    if (hit === undefined) {
+      hit = names.find((n) => (` ${title} `).includes(` ${n} `)) ?? null;
+      cache.set(title, hit);
+    }
+    if (!hit) continue;
+    const s = seen.get(r.id) ?? new Set<string>();
+    if (s.has(hit)) continue;
+    s.add(hit); seen.set(r.id, s);
+    const f = byName.get(hit)!;
+    (out[r.id] ??= []).push({ name: f.name, status: f.status });
+  }
+  return out;
+}
