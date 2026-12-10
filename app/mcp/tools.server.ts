@@ -276,6 +276,7 @@ const readTools: ToolDef[] = [
         new_collection: x.collection === true,
         sale: x.sale === true,
         no_fabric_in_stock: x.noFabric === true,
+        etd: typeof x.departure === "string" ? x.departure.slice(0, 10) : null,
         stock: x.stock ?? null,
         weeks_of_cover: typeof x.daysLeft === "number" ? Math.round((x.daysLeft / 7) * 10) / 10 : null,
         sold_per_day_7d: x.perDay7 ?? null,

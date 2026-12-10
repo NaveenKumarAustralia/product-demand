@@ -207,6 +207,8 @@ type FactoryOpsOrder = {
   destination: string | null;
   productionDate: string | null; // the "cut" date, set on On Order → On Production
   eta: string | null;
+  // Est. Departure: date the order should leave the factory (restock orders only).
+  departureDate: string | null;
   fabricName: string | null;
   // Fabric swatch photo (the FABRIC column on a collection row).
   fabricImageUrl: string | null;
@@ -430,7 +432,7 @@ function applyFactoryPins<T extends { key: string }>(auto: T[], pins: Record<str
   for (const o of pinned) out.splice(Math.max(0, Math.min(out.length, Math.round(pins[o.key]) - 1)), 0, o);
   return out;
 }
-type FactoryAiRank = { key: string; reason: string };
+type FactoryAiRank = { key: string; reason: string; noFabric?: boolean };
 // Order-quantity changes made from FO (e.g. the master cut 2 extra). The
 // quantity itself is saved straight onto the restock order / collection row, so
 // every page shows the same number; this is only the who / when / why history.
@@ -513,7 +515,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const aiPlanPromise = loadFactoryJson<{ builtAt?: string; forDate?: string; ai?: boolean; stages?: Record<string, Array<{ key: string; aiRank?: number; aiReason?: string }>> } | null>("factory-plan-v1", null).then((p) => {
     if (!p?.stages) return null;
     const stages: Record<string, FactoryAiRank[]> = {};
-    for (const [st, items] of Object.entries(p.stages)) stages[st] = (Array.isArray(items) ? items : []).map((x) => ({ key: x.key, reason: x.aiReason ?? "" }));
+    for (const [st, items] of Object.entries(p.stages)) stages[st] = (Array.isArray(items) ? items : []).map((x) => ({ key: x.key, reason: x.aiReason ?? "", noFabric: !!(x as { noFabric?: boolean }).noFabric }));
     return { builtAt: p.builtAt ?? "", forDate: p.forDate ?? "", ai: !!p.ai, stages };
   });
   // staffId → token (only the newest link per person).
@@ -533,14 +535,14 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     select: {
       id: true, productId: true, productTitle: true, productImageUrl: true,
       supplier: true, supplierStatus: true, priority: true, destination: true,
-      productionDate: true, eta: true, fabricName: true,
+      productionDate: true, eta: true, departureDate: true, fabricName: true,
       lines: { select: { variantTitle: true, qtyOrdered: true, sku: true, barcode: true } },
     },
     orderBy: { updatedAt: "desc" },
   }).catch(() => [] as Array<{
     id: number; productId: string; productTitle: string; productImageUrl: string | null;
     supplier: string; supplierStatus: string; priority: string | null; destination: string | null;
-    productionDate: Date | null; eta: Date | null; fabricName: string | null;
+    productionDate: Date | null; eta: Date | null; departureDate: Date | null; fabricName: string | null;
     lines: Array<{ variantTitle: string; qtyOrdered: number; sku: string | null; barcode: string | null }>;
   }>);
   // Same split as the restock pages: JJ orders are made by JJ, not our factory.
@@ -569,6 +571,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       destination: o.destination ?? null,
       productionDate: o.productionDate ? o.productionDate.toISOString() : null,
       eta: o.eta ? o.eta.toISOString() : null,
+      departureDate: o.departureDate ? o.departureDate.toISOString() : null,
       fabricName: o.fabricName ?? null,
       fabricImageUrl: null,
       printItems: (o.lines ?? []).map((l: { variantTitle: string; sku: string | null; barcode: string | null; qtyOrdered: number }) => ({ label: l.variantTitle, sku: l.sku ?? "", barcode: l.barcode ?? "", qty: l.qtyOrdered })),
@@ -647,6 +650,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
         destination: null,
         productionDate: null,
         eta: etaDate && Number.isFinite(etaDate.getTime()) ? etaDate.toISOString() : null,
+        departureDate: null,
         fabricName: null,
         fabricImageUrl: fabricImage,
         printItems,
@@ -718,6 +722,7 @@ type FactoryPlanItem = {
   key: string; title: string; imageUrl: string | null; sizes: Record<string, number>; total: number; daysLeft: number | null; perDay: number | null;
   collection: boolean; eta: string | null; sale?: boolean; stock?: number; perDay3?: number; perDay7?: number; perDay30?: number; perDay90?: number; override?: "top" | "later"; aiReason?: string;
   noFabric?: boolean; pinnedAt?: number;
+  departure?: string | null; // ETD: date the order must leave the factory
 };
 type FactoryPlan = { builtAt: string; forDate: string; ai: boolean; stages: Record<FactoryStage, FactoryPlanItem[]> };
 
@@ -735,7 +740,7 @@ async function factoryAiOrder(stages: Record<FactoryStage, FactoryPlanItem[]>, r
       key: x.key, product: x.title, piecesWaiting: x.total, sizes: x.sizes,
       storeStock: x.stock ?? null, daysOfStockLeft: x.daysLeft, soldPerDay: x.perDay, perDay3d: x.perDay3 ?? null, perDay7d: x.perDay7 ?? null, perDay30d: x.perDay30 ?? null, perDay90d: x.perDay90 ?? null,
       fabricMissing: x.noFabric ? true : undefined,
-      saleItem: !!x.sale, newCollection: x.collection, eta: x.eta, kokuPin: x.override ?? null,
+      saleItem: !!x.sale, newCollection: x.collection, eta: x.eta, etdLeaveFactoryBy: x.departure ? x.departure.slice(0, 10) : undefined, kokuPin: x.override ?? null,
     }));
   }
   const prompt = `You plan tomorrow's work in a garment factory (Aisling, India) that makes clothes for the Karma East online store in Australia.
@@ -744,6 +749,7 @@ Principles from the owner (Koku):
 - What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 3-day, 7-day, 30-day and 90-day sales rates (a 3-day jump is an early warning), and how many pieces are waiting.
 - Cutting: an item with fabricMissing can't be cut (no fabric in stock) — put it at the bottom.
 - Sale items are low priority. New-collection items follow their ETA unless something is urgent.
+- etdLeaveFactoryBy is the date the order must leave the factory; making it takes about a month, so when that date is ~35 days away or less, put it at the top (earliest first) and say so in the reason.
 - kokuPin "top" must stay at the top; "later" must stay at the bottom.
 - Learn from Koku's past reasons when he moved items by hand:
 ${reasons.slice(-30).map((r) => `  - ${r.move === "top" ? "Moved UP" : "Moved DOWN"} "${r.title}": ${r.reason}`).join("\n") || "  (none yet)"}
@@ -800,6 +806,25 @@ function factoryCuttingInProgress(status: string | null | undefined, cutForOrder
 function factoryCuttingInProgressFirst<T extends { key: string }>(list: T[], inProgress: (x: T) => boolean): T[] {
   return [...list.filter(inProgress), ...list.filter((x) => !inProgress(x))];
 }
+// ETD (Koku, 10 Dec 2026): an order takes about a month to make, so once its
+// ETD (date it must leave the factory) is within a month + a few days' buffer,
+// it comes to the top of every FO stage, earliest ETD first. Koku's ⬆ pins stay
+// above it; ⬇ pins and (cutting only) orders with no fabric are left alone.
+const FACTORY_MAKE_DAYS = 30;
+const FACTORY_ETD_BUFFER_DAYS = 5;
+function factoryEtdDue(departure: string | null | undefined, now = Date.now()): boolean {
+  if (!departure) return false;
+  const t = Date.parse(departure);
+  if (!Number.isFinite(t)) return false;
+  return t - (FACTORY_MAKE_DAYS + FACTORY_ETD_BUFFER_DAYS) * 86400000 <= now;
+}
+function factoryEtdFirst<T extends { key: string }>(list: T[], departureOf: (x: T) => string | null | undefined, pinnedTop: (x: T) => boolean, skip: (x: T) => boolean): T[] {
+  const due = list.filter((x) => !pinnedTop(x) && !skip(x) && factoryEtdDue(departureOf(x)));
+  if (!due.length) return list;
+  due.sort((a, b) => Date.parse(departureOf(a)!) - Date.parse(departureOf(b)!));
+  const dueKeys = new Set(due.map((x) => x.key));
+  return [...list.filter((x) => pinnedTop(x)), ...due, ...list.filter((x) => !pinnedTop(x) && !dueKeys.has(x.key))];
+}
 // Product titles (lower-case) whose fabric has nothing in stock at all, from
 // the same fabric planner as the Fabric In Stock page.
 async function factoryNoFabricTitles(): Promise<Set<string>> {
@@ -853,6 +878,7 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
         key: o.key, title: o.productTitle, imageUrl: o.productImageUrl, sizes, total, daysLeft: p?.days ?? null, perDay: p?.perDay ?? null,
         collection: o.source === "collection", eta: o.eta, sale: !!p?.sale, stock: p?.stock, perDay3: p?.perDay3, perDay7: p?.perDay7, perDay30: p?.perDay30, perDay90: p?.perDay90,
         override: data.overrides[o.key]?.move,
+        departure: o.departureDate ?? null,
         noFabric: i === 0 && noFabricTitles.has(o.productTitle.trim().toLowerCase()) ? true : undefined,
       });
     }
@@ -862,6 +888,10 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
   const ai = await factoryAiOrder(stages, Array.isArray(reasonsRaw) ? reasonsRaw : []);
   // Cutting: no fabric in stock → can't be cut today, so bottom (Koku's ⬆ pin still wins).
   stages.cutting = [...stages.cutting.filter((x) => !x.noFabric || x.override === "top"), ...stages.cutting.filter((x) => x.noFabric && x.override !== "top")];
+  // ETD coming up (a month to make + buffer) → top of every stage, earliest first.
+  for (const st of FACTORY_STAGES) {
+    stages[st] = factoryEtdFirst(stages[st], (x) => x.departure, (x) => x.override === "top", (x) => x.override === "later" || (st === "cutting" && !!x.noFabric));
+  }
   // Every morning the list re-sorts itself (Koku, 9 Dec 2026): drop each tab's
   // full hand order, keep only the rows he actually moved, at the place he put them.
   const pinsAll = data.manualPins ?? {};
@@ -3929,6 +3959,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         priority: order.priority,
         productImageUrl: order.productImageUrl,
         eta: order.eta,
+        departureDate: order.departureDate,
         destination: order.destination,
         createdAt: order.createdAt,
         totalQty: 0,
@@ -4007,6 +4038,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           priority: order.priority,
           productImageUrl: order.productImageUrl,
           eta: order.eta,
+          departureDate: order.departureDate,
           destination: destination || order.destination,
           // Reuse the source createdAt so the split sits next to the original.
           createdAt: order.createdAt,
@@ -8662,6 +8694,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (raw && !parsedDate) return null;
     updates.eta = parsedDate;
   }
+  if (intent === "update_departure") {
+    // Est. Departure: the date this order should leave the factory (Koku,
+    // 10 Dec 2026). The FO lists bring it to the top a month (+ buffer) before.
+    const raw = String(form.get("value") ?? "");
+    const parsedDate = raw ? parsePortalDate(raw) : null;
+    if (raw && !parsedDate) return null;
+    updates.departureDate = parsedDate;
+  }
   if (intent === "update_destination") {
     // Destination is admin-only to change (suppliers can see it, not edit it).
     if (!currentUser?.admin) return null;
@@ -8822,6 +8862,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       update_factory_notes: "Factory notes",
       update_notes: "Notes",
       update_eta: "ETA",
+      update_departure: "ETD",
       update_destination: "Destination",
       update_packing_list_link: "Packing list link",
     };
@@ -8888,7 +8929,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (intent === "update_notes" || intent === "update_factory_notes" || intent === "factory_set_note") return false;
   // Status is now a controlled chip (statusLocal) and ETA is an uncontrolled
   // text input — both keep their displayed value without a loader refresh.
-  if (intent === "update_status" || intent === "update_eta") return false;
+  if (intent === "update_status" || intent === "update_eta" || intent === "update_departure") return false;
   // Production (cut) date edits are one cell; OrderRow tracks it locally.
   if (intent === "update_production_date") return false;
   // Per-size SKU/barcode edits are one-cell writes; the input keeps its own
@@ -9911,6 +9952,7 @@ const DEFAULT_COLUMN_WIDTHS: Record<string, number> = {
   priority: 160,
   eta: 145,
   destination: 180,
+  departure: 120,
   costRupees: 110,
   costAud: 110,
   fabricStock: 170,
@@ -16211,6 +16253,7 @@ export default function PortalDashboard() {
     { id: "status", label: "Status" },
     { id: "notes", label: "Notes" },
     { id: "priority", label: "Priority" },
+    { id: "departure", label: "ETD" },
     { id: "eta", label: "ETA" },
     { id: "destination", label: "Destination", center: true },
     { id: "costRupees", label: "Cost (₹)", center: true },
@@ -35710,7 +35753,8 @@ function AddRestockOrderRow({
   const statusCol = totalCol + 1;
   const notesCol = totalCol + 2;
   const priorityCol = totalCol + 3;
-  const etaCol = totalCol + 4;
+  const departureCol = totalCol + 4;
+  const etaCol = totalCol + 5;
 
   const shouldShowResults = !selectedProduct && focused && searchValue.trim().length >= 2;
   const dropdownHeight = searchValue.trim() !== productSearch || !productResults.length
@@ -35886,6 +35930,7 @@ function AddRestockOrderRow({
           {restockSettings.priorityOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
       </Td>
+      <Td rowIndex={0} colIndex={departureCol}>{null}</Td>
       <Td rowIndex={0} colIndex={etaCol}>
         <input value={eta} onChange={(e) => setEta(e.currentTarget.value)} style={s.dateInput} placeholder="dd/mm/yy" />
       </Td>
@@ -36186,12 +36231,13 @@ function OrderRow({
   const statusCol = totalCol + 1;
   const notesCol = totalCol + 2;
   const priorityCol = totalCol + 3;
-  const etaCol = totalCol + 4;
-  const destinationCol = totalCol + 5;
-  const costRupeesCol = totalCol + 6;
-  const costAudCol = totalCol + 7;
-  const fabricStockCol = totalCol + 8;
-  const barcodeCol = totalCol + 9;
+  const departureCol = totalCol + 4;
+  const etaCol = totalCol + 5;
+  const destinationCol = totalCol + 6;
+  const costRupeesCol = totalCol + 7;
+  const costAudCol = totalCol + 8;
+  const fabricStockCol = totalCol + 9;
+  const barcodeCol = totalCol + 10;
   const pinnedFabricKey = (productInfo.titleFabricOverrides ?? {})[(order.productTitle ?? "").trim().toLowerCase()];
   const fabricMatches = findFabricStockMatches(order.productTitle, fabricStockIndex, pinnedFabricKey);
   const rowHeightKey = `restock:${order.id}`;
@@ -36412,6 +36458,9 @@ function OrderRow({
 
         {/* Priority */}
         <Td rowIndex={rowIndex} colIndex={priorityCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Priority" historyEntityName={order.productTitle}><PriorityCell orderId={order.id} value={priorityLocal} restockSettings={restockSettings} onChange={setPriorityLocal} /></Td>
+
+        {/* ETD — Estimated Departure: date this order should leave the factory */}
+        <Td rowIndex={rowIndex} colIndex={departureCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="ETD" historyEntityName={order.productTitle}><DepartureCell orderId={order.id} value={formatPortalDate((order as { departureDate?: string | Date | null }).departureDate ?? null)} /></Td>
 
         {/* ETA */}
         <Td rowIndex={rowIndex} colIndex={etaCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="ETA" historyEntityName={order.productTitle}><EtaCell orderId={order.id} value={etaValue} /></Td>
@@ -37985,6 +38034,29 @@ function EtaCell({ orderId, value }: { orderId: number; value: string }) {
       )}
       style={s.dateInput}
       placeholder="dd/mm/yy"
+    />
+  );
+}
+
+// Est. Departure: the date the order should leave the factory. Same text
+// input as ETA; the FO lists move the order up ~35 days before this date.
+function DepartureCell({ orderId, value }: { orderId: number; value: string }) {
+  const fetcher = useFetcher();
+  return (
+    <input
+      type="text"
+      defaultValue={value}
+      onBlur={(e) => {
+        if (e.currentTarget.value === value) return;
+        submitPortalCell(
+          fetcher,
+          { intent: "update_departure", orderId, value: e.currentTarget.value },
+          { label: "Undo departure date", fields: { intent: "update_departure", orderId, value } },
+        );
+      }}
+      style={s.dateInput}
+      placeholder="dd/mm/yy"
+      title="Date this order should leave the factory. The FO lists bring it to the top about a month before."
     />
   );
 }
@@ -40536,7 +40608,10 @@ function FactoryOperationsPanel({
       const ai = aiPos.has(o.key) ? aiPos.get(o.key)! : Number.MAX_SAFE_INTEGER;
       return [g, ai, rule[0] * 1e12 + rule[1]];
     };
-    const auto = list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
+    const sorted = list.sort((a, b) => { const ra = rank(a), rb = rank(b); return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2]; });
+    // Same ETD rule as the morning list, so a date typed today moves the row straight away.
+    const noFabricKeys = new Set(aiList.filter((x) => x.noFabric).map((x) => x.key));
+    const auto = factoryEtdFirst(sorted, (o) => o.departureDate, (o) => data?.overrides?.[o.key]?.move === "top", (o) => data?.overrides?.[o.key]?.move === "later" || (st === "cutting" && noFabricKeys.has(o.key)));
     if (manualOrder[st]?.length) return applyFactoryManualOrder(auto, manualOrder[st]);
     // After the morning re-sort only the rows Koku moved by hand stay put —
     // including orders he moved up in another stage (follow pins).
