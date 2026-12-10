@@ -2358,11 +2358,34 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     ? await prisma.portalMessage.count({ where: { userId: currentUser.id, readAt: null } }).catch(() => 0)
     : 0;
   // Pop-up on opening the portal: open notes/tasks assigned to me.
+  const allTasksForMe = currentUser ? await readAllCollectionTasks().catch(() => []) : [];
   const myOpenTasks = currentUser
-    ? (await readAllCollectionTasks().catch(() => []))
+    ? allTasksForMe
         .filter((t) => t.assigneeId === currentUser.id && !t.done)
         .map((t) => ({ id: t.id, text: t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
     : [];
+  // Important coms: what each tagged comment is answering — the note it
+  // replies to, or the to-do it was written under. messageId → { by, text }.
+  const messageContext: Record<number, { by: string | null; text: string }> = {};
+  if (currentUser && messages.length) {
+    try {
+      const taskById = new Map(allTasksForMe.map((t) => [t.id, t] as const));
+      const msgList = messages as Array<{ id: number; parentMessageId?: number | null; entityType?: string; field?: string }>;
+      const parentIds = [...new Set(msgList.map((m) => m.parentMessageId).filter((x): x is number => typeof x === "number"))];
+      const parents: Array<{ id: number; body: string; fromName: string | null }> = parentIds.length
+        ? await prisma.portalMessage.findMany({ where: { id: { in: parentIds } }, select: { id: true, body: true, fromName: true } })
+        : [];
+      const parentById = new Map(parents.map((p) => [p.id, p] as const));
+      for (const m of msgList) {
+        const parent = m.parentMessageId ? parentById.get(m.parentMessageId) : undefined;
+        if (parent) { messageContext[m.id] = { by: parent.fromName ?? null, text: parent.body }; continue; }
+        if (m.entityType === "collection_task" && (m.field ?? "").startsWith("task:")) {
+          const t = taskById.get(String(m.field).slice(5));
+          if (t) messageContext[m.id] = { by: t.createdBy ?? null, text: t.text };
+        }
+      }
+    } catch (e) { console.warn("[important coms] context failed:", e); }
+  }
   // The "All Notes" page (?page=notes): every note/message in the system, so a
   // user can filter to ones they wrote or ones that mention them.
   const allNotes = (page === "notes" && currentUser)
@@ -2699,6 +2722,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     messages,
     messageUnreadTotal,
     myOpenTasks,
+    messageContext,
     // Collection notes missing a collection name get it from the folder list.
     allNotes: (() => {
       if (!allNotes.length) return allNotes;
@@ -16218,6 +16242,7 @@ export default function PortalDashboard() {
     messages,
     messageUnreadTotal,
     myOpenTasks,
+    messageContext,
     allNotes,
     messageOrderId,
     loginBlocked,
@@ -17168,7 +17193,7 @@ export default function PortalDashboard() {
                 return (
                   <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-my-notes"))} title="Everything you're tagged in"
                     style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
-                    📝 My notes{count > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{count}</span> : null}
+                    📌 Important coms{count > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{count}</span> : null}
                   </button>
                 );
               })()}
@@ -17272,7 +17297,7 @@ export default function PortalDashboard() {
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
               <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
-              <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} />
+              <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
               <ColourPrintsModal />
@@ -19287,7 +19312,7 @@ function portalMessageHref(m: PortalMessageItem): string {
 // items remain). Ticking an item clears it: an assigned note is marked done; a
 // tag is marked read. Each line can be replied to or opened where it lives.
 type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
-function TaggedPopup({ messages, tasks, currentUserName, users = [] }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; currentUserName: string | null; users?: PortalUser[] }) {
+function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {} }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
   const [replyFor, setReplyFor] = useState<string | null>(null);
@@ -19377,6 +19402,13 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [] }: { message
           <button type="button" onClick={() => tick(i)} aria-label="Tick off" title="Tick off — clears it"
             style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px solid #c9a227", background: "transparent", cursor: "pointer", flexShrink: 0, marginTop: 4, padding: 0 }} />
           <div style={{ flex: 1, minWidth: 0 }}>
+            {/* What this comment is answering: the original note or to-do. */}
+            {i.kind === "tag" && context[i.msg.id] && (
+              <div style={{ fontSize: 12.5, color: "#78716c", borderLeft: "3px solid #e7d8a8", paddingLeft: 8, margin: "0 0 4px", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                <span style={{ fontWeight: 700 }}>{context[i.msg.id].by ? `${context[i.msg.id].by} asked:` : "Original:"}</span>{" "}
+                {context[i.msg.id].text.length > 280 ? `${context[i.msg.id].text.slice(0, 280)}…` : context[i.msg.id].text}
+              </div>
+            )}
             <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
             <div style={{ fontSize: 12, color: "#a8a29e", marginTop: 1 }}>{[who ? `from ${who}` : "", i.kind === "tag" ? fmt(i.msg.createdAt) : ""].filter(Boolean).join(" · ")}{sent.has(i.key) ? " · reply sent ✓" : ""}</div>
           </div>
@@ -19402,7 +19434,7 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [] }: { message
     <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
-          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>For you</h2>
+          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>Important coms</h2>
           <button type="button" onClick={() => setOpen(false)} style={{ background: "#e0a82e", color: "#fff", border: "none", borderRadius: 999, padding: "6px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>Done</button>
         </div>
         <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Everything you're tagged in · tick the circle to clear it · Done just closes this</div>
