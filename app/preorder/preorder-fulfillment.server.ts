@@ -80,6 +80,33 @@ export async function getAvailableAtLocation(shop: string, token: string, varian
   return Math.max(0, Math.floor(available));
 }
 
+// Same as getAvailableAtLocation but SIGNED (no clamp at 0). "available" goes
+// negative when a variant is oversold (CONTINUE policy) — the size of that
+// negative number is exactly how many units were sold beyond physical stock, i.e.
+// how many units are genuinely pre-orders. Clamping it to 0 hid that and made the
+// last in-stock sale (available 1 → 0) look like a pre-order.
+export async function getSignedQuantityAtLocation(shop: string, token: string, variantId: string, locationId: string | null, quantityName: "available" | "on_hand" | "committed" = "available"): Promise<number> {
+  const loc = locationGid(locationId);
+  if (!loc) return 0;
+  const data = await graphql<{
+    productVariant?: { inventoryItem?: { inventoryLevels?: { nodes?: Array<{ location?: { id?: string }; quantities?: Array<{ name?: string; quantity?: number }> }> } } };
+  }>(shop, token, `#graphql
+    query PreorderStockSigned($id: ID!) {
+      productVariant(id: $id) {
+        inventoryItem { inventoryLevels(first: 50) { nodes { location { id } quantities(names: [${JSON.stringify(quantityName)}]) { name quantity } } } }
+      }
+    }
+  `, { id: variantGid(variantId) });
+  let total = 0;
+  for (const node of data.productVariant?.inventoryItem?.inventoryLevels?.nodes ?? []) {
+    if (node.location?.id !== loc) continue;
+    for (const q of node.quantities ?? []) {
+      if (q.name === quantityName && Number.isFinite(Number(q.quantity))) total += Number(q.quantity);
+    }
+  }
+  return Math.floor(total);
+}
+
 /** Release every ON_HOLD fulfilment order on an order so it can be picked/shipped. */
 export async function releaseOrderPreorderHolds(shop: string, token: string, orderIdNumeric: string): Promise<number> {
   const data = await graphql<{ order?: { fulfillmentOrders?: { nodes?: Array<{ id: string; status?: string }> } } }>(
