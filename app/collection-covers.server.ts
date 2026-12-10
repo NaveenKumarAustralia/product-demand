@@ -217,12 +217,20 @@ export type PrintStatus = "in_stock" | "on_order" | "out" ;
 export type SheetPrint = { name: string; status: PrintStatus };
 type FabricLike = { name: string; meters: number; kind: "stock" | "order" };
 
+// Lower-case words, punctuation and line breaks removed, plurals trimmed, so
+// "Indigo Threads" matches the fabric "Indigo Thread".
+function normWords(v: string): string {
+  return ` ${String(v ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map((w) => (w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w)).join(" ")} `;
+}
+// Words that are never a print on their own.
+const NOT_PRINTS = new Set(["new", "new sample", "remnant", "rfd", "less for slip"]);
+
 export function fabricStatusByName(fabrics: FabricLike[]): Map<string, { name: string; status: PrintStatus }> {
   const out = new Map<string, { name: string; status: PrintStatus; stock: number; order: boolean }>();
   for (const f of fabrics) {
-    const name = String(f.name ?? "").trim();
-    const key = name.toLowerCase();
-    if (key.length < 3) continue;
+    const name = String(f.name ?? "").replace(/\s+/g, " ").trim();
+    const key = normWords(name).trim();
+    if (key.length < 3 || NOT_PRINTS.has(key)) continue;
     const cur = out.get(key) ?? { name, status: "out" as PrintStatus, stock: 0, order: false };
     if (f.kind === "stock") cur.stock += Number(f.meters) || 0; else cur.order = true;
     cur.status = cur.stock > 0 ? "in_stock" : cur.order ? "on_order" : "out";
@@ -233,30 +241,39 @@ export function fabricStatusByName(fabrics: FabricLike[]): Map<string, { name: s
 
 export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<number, SheetPrint[]>> {
   const byName = fabricStatusByName(fabrics);
-  // Longest names first so the most specific fabric matches.
+  // Longest names first so the most specific fabric matches ("Blue Depths" before "Blue").
   const names = [...byName.keys()].sort((a, b) => b.length - a.length);
-  const rows: Array<{ id: number; name: string | null }> = await prisma.$queryRawUnsafe(
-    `SELECT c."id" AS id, r->>'name' AS name
+  const match = (text: string): string | null => {
+    const t = normWords(text);
+    return names.find((n) => t.includes(` ${n} `)) ?? null;
+  };
+  const rows: Array<{ id: number; sheet: string | null; name: string | null }> = await prisma.$queryRawUnsafe(
+    `SELECT c."id" AS id, c."name" AS sheet, r->>'name' AS name
        FROM "Collection" c, jsonb_array_elements(CASE WHEN jsonb_typeof(c."rows") = 'array' THEN c."rows" ELSE '[]'::jsonb END) AS r
       WHERE c."kind" = 'collection'`,
+  ).catch(() => []);
+  const sheets: Array<{ id: number; name: string }> = await prisma.$queryRawUnsafe(
+    `SELECT id, name FROM "Collection" WHERE kind = 'collection'`,
   ).catch(() => []);
   const out: Record<number, SheetPrint[]> = {};
   const seen = new Map<number, Set<string>>();
   const cache = new Map<string, string | null>();
+  const add = (id: number, hit: string | null) => {
+    if (!hit) return;
+    const s = seen.get(id) ?? new Set<string>();
+    if (s.has(hit)) return;
+    s.add(hit); seen.set(id, s);
+    const f = byName.get(hit)!;
+    (out[id] ??= []).push({ name: f.name, status: f.status });
+  };
   for (const r of rows) {
-    const title = String(r.name ?? "").trim().toLowerCase();
+    const title = String(r.name ?? "").trim();
     if (!title) continue;
     let hit = cache.get(title);
-    if (hit === undefined) {
-      hit = names.find((n) => (` ${title} `).includes(` ${n} `)) ?? null;
-      cache.set(title, hit);
-    }
-    if (!hit) continue;
-    const s = seen.get(r.id) ?? new Set<string>();
-    if (s.has(hit)) continue;
-    s.add(hit); seen.set(r.id, s);
-    const f = byName.get(hit)!;
-    (out[r.id] ??= []).push({ name: f.name, status: f.status });
+    if (hit === undefined) { hit = match(title); cache.set(title, hit); }
+    add(r.id, hit);
   }
+  // The sheet's own name usually names its print too (e.g. "60x60 Blue Depths").
+  for (const sh of sheets) add(sh.id, match(String(sh.name ?? "")));
   return out;
 }
