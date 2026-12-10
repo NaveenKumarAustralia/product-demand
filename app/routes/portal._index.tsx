@@ -23000,6 +23000,32 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
           <div>
             {selectionBar}
             <div style={{ ...s.productInfoList, gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}>
+              {/* Notes & tasks for the open collection — always the first tile.
+                  Opens the collection's hub: notes with @tags, tick-off tasks. */}
+              {openGroup && !showHidden && (() => {
+                const open = taskCounts[`group:${openGroup.id}`] ?? 0;
+                return (
+                  <div key="notes-tile" role="button" tabIndex={0}
+                    onClick={() => openHub("group", openGroup.id, openGroup.name, "tasks")}
+                    onKeyDown={(e) => { if (e.key === "Enter") openHub("group", openGroup.id, openGroup.name, "tasks"); }}
+                    title="Notes and tasks for this collection"
+                    style={{ ...s.productStyleCard, cursor: "pointer", position: "relative" }}>
+                    <div style={{ ...s.productStyleImageWrap, aspectRatio: "1.3 / 1.55", position: "relative", background: "linear-gradient(160deg, #fffbeb, #fef3c7)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8, padding: 12, boxSizing: "border-box" }}>
+                      <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#b45309" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
+                      <div style={{ fontSize: 13, fontWeight: 800, color: "#92400e", textAlign: "center" }}>{open > 0 ? `${open} open task${open !== 1 ? "s" : ""}` : "No open tasks"}</div>
+                      <div style={{ fontSize: 11, color: "#a16207", textAlign: "center" }}>@ to tag the team · tick off as you go</div>
+                      <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "5px 10px", background: "linear-gradient(to top, rgba(180,83,9,0.92), rgba(180,83,9,0.55))", color: "#fff", fontSize: 11, fontWeight: 800, letterSpacing: 0.4 }}>
+                        <span style={{ textTransform: "uppercase" }}>Notes</span>
+                        <span>Tasks · Notes</span>
+                      </div>
+                    </div>
+                    <div style={{ padding: "6px 6px 4px", display: "flex", justifyContent: "center", gap: 6 }}>
+                      <button type="button" onClick={(e) => { e.stopPropagation(); openHub("group", openGroup.id, openGroup.name, "tasks"); }} style={{ border: "1px solid #fcd34d", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "2px 10px", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>Tasks</button>
+                      <button type="button" onClick={(e) => { e.stopPropagation(); openHub("group", openGroup.id, openGroup.name, "notes"); }} style={{ border: "1px solid #fcd34d", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "2px 10px", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>Notes</button>
+                    </div>
+                  </div>
+                );
+              })()}
               {orderedTokens.map((token) => {
                 if (token.startsWith("g:")) { const g = kidGroupById.get(token.slice(2)); return g ? groupTile(g) : null; }
                 const c = colById.get(Number(token.slice(2)));
