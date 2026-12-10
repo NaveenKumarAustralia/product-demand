@@ -263,8 +263,8 @@ function ProductOrderBlock() {
     init();
   }, [productGid, query, refreshOrderStatus]);
 
-  const updateQty = useCallback((idx: number, val: string) => {
-    setVariants((prev) => prev.map((v, i) => i === idx ? { ...v, qtyOrdered: val.replace(/\D/g, "") } : v));
+  const updateQty = useCallback((variantId: string, val: string) => {
+    setVariants((prev) => prev.map((v) => v.id === variantId ? { ...v, qtyOrdered: val.replace(/\D/g, "") } : v));
   }, []);
 
   async function updatePriority(nextPriority: string) {
@@ -446,6 +446,70 @@ function ProductOrderBlock() {
         .filter((name) => name.toLowerCase().includes(tagQuery))
         .slice(0, 5);
 
+  // Split long variant lists into two side-by-side tables. If titles look
+  // like "Size / Length" with exactly two lengths, split by length;
+  // otherwise split down the middle.
+  const SPLIT_THRESHOLD = 8;
+  type GroupedVariant = Variant & { groupLabel: string };
+  const variantGroups: GroupedVariant[][] = (() => {
+    if (variants.length <= SPLIT_THRESHOLD) return [];
+    const lastPart = (title: string) => {
+      const parts = title.split(" / ");
+      return parts.length > 1 ? parts[parts.length - 1].trim() : "";
+    };
+    const labels = Array.from(new Set(variants.map((v) => lastPart(v.title))));
+    if (labels.length === 2 && labels.every(Boolean)) {
+      return labels.map((label) => variants
+        .filter((v) => lastPart(v.title) === label)
+        .map((v) => ({ ...v, groupLabel: label })));
+    }
+    const half = Math.ceil(variants.length / 2);
+    return [variants.slice(0, half), variants.slice(half)].map((list) => list.map((v) => ({ ...v, groupLabel: "" })));
+  })();
+  const isSplit = variantGroups.length > 1;
+  const shortTitle = (v: GroupedVariant) => (
+    v.groupLabel && v.title.endsWith(` / ${v.groupLabel}`)
+      ? v.title.slice(0, -(` / ${v.groupLabel}`).length)
+      : v.title
+  );
+
+  const renderTable = (list: GroupedVariant[], heading?: string) => (
+    <>
+      <InlineStack gap={GAP} blockAlignment="center">
+        <Col w={W.size}><Text fontWeight="bold">{heading || "Size"}</Text></Col>
+        <Col w={W.stock} align="center"><Text fontWeight="bold">{isSplit ? "Stock" : "In stock"}</Text></Col>
+        {orderColumns.map((item) => (
+          <Col key={item.id} w={W.order} align="center">
+            <BlockStack gap="none">
+              <Text>ETA</Text>
+              <Text fontWeight="bold">{formatShortDate(item.eta)}</Text>
+              <Text>{labelFor(statusOptions, item.supplierStatus)}</Text>
+            </BlockStack>
+          </Col>
+        ))}
+        <Col w={W.addOrder} align="center"><Text fontWeight="bold">{isSplit ? "Add" : "Add order"}</Text></Col>
+        <Col w={W.total} align="center"><Text fontWeight="bold">Total</Text></Col>
+      </InlineStack>
+      <Divider />
+      {list.map((v) => {
+        const rowTotal = v.stockQty + v.onOrderQty + (Number(v.qtyOrdered) || 0);
+        return (
+          <InlineStack key={v.id} gap={GAP} blockAlignment="center">
+            <Col w={W.size}><Text>{shortTitle(v)}</Text></Col>
+            <Col w={W.stock} align="center"><CenterCell><Text>{v.stockQty}</Text></CenterCell></Col>
+            {orderColumns.map((item) => (
+              <Col key={item.id} w={W.order} align="center"><CenterCell><Text>{getOrderQty(item, v.id)}</Text></CenterCell></Col>
+            ))}
+            <Col w={W.addOrder} align="center">
+              <AddOrderCell value={v.qtyOrdered} onChange={(val) => updateQty(v.id, val)} />
+            </Col>
+            <Col w={W.total} align="center"><CenterCell><Text fontWeight="bold">{rowTotal}</Text></CenterCell></Col>
+          </InlineStack>
+        );
+      })}
+    </>
+  );
+
   // Buttons sit ABOVE the size table: Shopify caps a block's height, so on
   // products with many variants (e.g. 7 sizes x Regular/Tall) anything below
   // the table gets cut off and the order buttons disappear.
@@ -524,41 +588,19 @@ function ProductOrderBlock() {
       {actionButtons}
       <Divider />
 
-      {/* Header */}
-      <InlineStack gap={GAP} blockAlignment="center">
-        <Col w={W.size}><Text fontWeight="bold">Size</Text></Col>
-        <Col w={W.stock} align="center"><Text fontWeight="bold">In stock</Text></Col>
-        {orderColumns.map((item) => (
-          <Col key={item.id} w={W.order} align="center">
-            <BlockStack gap="none">
-              <Text>ETA</Text>
-              <Text fontWeight="bold">{formatShortDate(item.eta)}</Text>
-              <Text>{labelFor(statusOptions, item.supplierStatus)}</Text>
-            </BlockStack>
-          </Col>
-        ))}
-        <Col w={W.addOrder} align="center"><Text fontWeight="bold">Add order</Text></Col>
-        <Col w={W.total} align="center"><Text fontWeight="bold">Total</Text></Col>
-      </InlineStack>
-      <Divider />
-
-      {/* Rows */}
-      {variants.map((v, idx) => {
-        const rowTotal = v.stockQty + v.onOrderQty + (Number(v.qtyOrdered) || 0);
-        return (
-          <InlineStack key={v.id} gap={GAP} blockAlignment="center">
-            <Col w={W.size}><Text>{v.title}</Text></Col>
-            <Col w={W.stock} align="center"><CenterCell><Text>{v.stockQty}</Text></CenterCell></Col>
-            {orderColumns.map((item) => (
-              <Col key={item.id} w={W.order} align="center"><CenterCell><Text>{getOrderQty(item, v.id)}</Text></CenterCell></Col>
-            ))}
-            <Col w={W.addOrder} align="center">
-              <AddOrderCell value={v.qtyOrdered} onChange={(val) => updateQty(idx, val)} />
-            </Col>
-            <Col w={W.total} align="center"><CenterCell><Text fontWeight="bold">{rowTotal}</Text></CenterCell></Col>
-          </InlineStack>
-        );
-      })}
+      {variantGroups.length > 1 ? (
+        // Many variants (e.g. 7 sizes x Regular/Tall): show two tables side by
+        // side so every row fits inside Shopify's fixed block height.
+        <InlineStack gap="base" blockAlignment="start">
+          {variantGroups.map((group, i) => (
+            <Box key={i} inlineSize="48%">
+              <BlockStack gap="small">{renderTable(group, group[0]?.groupLabel)}</BlockStack>
+            </Box>
+          ))}
+        </InlineStack>
+      ) : (
+        renderTable(variants.map((v) => ({ ...v, groupLabel: "" })), "")
+      )}
 
       <Divider />
 
