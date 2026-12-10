@@ -874,6 +874,20 @@ function factoryCuttingInProgress(status: string | null | undefined, cutForOrder
   if (status === "on_cutting") return true;
   return Object.values(cutForOrder ?? {}).some((list) => (list ?? []).some((e) => !e.returnedAt && (Number(e.qty) || 0) > 0));
 }
+// Koku (10 Dec 2026): orders of the same product sit together in every FO
+// list (like Existing Products Restock), so they get cut / finished together.
+// Each product keeps the place of its highest-ranked order; its other orders
+// move up right under it.
+function factoryGroupSameProduct<T>(list: T[], titleOf: (x: T) => string): T[] {
+  const groups = new Map<string, T[]>();
+  const order: string[] = [];
+  list.forEach((x, i) => {
+    const k = titleOf(x).trim().toLowerCase() || `#${i}`;
+    if (!groups.has(k)) { groups.set(k, []); order.push(k); }
+    groups.get(k)!.push(x);
+  });
+  return order.flatMap((k) => groups.get(k)!);
+}
 function factoryCuttingInProgressFirst<T extends { key: string }>(list: T[], inProgress: (x: T) => boolean): T[] {
   return [...list.filter(inProgress), ...list.filter((x) => !inProgress(x))];
 }
@@ -1072,6 +1086,7 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
     const statusByKey = new Map(data.orders.map((o) => [o.key, o.supplierStatus]));
     stages.cutting = factoryCuttingInProgressFirst(stages.cutting, (x) => factoryCuttingInProgress(statusByKey.get(x.key), data.stages.cutting[x.key]));
   }
+  for (const st of FACTORY_STAGES) stages[st] = factoryGroupSameProduct(stages[st], (x) => x.title);
   await factoryApplyLowFabricNotes(stages.cutting, fabricInfo.byTitle).catch((e) => console.warn("[factory-plan] low-fabric notes failed", e));
   for (const x of stages.cutting) delete x.sizeStock; // only needed for the note
   await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: keptPins as unknown as object }, update: { value: keptPins as unknown as object } });
@@ -41655,14 +41670,15 @@ function FactoryOperationsPanel({
     if (manualOrder[st]?.length) return applyFactoryManualOrder(auto, manualOrder[st]);
     // After the morning re-sort only the rows Koku moved by hand stay put —
     // including orders he moved up in another stage (follow pins).
-    return applyFactoryPins(auto, stagePinsWithFollow(manualPins[st], data?.followPins, auto.map((o) => o.key)));
+    // Same product's orders sit together (Koku, 10 Dec 2026).
+    return factoryGroupSameProduct(applyFactoryPins(auto, stagePinsWithFollow(manualPins[st], data?.followPins, auto.map((o) => o.key))), (o) => o.productTitle);
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   // Orders already with a master go first (Koku, 10 Dec 2026), then the priority order.
-  const cuttingOrders = useMemo(() => factoryCuttingInProgressFirst(
+  const cuttingOrders = useMemo(() => factoryGroupSameProduct(factoryCuttingInProgressFirst(
     prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"),
     (o) => factoryCuttingInProgress(o.supplierStatus, data?.stages.cutting[o.key]),
-  ), [all, prio, data, manualOrder, manualPins]);
+  ), (o) => o.productTitle), [all, prio, data, manualOrder, manualPins]);
   // Save a stage's new top-to-bottom order (local first, so it moves instantly).
   const manualFetcher = useFetcher();
   const saveManualOrder = (st: FactoryStage, keys: string[] | null, moved: string[] = []) => {
