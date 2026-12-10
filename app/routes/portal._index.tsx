@@ -23090,6 +23090,17 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                   style={{ alignSelf: "center", border: "none", background: "transparent", color: g.releaseDate ? "#0f766e" : "#9ca3af", padding: 0, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
                   {g.releaseDate ? `Release ${new Date(`${g.releaseDate}T00:00:00`).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" })}` : "Release date: not set"}
                 </button>
+                {/* Notes for this collection — on every cover, so collections that
+                    open straight to their sheet have notes too. */}
+                {(() => {
+                  const n = taskCounts[`group:${g.id}`] ?? 0;
+                  return (
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setChecklistGroupId(g.id); }} title="Notes & to-dos for this collection"
+                      style={{ alignSelf: "center", border: "1px solid #fcd34d", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "1px 10px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
+                      📝 Notes{n > 0 ? ` · ${n} open` : ""}
+                    </button>
+                  );
+                })()}
                 {/* Prints in this collection and whether their fabric is in stock. */}
                 {(() => {
                   const prints = printsIn(g.id);
