@@ -657,8 +657,20 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     select: { id: true, name: true, rows: true },
     orderBy: { sortOrder: "asc" },
   }).catch(() => [] as Array<{ id: number; name: string; rows: unknown }>);
+  // ETD for collection rows (Koku, 10 Dec 2026): from the collection's release
+  // month (its own, else its group folder's) and Air / Sea / Auto.
+  const [relRaw, shipRaw, groupsRaw] = await Promise.all([
+    loadFactoryJson<Record<string, string>>(COLLECTION_RELEASE_DATE_KEY, {}),
+    loadFactoryJson<Record<string, string>>(COLLECTION_SHIP_MODE_KEY, {}),
+    loadFactoryJson<unknown>(COLLECTION_GROUPS_KEY, null),
+  ]);
+  const relMap = relRaw && typeof relRaw === "object" && !Array.isArray(relRaw) ? relRaw : {};
+  const shipMap = shipRaw && typeof shipRaw === "object" && !Array.isArray(shipRaw) ? shipRaw : {};
+  const groupRelease = new Map<number, string>();
+  for (const g of normalizeCollectionGroups(groupsRaw)) if (g.releaseDate) for (const cid of g.collectionIds) groupRelease.set(cid, g.releaseDate);
   for (const c of collections) {
     const crows = normalizeCollectionRows(c.rows);
+    const collectionEtd = collectionDepartureDate(String(relMap[String(c.id)] ?? "") || groupRelease.get(c.id) || "", String(shipMap[String(c.id)] ?? "auto"));
     crows.forEach((row, index) => {
       // Every collection product shows, whatever its STATUS (blank included).
       const status = (row.status ?? "").trim();
@@ -703,7 +715,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
         destination: null,
         productionDate: null,
         eta: etaDate && Number.isFinite(etaDate.getTime()) ? etaDate.toISOString() : null,
-        departureDate: null,
+        departureDate: collectionEtd,
         fabricName: null,
         fabricImageUrl: fabricImage,
         printItems,
@@ -808,6 +820,7 @@ Principles from the owner (Koku):
 - Cutting: an item with fabricMissing can't be cut (no fabric in stock) — put it at the bottom.
 - Sale items are low priority. New-collection items follow their ETA unless something is urgent.
 - etdLeaveFactoryBy is the date the order must leave the factory; making it takes about a month, so when that date is 30 days away or less, put it at the top (earliest first) and say so in the reason.
+- For new-collection items Koku only sets the collection's release month; etdLeaveFactoryBy is worked out from it. He prefers sea freight (75 days to Australia, much cheaper), so the ETD is the sea date while there is still time to make it, else the air date (5 days). Collections releasing months away (no ETD within 30 days) are not urgent yet.
 - kokuPin "top" must stay at the top; "later" must stay at the bottom.
 - Learn from Koku's past reasons when he moved items by hand:
 ${reasons.slice(-30).map((r) => `  - ${r.move === "top" ? "Moved UP" : "Moved DOWN"} "${r.title}": ${r.reason}`).join("\n") || "  (none yet)"}
@@ -1189,6 +1202,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     COLLECTION_FABRIC_STATUS_KEY,
     COLLECTION_ORDER_STATUS_KEY,
     COLLECTION_RELEASE_DATE_KEY,
+    COLLECTION_SHIP_MODE_KEY,
     COLLECTION_FABRIC_LINK_KEY,
     COLLECTION_GROUPS_KEY,
     AUTO_COVERS_KEY,
@@ -1519,6 +1533,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         const orderStatusMap = (orderStatusRaw && typeof orderStatusRaw === "object" && !Array.isArray(orderStatusRaw)) ? orderStatusRaw as Record<string, string> : {};
         const releaseDateRaw = settingsMap.get(COLLECTION_RELEASE_DATE_KEY);
         const releaseDateMap = (releaseDateRaw && typeof releaseDateRaw === "object" && !Array.isArray(releaseDateRaw)) ? releaseDateRaw as Record<string, string> : {};
+        const shipModeRaw = settingsMap.get(COLLECTION_SHIP_MODE_KEY);
+        const shipModeMap = (shipModeRaw && typeof shipModeRaw === "object" && !Array.isArray(shipModeRaw)) ? shipModeRaw as Record<string, string> : {};
         const fabricLinkRaw = settingsMap.get(COLLECTION_FABRIC_LINK_KEY);
         const fabricLinkMap = (fabricLinkRaw && typeof fabricLinkRaw === "object" && !Array.isArray(fabricLinkRaw)) ? fabricLinkRaw as Record<string, unknown> : {};
         return rows.map((r) => {
@@ -1539,11 +1555,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
             fabricStatus: String(fabricStatusMap[String(r.id)] ?? ""),
             orderStatus: String(orderStatusMap[String(r.id)] ?? ""),
             releaseDate: String(releaseDateMap[String(r.id)] ?? ""),
+            shipMode: ["air", "sea"].includes(String(shipModeMap[String(r.id)] ?? "")) ? String(shipModeMap[String(r.id)]) : "auto",
             fabricLinks,
           };
         });
-      }).catch(() => [] as Array<{ id: number; name: string; sortOrder: number; hasThumbnail: boolean; rowCount: number; createdAt: Date; updatedAt: Date; hidden: boolean; fabricStatus: string; orderStatus: string; releaseDate: string; fabricLinks: Record<string, string> }>)
-    : Promise.resolve([] as Array<{ id: number; name: string; sortOrder: number; hasThumbnail: boolean; rowCount: number; createdAt: Date; updatedAt: Date; hidden: boolean; fabricStatus: string; orderStatus: string; releaseDate: string; fabricLinks: Record<string, string> }>);
+      }).catch(() => [] as Array<{ id: number; name: string; sortOrder: number; hasThumbnail: boolean; rowCount: number; createdAt: Date; updatedAt: Date; hidden: boolean; fabricStatus: string; orderStatus: string; releaseDate: string; shipMode: string; fabricLinks: Record<string, string> }>)
+    : Promise.resolve([] as Array<{ id: number; name: string; sortOrder: number; hasThumbnail: boolean; rowCount: number; createdAt: Date; updatedAt: Date; hidden: boolean; fabricStatus: string; orderStatus: string; releaseDate: string; shipMode: string; fabricLinks: Record<string, string> }>);
   // Photo shoots: slim tab list (id/name/sortOrder/rowCount). The active
   // shoot's full rows are fetched on demand via ps_get_shoot. Loaded for
   // both pages so the collection "Send to photo shoot" picker has the list.
@@ -6682,6 +6699,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     });
     return null;
   }
+  if (intent === "set_collection_ship_mode") {
+    const id = Number(form.get("collectionId"));
+    const rawMode = String(form.get("mode") ?? "");
+    const mode = rawMode === "sea" || rawMode === "air" ? rawMode : "auto";
+    if (!id) return null;
+    const existing = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SHIP_MODE_KEY }, select: { value: true } });
+    const map: Record<string, string> = (existing?.value && typeof existing.value === "object" && !Array.isArray(existing.value)) ? { ...(existing.value as Record<string, string>) } : {};
+    map[String(id)] = mode;
+    await prisma.portalSetting.upsert({ where: { key: COLLECTION_SHIP_MODE_KEY }, create: { key: COLLECTION_SHIP_MODE_KEY, value: map }, update: { value: map } });
+    return null;
+  }
   if (intent === "set_collection_release_date") {
     // Per-collection expected release date (YYYY-MM-DD), stored as a
     // { [collectionId]: date } object. Empty clears it.
@@ -9223,7 +9251,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (intent === "update_collection" || intent === "rename_collection" || intent === "reorder_collections") return false;
   if (intent === "delete_collection_rows") return false;
   if (intent === "list_collection_row_backups" || intent === "restore_collection_row_backup") return false;
-  if (intent === "set_collection_fabric_status" || intent === "set_collection_order_status" || intent === "set_collection_fabric_link" || intent === "set_collection_release_date") return false;
+  if (intent === "set_collection_fabric_status" || intent === "set_collection_order_status" || intent === "set_collection_fabric_link" || intent === "set_collection_release_date" || intent === "set_collection_ship_mode") return false;
   if (intent === "set_collection_groups") return false;
   if (intent === "set_collection_tile_order") return false;
   // Factory Operations row order is kept in local state; no reload needed.
@@ -9620,6 +9648,25 @@ const COLLECTION_FABRIC_STATUS_KEY = "collections-fabric-status-v1";
 const COLLECTION_ORDER_STATUS_KEY = "collections-order-status-v1";
 // Per-collection expected release date (YYYY-MM-DD), keyed by collection id.
 const COLLECTION_RELEASE_DATE_KEY = "collections-release-date-v1";
+// How a collection travels to Australia: "auto" (default), "air" (5 days) or
+// "sea" (75 days). With the release month it gives every row's ETD (Koku,
+// 10 Dec 2026). Auto = try sea first: if the order can still be made (~30 days)
+// before the sea ETD, the ETD is the sea one; otherwise the air one.
+const COLLECTION_SHIP_MODE_KEY = "collections-ship-mode-v1";
+const COLLECTION_SEA_DAYS = 75;
+const COLLECTION_AIR_DAYS = 5;
+/** ETD (date it must leave the factory) for a collection released on
+ *  `releaseDate` (YYYY-MM-DD, 1st of the release month). Auto: the sea date
+ *  while it's still ahead, otherwise the air date. */
+function collectionDepartureDate(releaseDate: string, mode: string, now = Date.now()): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(releaseDate)) return null;
+  const rel = Date.parse(`${releaseDate}T00:00:00Z`);
+  if (!Number.isFinite(rel)) return null;
+  const sea = rel - COLLECTION_SEA_DAYS * 86400000;
+  const air = rel - COLLECTION_AIR_DAYS * 86400000;
+  const pick = mode === "sea" ? sea : mode === "air" ? air : (sea >= now - 86400000 ? sea : air);
+  return new Date(pick).toISOString();
+}
 // Per-collection link to a specific fabric-in-stock entry (a fabricKey), keyed
 // by collection id. When set, the detail-page "in stock" meters read that
 // fabric's on-hand meters instead of guessing from the rows.
@@ -21408,6 +21455,7 @@ type CollectionListItem = {
   fabricStatus?: string;
   orderStatus?: string;
   releaseDate?: string;
+  shipMode?: string; // "auto" | "air" | "sea"
   // Per-fabric pins: fabricNameLower → the exact fabric-in-stock entry key.
   fabricLinks?: Record<string, string>;
 };
@@ -22925,6 +22973,10 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     setCollections((prev) => prev.map((c) => c.id === id ? { ...c, releaseDate: date } : c));
     fetcher.submit({ intent: "set_collection_release_date", collectionId: String(id), date }, { method: "post" });
   };
+  const handleSetShipMode = (id: number, mode: string) => {
+    setCollections((prev) => prev.map((c) => c.id === id ? { ...c, shipMode: mode } : c));
+    fetcher.submit({ intent: "set_collection_ship_mode", collectionId: String(id), mode }, { method: "post" });
+  };
   const handleSetFabricLink = (id: number, fabricName: string, fabricKey: string) => {
     const nameKey = fabricName.trim().toLowerCase();
     setCollections((prev) => prev.map((c) => {
@@ -23134,6 +23186,8 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
             onSetOrderStatus={(st) => handleSetOrderStatus(c.id, st)}
             releaseDate={c.releaseDate ?? ""}
             onSetReleaseDate={(d) => handleSetReleaseDate(c.id, d)}
+            shipMode={c.shipMode ?? "auto"}
+            onSetShipMode={(m) => handleSetShipMode(c.id, m)}
             onSetCover={(file) => handleSetCover(c.id, file)}
             selectable={!c.hidden}
             selected={selectedIds.has(c.id)}
@@ -23357,7 +23411,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                     </button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setPreviewGroupId(g.id); }} style={menuItemBtn}>👁 Preview inside</button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); openImagePicker({ kind: "group", id: g.id }); }} style={menuItemBtn}>🖼 Pick image for cover</button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setReleaseDraft(g.releaseDate ?? ""); setReleaseEditGroupId(g.id); }} style={menuItemBtn}>📅 Set release date</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setReleaseDraft(g.releaseDate ?? ""); setReleaseEditGroupId(g.id); }} style={menuItemBtn}>📅 Set release month</button>
                     <div style={{ height: 1, background: "#eef0f2", margin: "4px 2px" }} />
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setConfirmGroupId(g.id); }} style={{ ...menuItemBtn, color: "#b91c1c" }}>🙈 Hide collection…</button>
                   </div>
@@ -23379,7 +23433,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                 {/* Release date — click to set. */}
                 <button type="button" onClick={(e) => { e.stopPropagation(); setReleaseDraft(g.releaseDate ?? ""); setReleaseEditGroupId(g.id); }} title="Set the release date"
                   style={{ alignSelf: "center", border: "none", background: "transparent", color: g.releaseDate ? "#0f766e" : "#9ca3af", padding: 0, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                  {g.releaseDate ? `Release ${new Date(`${g.releaseDate}T00:00:00`).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" })}` : "Release date: not set"}
+                  {g.releaseDate ? `Release ${new Date(`${g.releaseDate}T00:00:00`).toLocaleDateString("en-AU", { month: "short", year: "numeric" })}` : "Release month: not set"}
                 </button>
                 {/* Notes for this collection — on every cover, so collections that
                     open straight to their sheet have notes too. */}
@@ -23451,6 +23505,8 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               onSetOrderStatus={(st) => handleSetOrderStatus(c.id, st)}
               releaseDate={c.releaseDate ?? ""}
               onSetReleaseDate={(d) => handleSetReleaseDate(c.id, d)}
+            shipMode={c.shipMode ?? "auto"}
+            onSetShipMode={(m) => handleSetShipMode(c.id, m)}
               onSetCover={(file) => handleSetCover(c.id, file)}
               onClearCover={() => handleClearCover(c.id)}
               // Several prints/colours on one sheet (more than one fabric attached) = a collection sheet.
@@ -23585,8 +23641,8 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         return createPortal(
           <div onClick={() => setReleaseEditGroupId(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
             <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 20, width: "min(360px, 94vw)", boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }}>
-              <h3 style={{ margin: "0 0 12px", fontSize: 16 }}>Release date — {g.name}</h3>
-              <input type="date" autoFocus value={releaseDraft} onChange={(e) => setReleaseDraft(e.target.value)}
+              <h3 style={{ margin: "0 0 12px", fontSize: 16 }}>Release month — {g.name}</h3>
+              <input type="month" autoFocus value={releaseDraft.slice(0, 7)} onChange={(e) => setReleaseDraft(/^\d{4}-\d{2}$/.test(e.target.value) ? `${e.target.value}-01` : "")}
                 onKeyDown={(e) => { if (e.key === "Enter") setGroupReleaseDate(g.id, releaseDraft); if (e.key === "Escape") setReleaseEditGroupId(null); }}
                 style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 6, padding: "8px 10px", fontSize: 14, boxSizing: "border-box" }} />
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 14 }}>
@@ -23884,6 +23940,8 @@ function CollectionCard({
   onSetOrderStatus,
   releaseDate,
   onSetReleaseDate,
+  shipMode = "auto",
+  onSetShipMode,
   onSetCover,
   onClearCover,
   onDragStart,
@@ -23922,6 +23980,10 @@ function CollectionCard({
   // Expected release date (YYYY-MM-DD), Collections tiles only.
   releaseDate?: string;
   onSetReleaseDate?: (date: string) => void;
+  // How it travels to Australia (air 5 days / sea 75 days) — with the release
+  // month it sets the ETD of every row for Factory Operations.
+  shipMode?: string;
+  onSetShipMode?: (mode: string) => void;
   onSetCover: (file: File) => void;
   onClearCover?: () => void;
   onDragStart: (e: React.DragEvent<HTMLDivElement>) => void;
@@ -24150,15 +24212,30 @@ function CollectionCard({
             onClick={(e) => e.stopPropagation()}
             style={{ marginTop: onSetFabricStatus ? 8 : 10, width: "100%", display: "flex", flexDirection: "column", gap: 3, fontSize: 11, fontWeight: 700, color: "#6b7280", textAlign: "left" }}
           >
-            <span>Release</span>
-            <input
-              type="date"
-              value={releaseDate ?? ""}
-              onChange={(e) => { e.stopPropagation(); onSetReleaseDate(e.target.value); }}
-              onClick={(e) => e.stopPropagation()}
-              title="Expected release date"
-              style={{ width: "100%", fontSize: 11, fontWeight: 700, padding: "5px 6px", borderRadius: 6, cursor: "pointer", outline: "none", border: `1px solid ${releaseDate ? "#6366f1" : "#e5e7eb"}`, background: releaseDate ? "#eef2ff" : "#fff", color: releaseDate ? "#3730a3" : "#6b7280" }}
-            />
+            <span>Release month</span>
+            <div style={{ display: "flex", gap: 4 }}>
+              <input
+                type="month"
+                value={(releaseDate ?? "").slice(0, 7)}
+                onChange={(e) => { e.stopPropagation(); const v = e.target.value; onSetReleaseDate(/^\d{4}-\d{2}$/.test(v) ? `${v}-01` : ""); }}
+                onClick={(e) => e.stopPropagation()}
+                title="Release month — every row's ETD is worked out from this and Air / Sea"
+                style={{ flex: 1, minWidth: 0, fontSize: 11, fontWeight: 700, padding: "5px 6px", borderRadius: 6, cursor: "pointer", outline: "none", border: `1px solid ${releaseDate ? "#6366f1" : "#e5e7eb"}`, background: releaseDate ? "#eef2ff" : "#fff", color: releaseDate ? "#3730a3" : "#6b7280" }}
+              />
+              {onSetShipMode && (
+                <select
+                  value={shipMode === "sea" || shipMode === "air" ? shipMode : "auto"}
+                  onChange={(e) => { e.stopPropagation(); onSetShipMode(e.target.value); }}
+                  onClick={(e) => e.stopPropagation()}
+                  title="How it goes to Australia. Auto: Sea (75 days) if there's still time to make it, else Air (5 days)"
+                  style={{ fontSize: 11, fontWeight: 700, padding: "5px 4px", borderRadius: 6, cursor: "pointer", outline: "none", border: "1px solid #e5e7eb", background: "#fff", color: "#374151" }}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="air">Air</option>
+                  <option value="sea">Sea</option>
+                </select>
+              )}
+            </div>
           </label>
         )}
       </div>
