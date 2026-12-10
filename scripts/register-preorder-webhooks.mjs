@@ -11,6 +11,10 @@ const REQUIRED = [
   // Two-way Collections sync: a product saved in Shopify updates its locked
   // collection row(s). Handled by /app/routes/webhooks.app.products-update.tsx.
   { topic: "PRODUCTS_UPDATE", path: "/webhooks/app/products-update" },
+  // Pre-order: decide the moment something changes, not on a timer.
+  { topic: "INVENTORY_LEVELS_UPDATE", path: "/webhooks/app/inventory-levels-update" },
+  { topic: "REFUNDS_CREATE", path: "/webhooks/app/refunds-create" },
+  { topic: "ORDERS_EDITED", path: "/webhooks/app/orders-edited" },
 ];
 
 function appOrigin() {

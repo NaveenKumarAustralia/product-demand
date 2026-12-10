@@ -116,12 +116,21 @@ export async function resplitHeldPreorderOrders(opts: { apply?: boolean } = {}):
 //     removed / cancelled) → close it in the ledger so it stops eating capacity.
 // Release and re-hold come from the SAME allocation, so they can never fight.
 // Any Shopify read error for a size → that size is skipped (change nothing).
-export async function syncPreorderHoldsWithShelf(opts: { orderId?: string } = {}): Promise<{ releasedOrders: number; reheldOrders: number; closedStale: number; errors: number; skippedNoScope: boolean }> {
+export async function syncPreorderHoldsWithShelf(opts: { orderId?: string; variantNums?: string[] } = {}): Promise<{ releasedOrders: number; reheldOrders: number; closedStale: number; errors: number; skippedNoScope: boolean }> {
   const result = { releasedOrders: 0, reheldOrders: 0, closedStale: 0, errors: 0, skippedNoScope: false };
-  const open = await prisma.preorderReservation.findMany({
+  const all = await prisma.preorderReservation.findMany({
     where: { status: "reserved", releasedAt: null, fulfilledAt: null },
     select: { id: true, shop: true, shopifyOrderId: true, shopifyLineItemId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, readyAt: true },
   });
+  // Event-driven run (one size changed): only that size, plus every other size
+  // of the orders it touches, so a multi-size order is still judged whole.
+  let open = all;
+  if (opts.variantNums?.length) {
+    const want = new Set(opts.variantNums.map((v) => numericVariant(v)));
+    const orders = new Set(all.filter((r) => want.has(numericVariant(r.variantId))).map((r) => `${r.shop}::${r.shopifyOrderId}`));
+    const sizes = new Set(all.filter((r) => orders.has(`${r.shop}::${r.shopifyOrderId}`)).map((r) => numericVariant(r.variantId)));
+    open = all.filter((r) => sizes.has(numericVariant(r.variantId)));
+  }
   if (!open.length) return result;
   const locations = await getPreorderLocationSettings();
   const tokenByShop = new Map<string, string | null>();
@@ -249,6 +258,72 @@ export async function reholdPrematurelyReleased(opts: { orderId?: string } = {})
   const r = await syncPreorderHoldsWithShelf(opts);
   return { reheld: r.reheldOrders, groups: r.reheldOrders, errors: r.errors, skippedNoScope: r.skippedNoScope };
 }
+
+// ─── Instant, event-driven runs ──────────────────────────────────────────────
+// Webhooks (stock changed, order cancelled / refunded / edited) call this with
+// the sizes involved. Runs within seconds; bursts are coalesced (a short wait,
+// one run at a time, anything that arrived meanwhile runs right after).
+const eventState = globalThis as unknown as { __keShelfPending?: Set<string>; __keShelfRunning?: boolean; __keShelfTimer?: ReturnType<typeof setTimeout> | null };
+export function requestShelfSync(variantIds: string[], reason: string) {
+  const nums = variantIds.map((v) => numericVariant(v)).filter(Boolean);
+  if (!nums.length) return;
+  const pending = (eventState.__keShelfPending ??= new Set<string>());
+  for (const n of nums) pending.add(n);
+  if (eventState.__keShelfTimer || eventState.__keShelfRunning) return;
+  eventState.__keShelfTimer = setTimeout(() => { eventState.__keShelfTimer = null; void drainShelfQueue(reason); }, 3000);
+}
+async function drainShelfQueue(reason: string) {
+  if (eventState.__keShelfRunning) return;
+  eventState.__keShelfRunning = true;
+  try {
+    while (eventState.__keShelfPending?.size) {
+      const batch = Array.from(eventState.__keShelfPending);
+      eventState.__keShelfPending.clear();
+      const r = await syncPreorderHoldsWithShelf({ variantNums: batch }).catch((e) => { console.warn("[preorder shelf event] failed:", e instanceof Error ? e.message : e); return null; });
+      if (r && (r.releasedOrders || r.reheldOrders || r.closedStale || r.errors)) console.log(`[preorder shelf event] ${reason}:`, r);
+    }
+  } finally {
+    eventState.__keShelfRunning = false;
+  }
+}
+
+/** Inventory-item ids of every size that has an open pre-order booking — so the
+ *  (very frequent) inventory webhook can ignore everything else without a
+ *  Shopify call. Refreshed every 5 minutes and whenever a new size is booked. */
+const invState = globalThis as unknown as { __keInvMap?: Map<string, string>; __keInvAt?: number; __keInvLoading?: Promise<void> | null };
+export async function variantForWatchedInventoryItem(shop: string, inventoryItemId: string): Promise<string | null> {
+  const fresh = invState.__keInvMap && Date.now() - (invState.__keInvAt ?? 0) < 5 * 60_000;
+  if (!fresh) {
+    invState.__keInvLoading ??= (async () => {
+      try {
+        const rows = await prisma.preorderReservation.findMany({ where: { status: "reserved", releasedAt: null, fulfilledAt: null }, select: { variantId: true }, distinct: ["variantId"] });
+        const token = await getOfflineToken(shop);
+        const map = new Map<string, string>();
+        if (token && rows.length) {
+          const ids = rows.map((r) => `gid://shopify/ProductVariant/${numericVariant(r.variantId)}`);
+          for (let i = 0; i < ids.length; i += 100) {
+            const res = await fetch(`https://${shop}/admin/api/2025-10/graphql.json`, {
+              method: "POST", headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": token },
+              body: JSON.stringify({ query: `query KEInvMap($ids: [ID!]!) { nodes(ids: $ids) { ... on ProductVariant { id inventoryItem { id } } } }`, variables: { ids: ids.slice(i, i + 100) } }),
+              signal: AbortSignal.timeout(15_000),
+            });
+            const json = await res.json() as { data?: { nodes?: Array<{ id?: string; inventoryItem?: { id?: string } } | null> } };
+            for (const n of json.data?.nodes ?? []) if (n?.id && n.inventoryItem?.id) map.set(numericVariant(n.inventoryItem.id), numericVariant(n.id));
+          }
+        }
+        invState.__keInvMap = map;
+        invState.__keInvAt = Date.now();
+      } catch (e) {
+        console.warn("[preorder inventory map] refresh failed:", e instanceof Error ? e.message : e);
+      } finally {
+        invState.__keInvLoading = null;
+      }
+    })();
+    await invState.__keInvLoading;
+  }
+  return invState.__keInvMap?.get(numericVariant(inventoryItemId)) ?? null;
+}
+export function invalidateWatchedInventoryItems() { invState.__keInvAt = 0; }
 
 // Run the release check on a timer (the app server is long-lived on Railway).
 // Guarded so it starts once per process. First pass 30s after boot, then every
