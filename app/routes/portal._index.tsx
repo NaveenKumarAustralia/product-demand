@@ -18428,6 +18428,171 @@ function hubDueInfo(due: string | null): { label: string; color: string; bg: str
   return { label: fmt, color: "#475569", bg: "#f1f4f7", over: false };
 }
 
+// ─── Collection checklist (notes-app style) ──────────────────────────────────
+// Dot-point checklist for a collection, like Apple Notes: type a line and press
+// Enter; tick it off; each line can have a date and someone assigned (type
+// "@Jani" in the line, or use the chips). Same tasks as the Tasks · Notes hub,
+// so assigning still pings the person's bell.
+type ChecklistTask = { id: string; text: string; done: boolean; due: string | null; assigneeId: string | null; assigneeName: string | null };
+function useCollectionChecklist(scopeId: string | null) {
+  const dataFetcher = useFetcher<{ tasks?: ChecklistTask[]; taskComments?: Record<string, Array<{ id: number; body: string; fromName: string | null; createdAt: string }>> }>();
+  const postFetcher = useFetcher<{ ok?: boolean }>();
+  const load = useCallback(() => { if (scopeId) dataFetcher.load(`/api/collection-tasks?scopeType=group&scopeId=${encodeURIComponent(scopeId)}`); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [scopeId]);
+  useEffect(() => { load(); }, [load]);
+  // Reload once a change has been saved.
+  const wasPosting = useRef(false);
+  useEffect(() => {
+    if (postFetcher.state !== "idle") { wasPosting.current = true; return; }
+    if (wasPosting.current) { wasPosting.current = false; load(); }
+  }, [postFetcher.state, load]);
+  return { tasks: dataFetcher.data?.tasks ?? null, replies: dataFetcher.data?.taskComments ?? {}, post: (data: Record<string, string>) => postFetcher.submit(data, { method: "post", action: "/portal" }), busy: postFetcher.state !== "idle" };
+}
+const shortDate = (d: string) => new Date(`${d}T00:00:00`).toLocaleDateString("en-AU", { day: "numeric", month: "short" });
+function CollectionChecklistPreview({ groupId }: { groupId: string }) {
+  const { tasks } = useCollectionChecklist(groupId);
+  const open = (tasks ?? []).filter((t) => !t.done);
+  if (tasks === null) return <div style={{ fontSize: 11, color: "#a8a29e" }}>Loading…</div>;
+  if (!open.length) return <div style={{ fontSize: 12, color: "#a8a29e", fontStyle: "italic" }}>No notes yet — click to add</div>;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
+      {open.slice(0, 6).map((t) => (
+        <div key={t.id} style={{ display: "flex", gap: 6, alignItems: "flex-start", fontSize: 11.5, lineHeight: 1.3, color: "#292524" }}>
+          <span style={{ width: 10, height: 10, borderRadius: 999, border: "1.5px solid #d6a756", flexShrink: 0, marginTop: 2 }} />
+          <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{t.text}</span>
+          {t.due && <span style={{ flexShrink: 0, color: "#b45309", fontSize: 10.5 }}>{shortDate(t.due)}</span>}
+        </div>
+      ))}
+      {open.length > 6 && <div style={{ fontSize: 10.5, color: "#a8a29e" }}>+{open.length - 6} more</div>}
+    </div>
+  );
+}
+function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: { groupId: string; groupName: string; users: PortalUser[]; onClose: () => void; onOpenHub: () => void }) {
+  const { tasks, replies, post } = useCollectionChecklist(groupId);
+  const [draft, setDraft] = useState("");
+  const [openReplies, setOpenReplies] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const sendReply = (t: ChecklistTask) => {
+    const body = replyDraft.trim(); if (!body) return;
+    post({ ...scope, intent: "collection_task_comment_add", taskId: t.id, body });
+    setReplyDraft("");
+  };
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [menu, setMenu] = useState<{ id: string; kind: "date" | "person" } | null>(null);
+  const active = users.filter((u) => (u as { active?: boolean }).active !== false);
+  const scope = { scopeType: "group", scopeId: groupId, scopeName: groupName };
+  // "@Jani" anywhere in the line assigns Jani (matched on first name or username).
+  const parseAssignee = (text: string): { text: string; assigneeId: string } => {
+    const m = text.match(/(^|\s)@([A-Za-z][\w.-]*)/);
+    if (!m) return { text, assigneeId: "" };
+    const want = m[2].toLowerCase();
+    const u = active.find((x) => x.name.split(/\s+/)[0].toLowerCase() === want || x.username?.toLowerCase() === want || x.name.toLowerCase().replace(/\s+/g, "") === want);
+    if (!u) return { text, assigneeId: "" };
+    return { text: text.replace(m[0], m[1]).replace(/\s{2,}/g, " ").trim(), assigneeId: u.id };
+  };
+  const add = () => {
+    const raw = draft.trim(); if (!raw) return;
+    const { text, assigneeId } = parseAssignee(raw);
+    post({ ...scope, intent: "collection_task_add", text: text || raw, assigneeId, due: "" });
+    setDraft("");
+  };
+  const update = (id: string, fields: Record<string, string>) => post({ ...scope, intent: "collection_task_update", taskId: id, ...fields });
+  const toggle = (t: ChecklistTask) => post({ ...scope, intent: "collection_task_toggle", taskId: t.id, done: t.done ? "0" : "1" });
+  const remove = (id: string) => post({ ...scope, intent: "collection_task_delete", taskId: id });
+  const saveEdit = (t: ChecklistTask) => {
+    const raw = editText.trim(); setEditing(null);
+    if (!raw) { remove(t.id); return; }
+    const { text, assigneeId } = parseAssignee(raw);
+    if (text !== t.text || assigneeId) update(t.id, { text: text || raw, ...(assigneeId ? { assigneeId } : {}) });
+  };
+  const list = tasks ?? [];
+  const open = list.filter((t) => !t.done);
+  const done = list.filter((t) => t.done);
+  const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "1px 8px", fontSize: 11.5, cursor: "pointer", whiteSpace: "nowrap" };
+  const line = (t: ChecklistTask) => (
+    <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "5px 0", position: "relative" }}>
+      <button type="button" onClick={() => toggle(t)} aria-label={t.done ? "Mark not done" : "Tick off"}
+        style={{ width: 18, height: 18, borderRadius: 999, border: t.done ? "none" : "1.6px solid #c9a227", background: t.done ? "#e0a82e" : "transparent", color: "#fff", fontSize: 12, lineHeight: "18px", cursor: "pointer", flexShrink: 0, marginTop: 2, padding: 0 }}>{t.done ? "✓" : ""}</button>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        {editing === t.id ? (
+          <input autoFocus value={editText} onChange={(e) => setEditText(e.target.value)} onBlur={() => saveEdit(t)}
+            onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setEditing(null); }}
+            style={{ width: "100%", border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", padding: 0, color: "#1c1917" }} />
+        ) : (
+          <div onClick={() => { setEditing(t.id); setEditText(t.text); }} style={{ fontSize: 15, color: t.done ? "#a8a29e" : "#1c1917", textDecoration: t.done ? "line-through" : "none", cursor: "text", wordBreak: "break-word" }}>{t.text}</div>
+        )}
+        {!t.done && (
+          <div style={{ display: "flex", gap: 6, marginTop: 3, flexWrap: "wrap" }}>
+            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} style={{ ...chip, background: t.due ? "#fdf0db" : "transparent", color: t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}</button>
+            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...chip, background: t.assigneeName ? "#e0f2fe" : "transparent", color: t.assigneeName ? "#075985" : "#a8a29e" }}>@ {t.assigneeName ?? "Assign"}</button>
+            <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...chip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
+          </div>
+        )}
+        {/* Replies drop-down: the thread under this note; @name in a reply pings that person. */}
+        {openReplies === t.id && (
+          <div style={{ marginTop: 6, marginLeft: 2, paddingLeft: 10, borderLeft: "2px solid #f3ead3", display: "flex", flexDirection: "column", gap: 6 }}>
+            {(replies[t.id] ?? []).map((r) => (
+              <div key={r.id} style={{ fontSize: 13, color: "#292524" }}>
+                <span style={{ fontWeight: 700 }}>{r.fromName ?? "Someone"}</span>
+                <span style={{ color: "#a8a29e", fontSize: 11, marginLeft: 6 }}>{new Date(r.createdAt).toLocaleDateString("en-AU", { day: "numeric", month: "short" })}</span>
+                <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{r.body}</div>
+              </div>
+            ))}
+            <input autoFocus value={replyDraft} onChange={(e) => setReplyDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") sendReply(t); if (e.key === "Escape") setOpenReplies(null); }}
+              placeholder="Reply…  @name to tag someone" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 13, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+          </div>
+        )}
+        {menu?.id === t.id && menu.kind === "date" && (
+          <div style={{ marginTop: 6, display: "flex", gap: 6, alignItems: "center" }}>
+            <input type="date" autoFocus defaultValue={t.due ?? ""} onChange={(e) => { update(t.id, { due: e.target.value }); setMenu(null); }} style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 6px", fontSize: 13 }} />
+            {t.due && <button type="button" onClick={() => { update(t.id, { due: "" }); setMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
+          </div>
+        )}
+        {menu?.id === t.id && menu.kind === "person" && (
+          <div style={{ marginTop: 6, display: "flex", gap: 5, flexWrap: "wrap" }}>
+            {active.map((u) => (
+              <button key={u.id} type="button" onClick={() => { update(t.id, { assigneeId: u.id }); setMenu(null); }} style={{ ...chip, background: t.assigneeId === u.id ? "#0369a1" : "#f0f9ff", color: t.assigneeId === u.id ? "#fff" : "#075985" }}>{u.name}</button>
+            ))}
+            {t.assigneeId && <button type="button" onClick={() => { update(t.id, { assigneeId: "" }); setMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Unassign</button>}
+          </div>
+        )}
+      </div>
+      <button type="button" onClick={() => remove(t.id)} title="Delete" style={{ background: "transparent", border: "none", color: "#d6d3d1", cursor: "pointer", fontSize: 15, padding: "0 2px" }}>×</button>
+    </div>
+  );
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 14, width: "min(560px, 94vw)", maxHeight: "86vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "22px 26px", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800, color: "#1c1917" }}>{groupName}</h2>
+          <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>
+        </div>
+        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Type a note and press Enter · @name to assign · ▾ to reply · tick the circle when it's done</div>
+        {tasks === null && <div style={{ color: "#a8a29e", fontSize: 14 }}>Loading…</div>}
+        {open.map(line)}
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0" }}>
+          <span style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px dashed #e7d8a8", flexShrink: 0 }} />
+          <input value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="New note…"
+            style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
+        </div>
+        {done.length > 0 && (
+          <div style={{ marginTop: 14, borderTop: "1px solid #f5efe0", paddingTop: 8 }}>
+            <div style={{ fontSize: 11.5, color: "#a8a29e", fontWeight: 700, marginBottom: 2 }}>Done · {done.length}</div>
+            {done.map(line)}
+          </div>
+        )}
+        <div style={{ marginTop: 16, textAlign: "right" }}>
+          <button type="button" onClick={onOpenHub} style={{ background: "transparent", border: "none", color: "#78716c", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}>Comments &amp; attachments</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; currentUser: PortalUser | null }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const hub = searchParams.get("hub");
@@ -22182,6 +22347,9 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     }
     return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
   };
+  // Notes-app checklist for a collection; version bumps refresh the tile preview.
+  const [checklistGroupId, setChecklistGroupId] = useState<string | null>(null);
+  const [checklistVersion, setChecklistVersion] = useState(0);
   const [releaseEditGroupId, setReleaseEditGroupId] = useState<string | null>(null);
   const [releaseDraft, setReleaseDraft] = useState("");
   const setGroupReleaseDate = (groupId: string, date: string) => {
@@ -23000,32 +23168,21 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
           <div>
             {selectionBar}
             <div style={{ ...s.productInfoList, gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}>
-              {/* Notes & tasks for the open collection — always the first tile.
-                  Opens the collection's hub: notes with @tags, tick-off tasks. */}
-              {openGroup && !showHidden && (() => {
-                const open = taskCounts[`group:${openGroup.id}`] ?? 0;
-                return (
-                  <div key="notes-tile" role="button" tabIndex={0}
-                    onClick={() => openHub("group", openGroup.id, openGroup.name, "tasks")}
-                    onKeyDown={(e) => { if (e.key === "Enter") openHub("group", openGroup.id, openGroup.name, "tasks"); }}
-                    title="Notes and tasks for this collection"
-                    style={{ ...s.productStyleCard, cursor: "pointer", position: "relative" }}>
-                    <div style={{ ...s.productStyleImageWrap, aspectRatio: "1.3 / 1.55", position: "relative", background: "linear-gradient(160deg, #fffbeb, #fef3c7)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8, padding: 12, boxSizing: "border-box" }}>
-                      <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#b45309" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
-                      <div style={{ fontSize: 13, fontWeight: 800, color: "#92400e", textAlign: "center" }}>{open > 0 ? `${open} open task${open !== 1 ? "s" : ""}` : "No open tasks"}</div>
-                      <div style={{ fontSize: 11, color: "#a16207", textAlign: "center" }}>@ to tag the team · tick off as you go</div>
-                      <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "5px 10px", background: "linear-gradient(to top, rgba(180,83,9,0.92), rgba(180,83,9,0.55))", color: "#fff", fontSize: 11, fontWeight: 800, letterSpacing: 0.4 }}>
-                        <span style={{ textTransform: "uppercase" }}>Notes</span>
-                        <span>Tasks · Notes</span>
-                      </div>
-                    </div>
-                    <div style={{ padding: "6px 6px 4px", display: "flex", justifyContent: "center", gap: 6 }}>
-                      <button type="button" onClick={(e) => { e.stopPropagation(); openHub("group", openGroup.id, openGroup.name, "tasks"); }} style={{ border: "1px solid #fcd34d", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "2px 10px", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>Tasks</button>
-                      <button type="button" onClick={(e) => { e.stopPropagation(); openHub("group", openGroup.id, openGroup.name, "notes"); }} style={{ border: "1px solid #fcd34d", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "2px 10px", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}>Notes</button>
-                    </div>
+              {/* Notes for the open collection — always the first tile. A
+                  notes-app style checklist: dot points, dates, @assign, tick off. */}
+              {openGroup && !showHidden && (
+                <div key="notes-tile" role="button" tabIndex={0}
+                  onClick={() => setChecklistGroupId(openGroup.id)}
+                  onKeyDown={(e) => { if (e.key === "Enter") setChecklistGroupId(openGroup.id); }}
+                  title="Notes for this collection"
+                  style={{ ...s.productStyleCard, cursor: "pointer", position: "relative" }}>
+                  <div style={{ ...s.productStyleImageWrap, aspectRatio: "1.3 / 1.55", position: "relative", background: "#fffdf7", backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 21px, #f3ead3 21px, #f3ead3 22px)", padding: "30px 12px 12px", boxSizing: "border-box", overflow: "hidden", borderTop: "4px solid #e0a82e" }}>
+                    <div style={{ position: "absolute", top: 8, left: 12, fontSize: 12, fontWeight: 800, color: "#92400e" }}>Notes</div>
+                    <CollectionChecklistPreview key={`${openGroup.id}:${checklistVersion}`} groupId={openGroup.id} />
                   </div>
-                );
-              })()}
+                  <div style={{ padding: "6px 6px 4px", textAlign: "center", fontSize: 12, fontWeight: 700, color: "#92400e" }}>Notes &amp; to-dos</div>
+                </div>
+              )}
               {orderedTokens.map((token) => {
                 if (token.startsWith("g:")) { const g = kidGroupById.get(token.slice(2)); return g ? groupTile(g) : null; }
                 const c = colById.get(Number(token.slice(2)));
@@ -23106,6 +23263,16 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
             </div>
           </div>,
           document.body,
+        );
+      })()}
+
+      {checklistGroupId && (() => {
+        const g = groups.find((x) => x.id === checklistGroupId);
+        if (!g) return null;
+        return (
+          <CollectionChecklist groupId={g.id} groupName={g.name} users={users}
+            onClose={() => { setChecklistGroupId(null); setChecklistVersion((v) => v + 1); }}
+            onOpenHub={() => { setChecklistGroupId(null); openHub("group", g.id, g.name, "notes"); }} />
         );
       })()}
 
