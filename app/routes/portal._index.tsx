@@ -2178,6 +2178,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const messageUnreadTotal = currentUser
     ? await prisma.portalMessage.count({ where: { userId: currentUser.id, readAt: null } }).catch(() => 0)
     : 0;
+  // Pop-up on opening the portal: open notes/tasks assigned to me.
+  const myOpenTasks = currentUser
+    ? (await readAllCollectionTasks().catch(() => []))
+        .filter((t) => t.assigneeId === currentUser.id && !t.done)
+        .map((t) => ({ id: t.id, text: t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
+    : [];
   // The "All Notes" page (?page=notes): every note/message in the system, so a
   // user can filter to ones they wrote or ones that mention them.
   const allNotes = (page === "notes" && currentUser)
@@ -2513,6 +2519,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     activeUsers,
     messages,
     messageUnreadTotal,
+    myOpenTasks,
     allNotes,
     messageOrderId,
     loginBlocked: !currentUser,
@@ -15979,6 +15986,7 @@ export default function PortalDashboard() {
     activeUsers,
     messages,
     messageUnreadTotal,
+    myOpenTasks,
     allNotes,
     messageOrderId,
     loginBlocked,
@@ -17023,6 +17031,7 @@ export default function PortalDashboard() {
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
               <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
+              <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} />
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
               <ColourPrintsModal />
@@ -18942,6 +18951,148 @@ function formatFieldLabel(field: string): string {
   }
 }
 
+function portalMessageHref(m: PortalMessageItem): string {
+  const entityType = (m as PortalMessageItem & { entityType?: string }).entityType || "supplier_order";
+  const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
+  // A collection task notification opens the Notes+Tasks hub drawer (entityKey
+  // holds "<scopeType>:<scopeId>"), not a cell thread.
+  if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet") {
+    // collection_task: entityKey already holds "<scopeType>:<scopeId>".
+    // collection_group note: scope = group:<entityKey>. collection_sheet note: collection:<orderId>.
+    const hubVal = entityType === "collection_task" ? entityKey
+      : entityType === "collection_group" ? `group:${entityKey}`
+      : `collection:${m.orderId}`;
+    const hp = new URLSearchParams({ page: "collections", hub: hubVal, hubtab: entityType === "collection_task" ? "tasks" : "notes" });
+    const pt = (m as PortalMessageItem & { productTitle?: string | null }).productTitle;
+    if (pt) hp.set("hubname", String(pt));
+    return `/portal?${hp.toString()}`;
+  }
+  if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
+  const threadKey = `${entityType}:${m.orderId}:${entityKey}:${m.field}`;
+  const page = entityType === "collection_row" ? "collections"
+    : entityType === "sample_iteration" ? "samples"
+    : entityType === "fabric_row" ? "fabric"
+    : entityType === "factory_order" ? "factory-ops"
+    : "restock";
+  const params = new URLSearchParams({ page, thread: threadKey });
+  if (entityType === "collection_row") params.set("collectionId", String(m.orderId));
+  return `/portal?${params.toString()}`;
+}
+
+// ─── Tagged pop-up ───────────────────────────────────────────────────────────
+// When someone opens the portal, everything they're tagged in pops up on a
+// notes-style page: notes assigned to them and notes/replies that @tag them.
+// Done only closes it (it comes back next time they open the portal, while
+// items remain). Ticking an item clears it: an assigned note is marked done; a
+// tag is marked read. Each line can be replied to or opened where it lives.
+type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
+function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; currentUserName: string | null }) {
+  const [open, setOpen] = useState(false);
+  const [cleared, setCleared] = useState<Set<string>>(new Set());
+  const [replyFor, setReplyFor] = useState<string | null>(null);
+  const [replyText, setReplyText] = useState("");
+  const [sent, setSent] = useState<Set<string>>(new Set());
+  const fetcher = useFetcher();
+  const me = (currentUserName ?? "").trim().toLowerCase();
+  type M = PortalMessageItem & { entityType?: string; entityKey?: string | null; productTitle?: string | null; fromName?: string | null; body?: string; field?: string; createdAt?: string | Date };
+  // Tags only: messages from someone else. Assignment pings are covered by the tasks list.
+  const tagged = (messages as M[]).filter((m) => (m.fromName ?? "").trim().toLowerCase() !== me && !(m.entityType === "collection_task" && m.field === "task"));
+  const items = [
+    ...tasks.map((t) => ({ key: `t:${t.id}`, kind: "task" as const, task: t })),
+    ...tagged.map((m) => ({ key: `m:${m.id}`, kind: "tag" as const, msg: m })),
+  ].filter((i) => !cleared.has(i.key));
+  // Show once per browser session when there's something to see.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!tasks.length && !tagged.length) return;
+    try { if (sessionStorage.getItem("ke-tagged-popup") === "shown") return; sessionStorage.setItem("ke-tagged-popup", "shown"); } catch { /* storage blocked: still show */ }
+    setOpen(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (!open || typeof document === "undefined") return null;
+  const post = (data: Record<string, string>) => fetcher.submit(data, { method: "post", action: "/portal" });
+  const tick = (i: (typeof items)[number]) => {
+    setCleared((c) => new Set(c).add(i.key));
+    if (i.kind === "task") post({ intent: "collection_task_toggle", scopeType: i.task.scopeType, scopeId: i.task.scopeId, taskId: i.task.id, done: "1" });
+    else post({ intent: "mark_message_read", messageId: String(i.msg.id) });
+  };
+  // Where a reply goes: a task's thread, or a collection's notes. Others reply where they live (Open).
+  const replyTarget = (i: (typeof items)[number]): Record<string, string> | null => {
+    if (i.kind === "task") return { intent: "collection_task_comment_add", scopeType: i.task.scopeType, scopeId: i.task.scopeId, scopeName: i.task.scopeName ?? "", taskId: i.task.id };
+    const m = i.msg;
+    if (m.entityType === "collection_task" && (m.field ?? "").startsWith("task:")) {
+      const [scopeType, ...rest] = String(m.entityKey ?? "").split(":");
+      return { intent: "collection_task_comment_add", scopeType, scopeId: rest.join(":"), scopeName: m.productTitle ?? "", taskId: String(m.field).slice(5) };
+    }
+    if (m.entityType === "collection_group") return { intent: "collection_hub_note_add", scopeType: "group", scopeId: String(m.entityKey ?? ""), scopeName: m.productTitle ?? "" };
+    if (m.entityType === "collection_sheet") return { intent: "collection_hub_note_add", scopeType: "collection", scopeId: String(m.orderId), scopeName: m.productTitle ?? "" };
+    return null;
+  };
+  const sendReply = (i: (typeof items)[number]) => {
+    const t = replyTarget(i); const body = replyText.trim();
+    if (!t || !body) return;
+    post({ ...t, body });
+    setSent((c) => new Set(c).add(i.key)); setReplyText(""); setReplyFor(null);
+  };
+  const hrefFor = (i: (typeof items)[number]) => i.kind === "task"
+    ? (i.task.scopeType === "group"
+      ? `/portal?page=collections&groupId=${encodeURIComponent(i.task.scopeId)}&notes=${encodeURIComponent(i.task.scopeId)}`
+      : `/portal?page=collections&collectionId=${encodeURIComponent(i.task.scopeId)}&hub=collection:${encodeURIComponent(i.task.scopeId)}&hubtab=tasks`)
+    : portalMessageHref(i.msg);
+  const fmt = (d: string | Date | null | undefined) => d ? new Date(typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}T00:00:00` : d).toLocaleDateString("en-AU", { day: "numeric", month: "short" }) : "";
+  const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "4px 12px", fontSize: 14, fontWeight: 600, minHeight: 28, display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", whiteSpace: "nowrap", textDecoration: "none" };
+  const lines = (kind: "task" | "tag") => items.filter((i) => i.kind === kind).map((i) => {
+    const text = i.kind === "task" ? i.task.text : String(i.msg.body ?? "");
+    const where = i.kind === "task" ? i.task.scopeName : i.msg.productTitle;
+    const who = i.kind === "task" ? i.task.createdBy : i.msg.fromName;
+    const date = i.kind === "task" ? i.task.due : null;
+    const canReply = Boolean(replyTarget(i));
+    return (
+      <div key={i.key} style={{ padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+          <button type="button" onClick={() => tick(i)} aria-label="Tick off" title="Tick off — clears it"
+            style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px solid #c9a227", background: "transparent", cursor: "pointer", flexShrink: 0, marginTop: 4, padding: 0 }} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
+            <div style={{ fontSize: 12, color: "#a8a29e", marginTop: 1 }}>{[where, who ? `from ${who}` : "", i.kind === "tag" ? fmt(i.msg.createdAt) : ""].filter(Boolean).join(" · ")}{sent.has(i.key) ? " · reply sent ✓" : ""}</div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
+            {date && <span style={{ ...chip, cursor: "default", background: "#fdf0db", color: "#b45309" }}>📅 {fmt(date)}</span>}
+            {canReply && <button type="button" onClick={() => { setReplyFor(replyFor === i.key ? null : i.key); setReplyText(""); }} style={{ ...chip, background: "#f5f5f4", color: "#44403c" }}>💬 Reply {replyFor === i.key ? "▴" : "▾"}</button>}
+            <a href={hrefFor(i)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
+          </div>
+        </div>
+        {replyFor === i.key && (
+          <div style={{ marginTop: 6, marginLeft: 28 }}>
+            <input autoFocus value={replyText} onChange={(e) => setReplyText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") sendReply(i); if (e.key === "Escape") setReplyFor(null); }}
+              placeholder="Reply…  @name to tag someone · Enter to send" style={{ width: "100%", boxSizing: "border-box", border: "1px solid #eee7d6", borderRadius: 8, padding: "7px 10px", fontSize: 14, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+          </div>
+        )}
+      </div>
+    );
+  });
+  const taskLines = lines("task");
+  const tagLines = lines("tag");
+  return createPortal(
+    <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>For you</h2>
+          <button type="button" onClick={() => setOpen(false)} style={{ background: "#e0a82e", color: "#fff", border: "none", borderRadius: 999, padding: "6px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>Done</button>
+        </div>
+        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Everything you're tagged in · tick the circle to clear it · Done just closes this</div>
+        {taskLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 4 }}>Assigned to you</div>}
+        {taskLines}
+        {tagLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 14 }}>You were tagged</div>}
+        {tagLines}
+        {items.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>All clear 🎉</div>}
+        <div style={{ flex: 1, minHeight: 120, backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 37px, #efe4c8 37px, #efe4c8 38px)" }} />
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]; unreadTotal: number }) {
   const [open, setOpen] = useState(false);
   const fetcher = useFetcher();
@@ -18964,33 +19115,7 @@ function MessagesMenu({ messages, unreadTotal }: { messages: PortalMessageItem[]
 
   // Build the thread URL for each message so clicking opens the
   // side panel on the right page with the right thread loaded.
-  const threadHrefFor = (m: PortalMessageItem) => {
-    const entityType = (m as PortalMessageItem & { entityType?: string }).entityType || "supplier_order";
-    const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
-    // A collection task notification opens the Notes+Tasks hub drawer (entityKey
-    // holds "<scopeType>:<scopeId>"), not a cell thread.
-    if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet") {
-      // collection_task: entityKey already holds "<scopeType>:<scopeId>".
-      // collection_group note: scope = group:<entityKey>. collection_sheet note: collection:<orderId>.
-      const hubVal = entityType === "collection_task" ? entityKey
-        : entityType === "collection_group" ? `group:${entityKey}`
-        : `collection:${m.orderId}`;
-      const hp = new URLSearchParams({ page: "collections", hub: hubVal, hubtab: entityType === "collection_task" ? "tasks" : "notes" });
-      const pt = (m as PortalMessageItem & { productTitle?: string | null }).productTitle;
-      if (pt) hp.set("hubname", String(pt));
-      return `/portal?${hp.toString()}`;
-    }
-    if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";
-    const threadKey = `${entityType}:${m.orderId}:${entityKey}:${m.field}`;
-    const page = entityType === "collection_row" ? "collections"
-      : entityType === "sample_iteration" ? "samples"
-      : entityType === "fabric_row" ? "fabric"
-      : entityType === "factory_order" ? "factory-ops"
-      : "restock";
-    const params = new URLSearchParams({ page, thread: threadKey });
-    if (entityType === "collection_row") params.set("collectionId", String(m.orderId));
-    return `/portal?${params.toString()}`;
-  };
+  const threadHrefFor = portalMessageHref;
 
   // Position the popover from the button's bounding rect. We render it
   // via a portal to document.body so it escapes the header's stacking
@@ -22358,6 +22483,9 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   // Notes-app checklist for a collection; version bumps refresh the tile preview.
   const [checklistGroupId, setChecklistGroupId] = useState<string | null>(null);
   const [checklistVersion, setChecklistVersion] = useState(0);
+  // ?notes=<collectionId> (from the "For you" pop-up) opens that collection's notes.
+  const notesParam = searchParams.get("notes");
+  useEffect(() => { if (notesParam) setChecklistGroupId(notesParam); }, [notesParam]);
   const [releaseEditGroupId, setReleaseEditGroupId] = useState<string | null>(null);
   const [releaseDraft, setReleaseDraft] = useState("");
   const setGroupReleaseDate = (groupId: string, date: string) => {
