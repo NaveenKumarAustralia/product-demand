@@ -418,6 +418,58 @@ type FactoryManualPins = Record<string, Record<string, number>>;
 // left every stage.
 const FACTORY_FOLLOW_PINS_KEY = "factory-follow-pins-v1";
 type FactoryFollowPins = Record<string, number>;
+// Koku (10 Dec 2026): a row he moves by hand (drag, ⬆ or ⬇) keeps that place
+// for 7 days from his move, then goes back to the normal morning ranking.
+// order key → ISO time of his last hand move. Pins with no time yet start
+// their 7 days at the next morning rebuild.
+const FACTORY_PIN_TIMES_KEY = "factory-pin-times-v1";
+const FACTORY_PIN_DAYS = 7;
+type FactoryPinTimes = Record<string, string>;
+async function stampFactoryPinTimes(keys: string[]) {
+  if (!keys.length) return;
+  const cur = await loadFactoryJson<FactoryPinTimes>(FACTORY_PIN_TIMES_KEY, {});
+  const next: FactoryPinTimes = { ...(cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {}) };
+  const now = new Date().toISOString();
+  for (const k of keys) next[k] = now;
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_PIN_TIMES_KEY }, create: { key: FACTORY_PIN_TIMES_KEY, value: next as unknown as object }, update: { value: next as unknown as object } });
+}
+// Low fabric (Koku, 10 Dec 2026): when the fabric in stock can't cover an
+// order on the Cutting list, the morning build puts an @Manoj note on that FO
+// row: how many meters are left, how many pieces that makes, which sizes to cut
+// first (the ones about to run out in the store) and what to cut after. The
+// note is only rewritten when the advice changes, so Manoj isn't pinged daily.
+// order key → the auto text last written into that row's FO note.
+const FACTORY_LOW_FABRIC_NOTES_KEY = "factory-low-fabric-notes-v1";
+/** Which sizes to cut first with only `pieces` pieces of fabric. Sizes whose
+ *  store stock runs out soonest (stock ÷ pieces waiting) come first. When the
+ *  fabric can't even cover the two most urgent sizes, those two share it
+ *  evenly (e.g. M 8 + L 8); otherwise the urgent sizes are cut in full and the
+ *  rest gets what's left. Returns [first, after]. */
+function factoryLowFabricSizes(sizes: Record<string, number>, sizeStock: Record<string, number> | undefined, pieces: number): { first: Array<[string, number]>; after: Array<[string, number]> } {
+  const entries = Object.entries(sizes).filter(([, q]) => q > 0);
+  const ratio = (sz: string, q: number) => {
+    const st = sizeStock?.[sz];
+    return typeof st === "number" ? Math.max(0, st) / q : Number.POSITIVE_INFINITY;
+  };
+  entries.sort((a, b) => ratio(a[0], a[1]) - ratio(b[0], b[1]) || b[1] - a[1]);
+  const first: Array<[string, number]> = [];
+  const after: Array<[string, number]> = [];
+  if (pieces <= 0 || !entries.length) return { first, after };
+  const key = entries.slice(0, Math.min(2, entries.length));
+  const keyTotal = key.reduce((a, [, q]) => a + q, 0);
+  if (pieces <= keyTotal && key.length === 2) {
+    let a = Math.min(key[0][1], Math.ceil(pieces / 2));
+    let b = Math.min(key[1][1], pieces - a);
+    a = Math.min(key[0][1], pieces - b);
+    if (a > 0) first.push([key[0][0], a]);
+    if (b > 0) first.push([key[1][0], b]);
+    return { first, after };
+  }
+  let left = pieces;
+  for (const [sz, q] of key) { const n = Math.min(q, left); if (n > 0) first.push([sz, n]); left -= n; }
+  for (const [sz, q] of entries.slice(key.length)) { if (left <= 0) break; const n = Math.min(q, left); if (n > 0) after.push([sz, n]); left -= n; }
+  return { first, after };
+}
 /** A stage's pins plus the follow pins of orders that are in this stage. */
 function stagePinsWithFollow(stagePins: Record<string, number> | undefined, follow: FactoryFollowPins | undefined, keysInStage: Iterable<string>): Record<string, number> | undefined {
   if (!follow || !Object.keys(follow).length) return stagePins;
@@ -666,7 +718,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
 
-type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay3?: number; perDay7: number; perDay30: number; perDay90?: number; sale: boolean };
+type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay3?: number; perDay7: number; perDay30: number; perDay90?: number; sale: boolean; sizeStock?: Record<string, number> };
 // Who may open and use Factory Operations: the Super Admin, or any user whose
 // "Factory Operations" box is ticked in Settings → Users → Page access.
 function canUseFactoryOps(user: { role?: string; pageAccess?: Record<string, boolean> } | null | undefined): boolean {
@@ -711,6 +763,9 @@ async function computeFactoryPriority(): Promise<{ byProduct: Record<string, Fac
     const stock = p.sizes.reduce((a, s) => a + Math.max(0, s.stock), 0);
     const sale = (p.productType || "").trim().toLowerCase() === "sale" || (p.tags ?? []).some((t) => t.toLowerCase().includes("sale"));
     byProduct[p.id] = { stock, perDay: Math.round(perDay * 100) / 100, days: perDay > 0 ? Math.round((stock / perDay) * 10) / 10 : null, perDay3: Math.round(perDay3 * 100) / 100, perDay7: Math.round(perDay7 * 100) / 100, perDay30: Math.round(perDay30 * 100) / 100, perDay90: Math.round(perDay90 * 100) / 100, sale };
+    const sizeStock: Record<string, number> = {};
+    for (const s of p.sizes) { const sz = factoryNormalizeSize(s.size); if (sz) sizeStock[sz] = (sizeStock[sz] ?? 0) + Math.max(0, s.stock); }
+    byProduct[p.id].sizeStock = sizeStock;
   }
   return { byProduct, salesAvailable: r30.soldByProduct !== null };
 }
@@ -724,6 +779,8 @@ type FactoryPlanItem = {
   collection: boolean; eta: string | null; sale?: boolean; stock?: number; perDay3?: number; perDay7?: number; perDay30?: number; perDay90?: number; override?: "top" | "later"; aiReason?: string;
   noFabric?: boolean; pinnedAt?: number;
   departure?: string | null; // ETD: date the order must leave the factory
+  sizeStock?: Record<string, number>; // store stock per size (cutting only, for the low-fabric note)
+  lowFabric?: string; // the auto low-fabric advice written to the FO note (cutting only)
 };
 type FactoryPlan = { builtAt: string; forDate: string; ai: boolean; stages: Record<FactoryStage, FactoryPlanItem[]> };
 
@@ -828,29 +885,119 @@ function factoryEtdFirst<T extends { key: string }>(list: T[], departureOf: (x: 
 }
 // Product titles (lower-case) whose fabric has nothing in stock at all, from
 // the same fabric planner as the Fabric In Stock page.
-async function factoryNoFabricTitles(): Promise<Set<string>> {
+type FactoryFabricOfTitle = { fabricKey: string; fabricName: string; inStock: number; metersPerPiece: number };
+async function factoryFabricInfo(): Promise<{ noFabric: Set<string>; byTitle: Map<string, FactoryFabricOfTitle> }> {
   const res = await reorderFabricLoader({ request: new Request("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
-  const body = (res instanceof Response ? await res.json() : res) as { byKey?: Record<string, { inStock?: number; items?: Array<{ title?: string }> }> };
+  const body = (res instanceof Response ? await res.json() : res) as { byKey?: Record<string, { name?: string; inStock?: number; items?: Array<{ title?: string; qty?: number; meters?: number }> }> };
   const out = new Set<string>();
   const ok = new Set<string>();
-  for (const f of Object.values(body?.byKey ?? {})) {
+  const byTitle = new Map<string, FactoryFabricOfTitle>();
+  for (const [fabricKey, f] of Object.entries(body?.byKey ?? {})) {
+    const inStock = Number(f.inStock) || 0;
     for (const it of f.items ?? []) {
       const t = String(it.title ?? "").trim().toLowerCase();
       if (!t) continue;
-      if ((Number(f.inStock) || 0) > 0) ok.add(t); else out.add(t);
+      if (inStock > 0) ok.add(t); else out.add(t);
+      const qty = Number(it.qty) || 0;
+      const meters = Number(it.meters) || 0;
+      if (qty > 0 && meters > 0 && !byTitle.has(t)) byTitle.set(t, { fabricKey, fabricName: String(f.name ?? "").trim() || fabricKey, inStock, metersPerPiece: meters / qty });
     }
   }
   for (const t of ok) out.delete(t);
-  return out;
+  return { noFabric: out, byTitle };
+}
+async function factoryNoFabricTitles(): Promise<Set<string>> {
+  return (await factoryFabricInfo()).noFabric;
+}
+// Writes / refreshes / removes the auto low-fabric advice inside each Cutting
+// row's FO note. Koku's own note text is kept; only the auto paragraph changes.
+async function factoryApplyLowFabricNotes(cutting: FactoryPlanItem[], byTitle: Map<string, FactoryFabricOfTitle>) {
+  // Share each fabric's meters across its orders in Cutting-list order (most urgent first).
+  const leftByFabric = new Map<string, number>();
+  const ordersOnFabric = new Map<string, number>();
+  for (const x of cutting) {
+    const f = byTitle.get(x.title.trim().toLowerCase());
+    if (f) ordersOnFabric.set(f.fabricKey, (ordersOnFabric.get(f.fabricKey) ?? 0) + 1);
+  }
+  const want: Record<string, string> = {};
+  for (const x of cutting) {
+    const f = byTitle.get(x.title.trim().toLowerCase());
+    if (!f || f.inStock <= 0 || x.noFabric) continue;
+    const left = leftByFabric.has(f.fabricKey) ? leftByFabric.get(f.fabricKey)! : f.inStock;
+    const need = x.total * f.metersPerPiece;
+    if (left >= need) { leftByFabric.set(f.fabricKey, left - need); continue; }
+    const pieces = Math.floor(left / f.metersPerPiece);
+    leftByFabric.set(f.fabricKey, Math.max(0, left - pieces * f.metersPerPiece));
+    if (pieces <= 0) continue;
+    const { first, after } = factoryLowFabricSizes(x.sizes, x.sizeStock, pieces);
+    if (!first.length) continue;
+    const fmt = (l: Array<[string, number]>) => l.map(([sz, n]) => `${sz} ${n}`).join(", ");
+    const shared = (ordersOnFabric.get(f.fabricKey) ?? 1) > 1 ? ` (Ye kapda aur orders mein bhi lagta hai; is order ke hisse ka kapda ~${Math.round(left)} m.)` : "";
+    let text = `@Manoj [Auto · kam kapda] ${f.fabricName} sirf ~${Math.round(f.inStock)} m bacha hai, poore order ke liye ~${Math.round(need)} m chahiye.${shared} Naya kapda aane se pehle jitna hai utna use kar lo — is order ke ~${pieces} pcs ban sakte hain. Pehle ye sizes kaato (store mein jaldi khatam hone wali): ${fmt(first)}.`;
+    if (after.length) text += ` Kapda bache to phir: ${fmt(after)}.`;
+    want[x.key] = text;
+    x.lowFabric = text;
+  }
+  const prevRaw = await loadFactoryJson<Record<string, string>>(FACTORY_LOW_FABRIC_NOTES_KEY, {});
+  const prev: Record<string, string> = prevRaw && typeof prevRaw === "object" && !Array.isArray(prevRaw) ? prevRaw : {};
+  // The pieces/sizes advice decides whether the note changes (meters drifting a bit doesn't re-ping Manoj).
+  const advice = (t: string | undefined) => (t ?? "").replace(/~\d+ m/g, "");
+  const changedKeys = [...new Set([...Object.keys(prev), ...Object.keys(want)])].filter((k) => advice(prev[k]) !== advice(want[k]));
+  if (!changedKeys.length) return;
+  const curRaw = await loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {});
+  const notes: Record<string, string> = curRaw && typeof curRaw === "object" && !Array.isArray(curRaw) ? { ...curRaw } : {};
+  const titleByKey = new Map(cutting.map((x) => [x.key, x.title]));
+  const nextPrev: Record<string, string> = { ...prev };
+  for (const k of changedKeys) {
+    const entityKey = factoryNoteEntityKey(k);
+    let human = notes[entityKey] ?? "";
+    if (prev[k]) human = human.split(prev[k]).join("");
+    human = human.replace(/\n{3,}/g, "\n\n").trim();
+    const text = want[k] ? (human ? `${human}\n\n${want[k]}` : want[k]) : human;
+    if (text) notes[entityKey] = text; else delete notes[entityKey];
+    if (want[k]) nextPrev[k] = want[k]; else delete nextPrev[k];
+    await syncEntityNoteMessages({ entityType: FACTORY_NOTE_ENTITY, orderId: 0, entityKey, field: "notes", text, fromName: "FO (auto)", productTitle: titleByKey.get(k) ?? null })
+      .catch((e) => console.warn("[factory low-fabric note] sync failed:", e));
+  }
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_NOTES_KEY }, create: { key: FACTORY_NOTES_KEY, value: notes }, update: { value: notes } });
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_LOW_FABRIC_NOTES_KEY }, create: { key: FACTORY_LOW_FABRIC_NOTES_KEY, value: nextPrev }, update: { value: nextPrev } });
 }
 const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
 async function buildFactoryPlan(): Promise<FactoryPlan> {
-  const [data, prioRes, reasonsRaw, noFabricTitles] = await Promise.all([
+  const [data, prioRes, reasonsRaw, fabricInfo, pinTimesRaw] = await Promise.all([
     buildFactoryOpsData(), computeFactoryPriority().catch(() => null),
     loadFactoryJson<Array<{ title: string; move: string; reason: string; at: string }>>(FACTORY_PRIO_REASONS_KEY, []),
-    factoryNoFabricTitles().catch(() => new Set<string>()),
+    factoryFabricInfo().catch(() => ({ noFabric: new Set<string>(), byTitle: new Map<string, FactoryFabricOfTitle>() })),
+    loadFactoryJson<FactoryPinTimes>(FACTORY_PIN_TIMES_KEY, {}),
   ]);
+  const noFabricTitles = fabricInfo.noFabric;
   const prio = prioRes?.byProduct ?? {};
+  // 7-day hand moves (Koku, 10 Dec 2026): pins and ⬆/⬇ older than 7 days drop
+  // back to the normal ranking. Pins with no time yet start their 7 days now.
+  const pinTimes: FactoryPinTimes = { ...(pinTimesRaw && typeof pinTimesRaw === "object" && !Array.isArray(pinTimesRaw) ? pinTimesRaw : {}) };
+  const nowIso = new Date().toISOString();
+  const pinExpired = (k: string, at?: string) => {
+    const t = Date.parse(at ?? pinTimes[k] ?? "");
+    if (!Number.isFinite(t)) { pinTimes[k] = nowIso; return false; }
+    return Date.now() - t > FACTORY_PIN_DAYS * 86400000;
+  };
+  {
+    const expiredKeys = new Set<string>();
+    for (const st of Object.keys(data.manualPins ?? {})) {
+      const m = { ...(data.manualPins[st] ?? {}) };
+      for (const k of Object.keys(m)) if (pinExpired(k)) { delete m[k]; expiredKeys.add(k); }
+      data.manualPins[st] = m;
+    }
+    for (const k of Object.keys(data.followPins ?? {})) if (pinExpired(k)) { delete data.followPins[k]; expiredKeys.add(k); }
+    let overridesChanged = false;
+    for (const [k, o] of Object.entries(data.overrides ?? {})) {
+      const at = pinTimes[k] && o?.at ? (Date.parse(pinTimes[k]) > Date.parse(o.at) ? pinTimes[k] : o.at) : o?.at;
+      if (pinExpired(k, at)) { delete data.overrides[k]; overridesChanged = true; expiredKeys.add(k); }
+    }
+    if (overridesChanged) await prisma.portalSetting.upsert({ where: { key: FACTORY_PRIO_OVERRIDES_KEY }, create: { key: FACTORY_PRIO_OVERRIDES_KEY, value: data.overrides as unknown as object }, update: { value: data.overrides as unknown as object } });
+    for (const k of expiredKeys) delete pinTimes[k];
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_PIN_TIMES_KEY }, create: { key: FACTORY_PIN_TIMES_KEY, value: pinTimes as unknown as object }, update: { value: pinTimes as unknown as object } });
+  }
   const doneAt = (st: FactoryStage, key: string) => {
     const out: Record<string, number> = {};
     for (const [sz, list] of Object.entries(data.stages[st][key] ?? {})) {
@@ -881,6 +1028,7 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
         override: data.overrides[o.key]?.move,
         departure: o.departureDate ?? null,
         noFabric: i === 0 && noFabricTitles.has(o.productTitle.trim().toLowerCase()) ? true : undefined,
+        sizeStock: i === 0 ? p?.sizeStock : undefined,
       });
     }
     items.sort((a, b) => { const ra = factoryRuleRank(a), rb = factoryRuleRank(b); return ra[0] - rb[0] || ra[1] - rb[1]; });
@@ -914,6 +1062,8 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
     const statusByKey = new Map(data.orders.map((o) => [o.key, o.supplierStatus]));
     stages.cutting = factoryCuttingInProgressFirst(stages.cutting, (x) => factoryCuttingInProgress(statusByKey.get(x.key), data.stages.cutting[x.key]));
   }
+  await factoryApplyLowFabricNotes(stages.cutting, fabricInfo.byTitle).catch((e) => console.warn("[factory-plan] low-fabric notes failed", e));
+  for (const x of stages.cutting) delete x.sizeStock; // only needed for the note
   await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: keptPins as unknown as object }, update: { value: keptPins as unknown as object } });
   // Follow pins live until the order has left every stage.
   const keptFollow: FactoryFollowPins = {};
@@ -4684,6 +4834,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const next = { ...(map && typeof map === "object" ? map : {}) };
     if (move === "top" || move === "later") {
       next[orderKey] = { move, reason, by: currentUser.name, at: new Date().toISOString(), title };
+      await stampFactoryPinTimes([orderKey]);
       if (reason) {
         const hist = await loadFactoryJson<Array<{ title: string; move: string; reason: string; at: string }>>(FACTORY_PRIO_REASONS_KEY, []);
         const list = [...(Array.isArray(hist) ? hist : []), { title, move, reason, at: new Date().toISOString() }].slice(-200);
@@ -4730,6 +4881,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         for (const k of Object.keys(st)) { const i = keys.indexOf(k); if (i >= 0) st[k] = i + 1; }
         for (const k of moved) { const i = keys.indexOf(k); if (i >= 0) st[k] = i + 1; }
         pins[stage] = st;
+        await stampFactoryPinTimes(moved.filter((k) => keys.includes(k)));
       }
       await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: pins as unknown as object }, update: { value: pins as unknown as object } });
 
