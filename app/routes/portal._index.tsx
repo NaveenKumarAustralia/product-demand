@@ -26357,6 +26357,14 @@ function CollectionChipDropdown({
             borderRadius: 8, boxShadow: "0 8px 24px rgba(0,0,0,0.18)",
           }}
         >
+          {/* Clear → back to empty ("Set status"), e.g. after picking a chip by mistake. */}
+          {value && (
+            <div style={{ display: "flex", alignItems: "center", padding: "6px 10px", gap: 6, borderBottom: "1px solid #e5e7eb" }}>
+              <button type="button" onClick={() => { onChange(""); setOpen(false); }} title="Remove the chip and leave this empty" style={{ background: "#fff", color: "#6b7280", border: "1px dashed #d1d5db", borderRadius: 5, padding: "3px 10px", fontSize: 11, fontWeight: 600, cursor: "pointer", flex: 1, textAlign: "left" }}>
+                — Clear (empty)
+              </button>
+            </div>
+          )}
           {options.map((opt) => {
             const isEditing = editing?.value === opt.value;
             if (isEditing) {
