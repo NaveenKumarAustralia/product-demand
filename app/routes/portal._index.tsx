@@ -919,9 +919,6 @@ async function factoryFabricInfo(): Promise<{ noFabric: Set<string>; byTitle: Ma
   for (const t of ok) out.delete(t);
   return { noFabric: out, byTitle };
 }
-async function factoryNoFabricTitles(): Promise<Set<string>> {
-  return (await factoryFabricInfo()).noFabric;
-}
 // Writes / refreshes / removes the auto low-fabric advice inside each Cutting
 // row's FO note. Koku's own note text is kept; only the auto paragraph changes.
 async function factoryApplyLowFabricNotes(cutting: FactoryPlanItem[], byTitle: Map<string, FactoryFabricOfTitle>) {
