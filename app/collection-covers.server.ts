@@ -214,7 +214,8 @@ export async function groupCoverDataUrl(groupId: string): Promise<string | null>
 // on the Fabric pages (in stock + on order); the longest matching fabric name
 // wins (so "Indigo Thread" beats "Indigo"). Read-only: names only, no images.
 export type PrintStatus = "in_stock" | "on_order" | "out";
-export type SheetPrint = { name: string; status: PrintStatus };
+// units: garments ordered on the sheet in this print; meters: fabric those garments need.
+export type SheetPrint = { name: string; status: PrintStatus; units: number; meters: number };
 type FabricLike = { name: string; meters: number; kind: "stock" | "order"; fabricType?: string };
 
 // Lower-case words, punctuation and line breaks removed, plurals trimmed, so
@@ -253,7 +254,12 @@ function fabricInfoByName(fabrics: FabricLike[]): Map<string, FabricInfo> {
   return out;
 }
 
-export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<number, SheetPrint[]>> {
+export async function printsBySheet(
+  fabrics: FabricLike[],
+  opts: { qtyColumns?: string[]; metersPerPiece?: (title: string) => number | null } = {},
+): Promise<Record<number, SheetPrint[]>> {
+  const qtyCols = (opts.qtyColumns ?? []).filter((c) => /^[A-Za-z0-9_]+$/.test(c));
+  const qtySql = qtyCols.length ? qtyCols.map((c) => `COALESCE(substring(replace(r->>'${c}', ',', '') from '[0-9]+(?:[.][0-9]+)?'), '0')::numeric`).join(" + ") : "0";
   const info = fabricInfoByName(fabrics);
   // Longest names first so the most specific fabric matches ("Blue Depths" before "Blue").
   const names = [...info.keys()].sort((a, b) => b.length - a.length);
@@ -261,8 +267,8 @@ export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<numbe
     const t = normWords(text);
     return names.find((n) => t.includes(` ${n} `)) ?? null;
   };
-  const rows: Array<{ id: number; name: string | null }> = await prisma.$queryRawUnsafe(
-    `SELECT c."id" AS id, r->>'name' AS name
+  const rows: Array<{ id: number; name: string | null; qty: unknown }> = await prisma.$queryRawUnsafe(
+    `SELECT c."id" AS id, r->>'name' AS name, (${qtySql}) AS qty
        FROM "Collection" c, jsonb_array_elements(CASE WHEN jsonb_typeof(c."rows") = 'array' THEN c."rows" ELSE '[]'::jsonb END) AS r
       WHERE c."kind" = 'collection'`,
   ).catch(() => []);
@@ -275,26 +281,36 @@ export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<numbe
   const out: Record<number, SheetPrint[]> = {};
   const seen = new Map<number, Set<string>>();
   const cache = new Map<string, string | null>();
-  const add = (id: number, hit: string | null) => {
-    if (!hit) return;
+  const entryFor = new Map<string, SheetPrint>(); // `${sheetId}|${hit}` → print entry
+  const add = (id: number, hit: string | null): SheetPrint | null => {
+    if (!hit) return null;
+    const k = `${id}|${hit}`;
+    const existing = entryFor.get(k);
+    if (existing) return existing;
     const s = seen.get(id) ?? new Set<string>();
-    if (s.has(hit)) return;
     s.add(hit); seen.set(id, s);
     const f = info.get(hit)!;
     const base = baseBySheet.get(id) ?? null;
-    if (base) {
-      const b = f.bases.get(base);
-      (out[id] ??= []).push({ name: `${f.name} ${base}`, status: b ? statusOf(b.stock, b.order) : "out" });
-    } else {
-      (out[id] ??= []).push({ name: f.name, status: statusOf(f.stock, f.order) });
-    }
+    const b = base ? f.bases.get(base) : null;
+    const entry: SheetPrint = base
+      ? { name: `${f.name} ${base}`, status: b ? statusOf(b.stock, b.order) : "out", units: 0, meters: 0 }
+      : { name: f.name, status: statusOf(f.stock, f.order), units: 0, meters: 0 };
+    (out[id] ??= []).push(entry);
+    entryFor.set(k, entry);
+    return entry;
   };
   for (const r of rows) {
     const title = String(r.name ?? "").trim();
     if (!title) continue;
     let hit = cache.get(title);
     if (hit === undefined) { hit = match(title); cache.set(title, hit); }
-    add(r.id, hit);
+    const entry = add(r.id, hit);
+    const qty = Number(r.qty) || 0;
+    if (entry && qty > 0) {
+      entry.units += qty;
+      const per = opts.metersPerPiece?.(title) ?? null;
+      if (per && per > 0) entry.meters += per * qty;
+    }
   }
   // The sheet's own name usually names its print too (e.g. "60x60 Blue Depths").
   for (const sh of sheets) add(sh.id, match(String(sh.name ?? "")));

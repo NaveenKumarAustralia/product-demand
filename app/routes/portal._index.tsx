@@ -2250,7 +2250,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // Collection covers: each sheet's prints (matched from product names to the
   // Fabric pages) and whether each is in stock / on order.
   const collectionPrints: Record<number, SheetPrint[]> = page === "collections"
-    ? await printsBySheet(fabricStockIndex).catch((e) => { console.warn("[covers] prints lookup failed:", e); return {}; })
+    ? await (async () => {
+        // Meters per garment from the style costing (same as the sheet's fabric bar).
+        const lookup = buildStyleCostLookup(productInfo, fabricStockIndex);
+        return printsBySheet(fabricStockIndex, {
+          qtyColumns: COLLECTION_QTY_COLUMN_IDS,
+          metersPerPiece: (() => {
+            const memo = new Map<string, number | null>();
+            return (title: string) => {
+              if (!memo.has(title)) { const d = lookup.metersDiagForTitle(title); memo.set(title, d.ok ? d.metersPerPiece : null); }
+              return memo.get(title) ?? null;
+            };
+          })(),
+        });
+      })().catch((e) => { console.warn("[covers] prints lookup failed:", e); return {}; })
     : {};
   if (page === "fabric") {
     fabricSettings = {
@@ -22008,7 +22021,7 @@ function ButtonSpinner({ size = 14, color = "currentColor" }: { size?: number; c
 // which shipments each size went in and how many. Drives the collection size-cell
 // annotation + the auto "Not / Partly / Fully in shipment" status.
 type CollectionShipDetailMap = Record<string, Record<string, { total: number; parts: Array<{ ship: string; qty: number }> }>>;
-function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], collectionAutoCoverIds = [], collectionGroupCoverIndex = {}, collectionPrints = {}, taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; collectionAutoCoverIds?: number[]; collectionGroupCoverIndex?: Record<string, number>; collectionPrints?: Record<number, Array<{ name: string; status: "in_stock" | "on_order" | "out" }>>; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
+function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], collectionAutoCoverIds = [], collectionGroupCoverIndex = {}, collectionPrints = {}, taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; collectionAutoCoverIds?: number[]; collectionGroupCoverIndex?: Record<string, number>; collectionPrints?: Record<number, Array<{ name: string; status: "in_stock" | "on_order" | "out"; units?: number; meters?: number }>>; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
   const fetcher = useFetcher();
   // Kept: "Import one tab (Google Sheet)" (importFetcher) and "Upload tab
   // (creates collection)" (tabImportFetcher). The bulk-import / recompress /
@@ -22155,11 +22168,17 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   };
   // Image picker target: a collection folder or a single sheet.
   // Prints in a collection (all its sheets), each with its fabric status.
-  const printsIn = (gid: string): Array<{ name: string; status: "in_stock" | "on_order" | "out" }> => {
-    const out = new Map<string, { name: string; status: "in_stock" | "on_order" | "out" }>();
+  // Units and fabric meters are summed across the sheets.
+  const printsIn = (gid: string): Array<{ name: string; status: "in_stock" | "on_order" | "out"; units: number; meters: number }> => {
+    const out = new Map<string, { name: string; status: "in_stock" | "on_order" | "out"; units: number; meters: number }>();
     for (const id of sheetIdsIn(gid)) {
       if (collections.find((c) => c.id === id)?.hidden) continue;
-      for (const p of collectionPrints[id] ?? []) if (!out.has(p.name.toLowerCase())) out.set(p.name.toLowerCase(), p);
+      for (const p of collectionPrints[id] ?? []) {
+        const k = p.name.toLowerCase();
+        const cur = out.get(k);
+        if (cur) { cur.units += p.units ?? 0; cur.meters += p.meters ?? 0; }
+        else out.set(k, { name: p.name, status: p.status, units: p.units ?? 0, meters: p.meters ?? 0 });
+      }
     }
     return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
   };
@@ -22911,9 +22930,17 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                   return (
                     <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                       {prints.map((p) => (
-                        <div key={p.name} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11.5, lineHeight: 1.3 }}>
-                          <span style={{ color: "#111827", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.name}>{p.name}</span>
-                          <span style={{ flexShrink: 0, background: meta[p.status].bg, color: meta[p.status].fg, borderRadius: 999, padding: "0 6px", fontSize: 10, fontWeight: 800 }}>{meta[p.status].label}</span>
+                        <div key={p.name} style={{ fontSize: 11.5, lineHeight: 1.3 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span style={{ color: "#111827", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.name}>{p.name}</span>
+                            <span style={{ flexShrink: 0, background: meta[p.status].bg, color: meta[p.status].fg, borderRadius: 999, padding: "0 6px", fontSize: 10, fontWeight: 800 }}>{meta[p.status].label}</span>
+                          </div>
+                          {/* Garments ordered in this print and the fabric they need. */}
+                          <div style={{ color: p.units > 0 ? "#4b5563" : "#9ca3af", fontSize: 10.5 }}>
+                            {p.units > 0
+                              ? `${Math.round(p.units).toLocaleString()} pcs ordered${p.meters > 0 ? ` · ${Math.round(p.meters).toLocaleString()} m fabric` : ""}`
+                              : "No garments ordered yet"}
+                          </div>
                         </div>
                       ))}
                     </div>
