@@ -8,6 +8,7 @@ import { getPreorderSellingPlanRegistryEntries } from "./preorder-selling-plan-r
 import { getPreorderLocationSettings, locationForMarket } from "./preorder-locations.server";
 import { marketFromDestination, type PreorderMarket } from "./preorder-rules.server";
 import { preorderExpectedLabel } from "./preorder-selling-plan";
+import { sendPreorderPlacedEvent } from "./preorder-klaviyo.server";
 
 // One pre-order line as the Klaviyo "Pre-order Placed" email needs it: the
 // product name, the size, and the batch's expected dispatch date (label text).
@@ -229,6 +230,19 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
         await addOrderTags(shop, token, orderIdNumeric, ["pre-order", ...batchTags, ...(wholeOrderHeld ? ["pre-order-hold"] : [])]);
       } catch (error) {
         errors.push({ order: cs[0].order, error: `tag/hold: ${error instanceof Error ? error.message : String(error)}` });
+      }
+      // Tell the customer. Orders caught here (not at checkout) never got the
+      // Klaviyo "Pre-order Placed" email before, so they were held silently.
+      // Idempotent per order (Klaviyo unique_id), so a re-run can't double-send.
+      const email = cs.find((c) => c.email)?.email;
+      if (email) {
+        const captured = cs.filter((c) => capturedLineIds.includes(c.lineId));
+        const items = captured.map((c) => {
+          const ms = dispatchMsForBatch(c.batchId);
+          return { title: c.title, size: c.size, dispatch: ms != null ? preorderExpectedLabel(new Date(ms)) : null, image: null };
+        });
+        await sendPreorderPlacedEvent({ shop, orderId: orderIdNumeric, orderName: cs[0].order, email, customerName: null, market: cs[0].market, items })
+          .catch((e) => console.warn("[preorder missed capture] Klaviyo pre-order email skipped:", e instanceof Error ? e.message : e));
       }
     }
   }
