@@ -34609,6 +34609,65 @@ function PackingListDetail({
     URL.revokeObjectURL(url);
   };
 
+  // WS lists: a compact Export packing list for the warehouse — base SKU only,
+  // no price/value/weight, every line carrying its box number. The box is
+  // filled down BEFORE sorting, or alphabetising would strand lines from
+  // their box. Alphabetical sorts by name; numerical keeps box order.
+  const wsBaseSku = (sku: string | null | undefined) => {
+    const first = (sku ?? "").split(/[\s,]+/).find(Boolean) ?? "";
+    return first.replace(/(?<=\d)(XXXL|XXL|XL|XS|SLXL|LXL|SM|ML|S|M|L)$/i, "");
+  };
+  const exportWsList = (order: "alphabetical" | "numerical") => {
+    // A line with no SKU borrows one from another line of the same product.
+    const wsSourceLines: { id: number; productTitle: string; sku: string | null; qtys: unknown }[] = packingList.lines;
+    const skuByName = new Map<string, string>();
+    for (const line of wsSourceLines) {
+      const base = wsBaseSku(line.sku);
+      const key = line.productTitle.trim().toLowerCase();
+      if (base && !skuByName.has(key)) skuByName.set(key, base);
+    }
+    const boxNum = (box: string) => {
+      const n = parseFloat(box);
+      return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+    };
+    const lines = wsSourceLines.map((line, index) => ({
+      line,
+      index,
+      box: packingInheritedBoxById.get(line.id) ?? "",
+      sku: wsBaseSku(line.sku) || skuByName.get(line.productTitle.trim().toLowerCase()) || "",
+    }));
+    if (order === "alphabetical") {
+      lines.sort(
+        (a, b) =>
+          a.line.productTitle.trim().localeCompare(b.line.productTitle.trim(), undefined, { sensitivity: "base" }) ||
+          boxNum(a.box) - boxNum(b.box) ||
+          a.index - b.index,
+      );
+    }
+    const headers = ["Box", "Name", "SKU", ...packingSizes, "Total"];
+    const rows = lines.map(({ line, box, sku }) => {
+      const qtys = normalizeQtys(line.qtys);
+      const total = packingTotal(qtys);
+      return [box, line.productTitle, sku, ...packingSizes.map((size) => qtys[size] || ""), total || ""];
+    });
+    const totalQty = wsSourceLines.reduce((acc, line) => acc + packingTotal(normalizeQtys(line.qtys)), 0);
+    const totalsRow = ["TOTAL", "", "", ...packingSizes.map(() => ""), totalQty || ""];
+    const csv = [headers, ...rows, totalsRow].map((row) => (row as (string | number)[]).map(csvCell).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const fileName = `${packingList.invoiceNumber || packingList.title || `packing-list-${packingList.id}`}`
+      .replace(/[^a-z0-9-]+/gi, "-")
+      .replace(/^-+|-+$/g, "")
+      .toLowerCase() || `packing-list-${packingList.id}`;
+    link.href = url;
+    link.download = `${fileName}-ws-${order}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
   useEffect(() => {
     setPackingColumnWidths(savedPackingColumnWidths);
   }, [savedPackingColumnWidths]);
@@ -34654,6 +34713,8 @@ function PackingListDetail({
           <button type="button" style={s.secondaryButton} onClick={exportPackingList}>Export packing list</button>
           <a href={`/portal/packing/${packingList.id}/stickers`} target="_blank" rel="noopener noreferrer" style={s.secondaryButton}>Download box stickers (PDF)</a>
           <a href={`/portal/packing/${packingList.id}/shipping-labels`} target="_blank" rel="noopener noreferrer" style={s.secondaryButton}>Download shipping labels (PDF)</a>
+          <button type="button" style={s.secondaryButton} onClick={() => exportWsList("alphabetical")}>WS ALPHABETICAL LIST</button>
+          <button type="button" style={s.secondaryButton} onClick={() => exportWsList("numerical")}>WS NUMERICAL LIST</button>
           <label style={s.packingToolbarLabel}>
             <span>Invoice number</span>
             <input
