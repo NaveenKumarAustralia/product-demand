@@ -749,7 +749,7 @@ Principles from the owner (Koku):
 - What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 3-day, 7-day, 30-day and 90-day sales rates (a 3-day jump is an early warning), and how many pieces are waiting.
 - Cutting: an item with fabricMissing can't be cut (no fabric in stock) — put it at the bottom.
 - Sale items are low priority. New-collection items follow their ETA unless something is urgent.
-- etdLeaveFactoryBy is the date the order must leave the factory; making it takes about a month, so when that date is ~35 days away or less, put it at the top (earliest first) and say so in the reason.
+- etdLeaveFactoryBy is the date the order must leave the factory; making it takes about a month, so when that date is 30 days away or less, put it at the top (earliest first) and say so in the reason.
 - kokuPin "top" must stay at the top; "later" must stay at the bottom.
 - Learn from Koku's past reasons when he moved items by hand:
 ${reasons.slice(-30).map((r) => `  - ${r.move === "top" ? "Moved UP" : "Moved DOWN"} "${r.title}": ${r.reason}`).join("\n") || "  (none yet)"}
@@ -807,11 +807,11 @@ function factoryCuttingInProgressFirst<T extends { key: string }>(list: T[], inP
   return [...list.filter(inProgress), ...list.filter((x) => !inProgress(x))];
 }
 // ETD (Koku, 10 Dec 2026): an order takes about a month to make, so once its
-// ETD (date it must leave the factory) is within a month + a few days' buffer,
+// ETD (date it must leave the factory) is 30 days away or less (Koku: 30, no buffer),
 // it comes to the top of every FO stage, earliest ETD first. Koku's ⬆ pins stay
 // above it; ⬇ pins and (cutting only) orders with no fabric are left alone.
 const FACTORY_MAKE_DAYS = 30;
-const FACTORY_ETD_BUFFER_DAYS = 5;
+const FACTORY_ETD_BUFFER_DAYS = 0;
 function factoryEtdDue(departure: string | null | undefined, now = Date.now()): boolean {
   if (!departure) return false;
   const t = Date.parse(departure);
@@ -888,7 +888,7 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
   const ai = await factoryAiOrder(stages, Array.isArray(reasonsRaw) ? reasonsRaw : []);
   // Cutting: no fabric in stock → can't be cut today, so bottom (Koku's ⬆ pin still wins).
   stages.cutting = [...stages.cutting.filter((x) => !x.noFabric || x.override === "top"), ...stages.cutting.filter((x) => x.noFabric && x.override !== "top")];
-  // ETD coming up (a month to make + buffer) → top of every stage, earliest first.
+  // ETD 30 days away or less → top of every stage, earliest first.
   for (const st of FACTORY_STAGES) {
     stages[st] = factoryEtdFirst(stages[st], (x) => x.departure, (x) => x.override === "top", (x) => x.override === "later" || (st === "cutting" && !!x.noFabric));
   }
@@ -8696,7 +8696,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
   if (intent === "update_departure") {
     // Est. Departure: the date this order should leave the factory (Koku,
-    // 10 Dec 2026). The FO lists bring it to the top a month (+ buffer) before.
+    // 10 Dec 2026). The FO lists bring it to the top 30 days before.
     const raw = String(form.get("value") ?? "");
     const parsedDate = raw ? parsePortalDate(raw) : null;
     if (raw && !parsedDate) return null;
@@ -38039,7 +38039,7 @@ function EtaCell({ orderId, value }: { orderId: number; value: string }) {
 }
 
 // Est. Departure: the date the order should leave the factory. Same text
-// input as ETA; the FO lists move the order up ~35 days before this date.
+// input as ETA; the FO lists move the order up 30 days before this date.
 function DepartureCell({ orderId, value }: { orderId: number; value: string }) {
   const fetcher = useFetcher();
   return (

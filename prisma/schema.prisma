@@ -43,7 +43,7 @@ model SupplierOrder {
   productImageUrl String?
   eta             DateTime?
   // Date the order should leave the factory (Koku types it on the restock page).
-  // The FO lists bring the order to the top ~35 days before it (a month to make + buffer).
+  // The FO lists bring the order to the top 30 days before it (a month to make).
   departureDate   DateTime?
   destination     String?
   packingListId   Int?
