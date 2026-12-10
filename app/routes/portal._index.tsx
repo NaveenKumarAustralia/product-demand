@@ -19016,7 +19016,7 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
     if (i.kind === "task") post({ intent: "collection_task_toggle", scopeType: i.task.scopeType, scopeId: i.task.scopeId, taskId: i.task.id, done: "1" });
     else post({ intent: "mark_message_read", messageId: String(i.msg.id) });
   };
-  // Where a reply goes: a task's thread, or a collection's notes. Others reply where they live (Open).
+  // Where a reply goes: a task's thread, a collection's notes, or the note's own thread.
   const replyTarget = (i: (typeof items)[number]): Record<string, string> | null => {
     if (i.kind === "task") return { intent: "collection_task_comment_add", scopeType: i.task.scopeType, scopeId: i.task.scopeId, scopeName: i.task.scopeName ?? "", taskId: i.task.id };
     const m = i.msg;
@@ -19026,7 +19026,10 @@ function TaggedPopup({ messages, tasks, currentUserName }: { messages: PortalMes
     }
     if (m.entityType === "collection_group") return { intent: "collection_hub_note_add", scopeType: "group", scopeId: String(m.entityKey ?? ""), scopeName: m.productTitle ?? "" };
     if (m.entityType === "collection_sheet") return { intent: "collection_hub_note_add", scopeType: "collection", scopeId: String(m.orderId), scopeName: m.productTitle ?? "" };
-    return null;
+    // Every other note thread (samples, fabric, orders, sheet cells…): reply in
+    // that thread, which pings its author, everyone in it and anyone @tagged.
+    const parentId = (m as M & { parentMessageId?: number | null }).parentMessageId ?? m.id;
+    return { intent: "create_thread_reply", parentMessageId: String(parentId) };
   };
   const sendReply = (i: (typeof items)[number]) => {
     const t = replyTarget(i); const body = replyText.trim();
