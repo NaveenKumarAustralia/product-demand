@@ -18512,7 +18512,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
   const done = list.filter((t) => t.done);
   const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "1px 8px", fontSize: 11.5, cursor: "pointer", whiteSpace: "nowrap" };
   const line = (t: ChecklistTask) => (
-    <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "5px 0", position: "relative" }}>
+    <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", position: "relative", borderBottom: "1px solid #efe4c8" }}>
       <button type="button" onClick={() => toggle(t)} aria-label={t.done ? "Mark not done" : "Tick off"}
         style={{ width: 18, height: 18, borderRadius: 999, border: t.done ? "none" : "1.6px solid #c9a227", background: t.done ? "#e0a82e" : "transparent", color: "#fff", fontSize: 12, lineHeight: "18px", cursor: "pointer", flexShrink: 0, marginTop: 2, padding: 0 }}>{t.done ? "✓" : ""}</button>
       <div style={{ flex: 1, minWidth: 0 }}>
@@ -18565,7 +18565,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
   if (typeof document === "undefined") return null;
   return createPortal(
     <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
           <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>{groupName}</h2>
           <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>
@@ -18573,7 +18573,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
         <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Type a note and press Enter · @name to assign · ▾ to reply · tick the circle when it's done</div>
         {tasks === null && <div style={{ color: "#a8a29e", fontSize: 14 }}>Loading…</div>}
         {open.map(line)}
-        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
           <span style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px dashed #e7d8a8", flexShrink: 0 }} />
           <input value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="New note…"
             style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
@@ -18584,7 +18584,9 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
             {done.map(line)}
           </div>
         )}
-        <div style={{ marginTop: 16, textAlign: "right" }}>
+        {/* Empty ruled lines for the rest of the page, like the Notes app. */}
+        <div style={{ flex: 1, minHeight: 120, backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 37px, #efe4c8 37px, #efe4c8 38px)" }} />
+        <div style={{ marginTop: 10, textAlign: "right" }}>
           <button type="button" onClick={onOpenHub} style={{ background: "transparent", border: "none", color: "#78716c", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}>Comments &amp; attachments</button>
         </div>
       </div>
