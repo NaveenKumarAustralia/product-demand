@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { groupCoverDataUrl } from "../collection-covers.server";
 
 // Serves a single thumbnail (or first image) as a real binary image response
 // with long-lived cache headers. Cards reference this via <img src=...> so the
@@ -10,6 +11,15 @@ import prisma from "../db.server";
 // thumbnail invalidates the cache.
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const entity = params.entity;
+  // Collection folder (group) cover picked via "Pick image for cover". Group
+  // ids are strings, so this is handled before the numeric-id check below.
+  if (entity === "group") {
+    const dataUrl = params.id ? await groupCoverDataUrl(String(params.id)).catch(() => null) : null;
+    const m = dataUrl?.match(/^data:([^;]+);base64,(.+)$/);
+    if (!m) return new Response("No image", { status: 404 });
+    const bin = Buffer.from(m[2], "base64");
+    return new Response(bin, { status: 200, headers: { "Content-Type": m[1], "Cache-Control": "private, max-age=31536000, immutable", "Content-Length": String(bin.byteLength) } });
+  }
   const id = Number(params.id);
   if (!id || (entity !== "vision" && entity !== "visionV2" && entity !== "sample" && entity !== "collection" && entity !== "photoshoot")) {
     return new Response("Not found", { status: 404 });

@@ -29,6 +29,7 @@ import { deactivatePreorderForDeletedBatch, reconcilePreorderForProduct } from "
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions } from "../variant-group";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
+import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage } from "../collection-covers.server";
 
 // Collection shipment + restock-status maps, keyed by NUMERIC product id.
 // Drives the collection Status chip (top = restock supplier status, bottom =
@@ -1040,6 +1041,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     COLLECTION_RELEASE_DATE_KEY,
     COLLECTION_FABRIC_LINK_KEY,
     COLLECTION_GROUPS_KEY,
+    AUTO_COVERS_KEY,
+    GROUP_COVER_INDEX_KEY,
     COLLECTION_TILE_ORDER_KEY,
     INR_AUD_CACHE_KEY,
   ];
@@ -2300,6 +2303,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // visible top-level group whose name holds a year becomes a menu item that
   // opens straight inside that group. Needed on every page, so it's loaded
   // here regardless of isCollectionsPage. Read-only — groups are not changed.
+  // Automatic model-photo covers: sheets auto-covered (preferred as a
+  // collection's cover) and picked collection-folder covers (cache-bust stamps).
+  const collectionAutoCoverIds = isCollectionsPage ? normalizeAutoCoverIds(wrap(AUTO_COVERS_KEY)?.value) : [];
+  const collectionGroupCoverIndex = isCollectionsPage ? normalizeGroupCoverIndex(wrap(GROUP_COVER_INDEX_KEY)?.value) : {};
+  // Fill covers for coverless sheets that now have model photos (throttled,
+  // runs in the background so the page isn't held up).
+  if (page === "collections") void backfillAutoCovers().catch((e) => console.warn("[covers] backfill failed:", e));
   const collectionNavGroups = normalizeCollectionGroups(wrap(COLLECTION_GROUPS_KEY)?.value)
     .map((g) => ({ id: g.id, name: g.name, ...(g.parentId ? { parentId: g.parentId } : {}), ...(g.hidden ? { hidden: true } : {}) }));
   // Unified drag order for the Collections tile grid (groups + collections).
@@ -2482,6 +2492,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     globalSearch,
     collectionGroups,
     collectionNavGroups,
+    collectionAutoCoverIds,
+    collectionGroupCoverIndex,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -6483,6 +6495,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     });
     return null;
   }
+  // "Pick image for cover" on a collection folder: model photos from its sheets.
+  if (intent === "get_collection_cover_candidates") {
+    let ids: number[] = [];
+    try { ids = (JSON.parse(String(form.get("collectionIds") ?? "[]")) as unknown[]).map(Number).filter((n) => Number.isInteger(n)); } catch { ids = []; }
+    const images = await coverCandidates(ids.slice(0, 200));
+    return jsonResponse({ ok: true, images });
+  }
+  if (intent === "set_collection_group_cover_image") {
+    const groupId = String(form.get("groupId") ?? "").trim();
+    const src = String(form.get("src") ?? "").trim();
+    if (!groupId) return jsonResponse({ ok: false, error: "missing group" });
+    try {
+      const at = await setGroupCoverImage(groupId, src || null);
+      return jsonResponse({ ok: true, at });
+    } catch (e) {
+      return jsonResponse({ ok: false, error: e instanceof Error ? e.message : "failed" });
+    }
+  }
   if (intent === "set_collection_groups") {
     // Save the whole collection-groups list (create / rename / add-remove members
     // / ungroup). The client sends the full normalized list.
@@ -6718,6 +6748,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         const mergedInOtherEdits = concurrent && collRowsDiffer(finalRows, incoming);
         return { finalRows, previousByKey: collRowsByKey(storedRows), merged: mergedInOtherEdits };
       });
+      // A model photo just landed on a coverless sheet → make it the cover.
+      void ensureAutoCover(id, merged.finalRows).catch((e) => console.warn("[covers] auto cover failed:", e));
       // Mention sync: diff each row's notes fields and notify only on a genuine
       // change. Plus the two-way JJ (SKU/Barcode) and status→order sync.
       try {
@@ -15921,6 +15953,8 @@ export default function PortalDashboard() {
     globalSearch,
     collectionGroups,
     collectionNavGroups,
+    collectionAutoCoverIds,
+    collectionGroupCoverIndex,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -16705,13 +16739,13 @@ export default function PortalDashboard() {
                 if (cid) { const c = collections.find((x: { id: number; name: string }) => x.id === Number(cid)); if (c) return c.name; }
                 const gid = searchParams.get("groupId");
                 if (gid) {
-                  const name = liveGroupNames[gid] ?? collectionGroups.find((g: CollectionGroup) => g.id === gid)?.name ?? "Group";
+                  const name = liveGroupNames[gid] ?? collectionGroups.find((g: CollectionGroup) => g.id === gid)?.name ?? "Collection";
                   const triggerRename = () => window.dispatchEvent(new CustomEvent("portal:rename-group", { detail: { id: gid } }));
                   return (
                     <span
                       role="button"
                       tabIndex={0}
-                      title="Click to rename this group"
+                      title="Click to rename this collection"
                       onClick={triggerRename}
                       onKeyDown={(e) => { if (e.key === "Enter") triggerRename(); }}
                       style={{ cursor: "pointer", borderBottom: "2px dashed rgba(255,255,255,0.45)" }}
@@ -16769,7 +16803,7 @@ export default function PortalDashboard() {
               const gid = searchParams.get("groupId");
               const grp = gid ? collectionGroups.find((g: CollectionGroup) => g.id === gid) : null;
               const n = grp ? grp.collectionIds.length : collections.length;
-              return <span style={{ fontSize: 14, fontWeight: 600, color: "#ffffff" }}>{n.toLocaleString()} sheet{n === 1 ? "" : "s"}</span>;
+              return <span style={{ fontSize: 14, fontWeight: 600, color: "#ffffff" }}>{n.toLocaleString()} print sheet{n === 1 ? "" : "s"}</span>;
             })()}
             {isRestockPage && (() => {
               const filtersActive = Boolean(selectedProductGroup) || Boolean(selectedStatus) || Boolean(selectedStatusEx) || Boolean(selectedPriority) || Boolean(selectedPriorityEx) || Boolean(selectedDestination) || Boolean(selectedDestinationEx) || Boolean(searchTitle);
@@ -17178,6 +17212,8 @@ export default function PortalDashboard() {
                 shipmentByProductId={collectionShipmentByProductId}
                 shipmentDetailByProductId={collectionShipmentDetailByProductId}
                 restockStatusByProductId={collectionRestockStatusByProductId}
+                collectionAutoCoverIds={collectionAutoCoverIds}
+                collectionGroupCoverIndex={collectionGroupCoverIndex}
                 collectionGroups={collectionGroups}
                 collectionTileOrder={collectionTileOrder}
                 taskCounts={collectionTaskCounts}
@@ -18436,7 +18472,7 @@ function CollectionHubDrawer({ users, currentUser }: { users: PortalUser[]; curr
         <div style={{ padding: "13px 16px 0", borderBottom: `1px solid ${C.line}` }}>
           <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 10.5, letterSpacing: "0.09em", textTransform: "uppercase", color: C.tealDk, fontWeight: 700 }}>{scopeType === "group" ? "Group" : "Sheet"}</div>
+              <div style={{ fontSize: 10.5, letterSpacing: "0.09em", textTransform: "uppercase", color: C.tealDk, fontWeight: 700 }}>{scopeType === "group" ? "Collection" : "Print sheet"}</div>
               <div style={{ fontWeight: 700, fontSize: 16, color: C.ink, lineHeight: 1.2, marginTop: 2, overflowWrap: "anywhere" }}>{hubName || "Collection"}</div>
             </div>
             <button type="button" onClick={close} title="Close" style={{ background: "transparent", border: `1px solid ${C.line}`, width: 30, height: 30, borderRadius: 8, fontSize: 18, color: C.soft, cursor: "pointer", lineHeight: 1, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>×</button>
@@ -21933,7 +21969,7 @@ function ButtonSpinner({ size = 14, color = "currentColor" }: { size?: number; c
 // which shipments each size went in and how many. Drives the collection size-cell
 // annotation + the auto "Not / Partly / Fully in shipment" status.
 type CollectionShipDetailMap = Record<string, Record<string, { total: number; parts: Array<{ ship: string; qty: number }> }>>;
-function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
+function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], collectionAutoCoverIds = [], collectionGroupCoverIndex = {}, taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; collectionAutoCoverIds?: number[]; collectionGroupCoverIndex?: Record<string, number>; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
   const fetcher = useFetcher();
   // Kept: "Import one tab (Google Sheet)" (importFetcher) and "Upload tab
   // (creates collection)" (tabImportFetcher). The bulk-import / recompress /
@@ -22031,12 +22067,61 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     return g.collectionIds.length + childGroups(gid).reduce((n, c) => n + totalCollectionsIn(c.id), 0);
   };
   // A collection id in a group or any descendant with a thumbnail (for the cover).
-  const firstThumbIn = (gid: string): number | null => {
+  // Model-photo (auto) covers are preferred, so a collection's cover becomes a
+  // model photo as soon as any print sheet inside it has one.
+  const autoCoverSet = useMemo(() => new Set(collectionAutoCoverIds), [collectionAutoCoverIds]);
+  const firstThumbWhere = (gid: string, ok: (id: number) => boolean, seen = new Set<string>()): number | null => {
+    if (seen.has(gid)) return null; seen.add(gid);
     const g = groupById.get(gid); if (!g) return null;
-    const direct = g.collectionIds.find((id) => collections.some((c) => c.id === id && c.hasThumbnail));
+    const direct = g.collectionIds.find((id) => ok(id) && collections.some((c) => c.id === id && c.hasThumbnail));
     if (direct != null) return direct;
-    for (const child of childGroups(gid)) { const t = firstThumbIn(child.id); if (t != null) return t; }
+    for (const child of childGroups(gid)) { const t = firstThumbWhere(child.id, ok, seen); if (t != null) return t; }
     return null;
+  };
+  const firstThumbIn = (gid: string): number | null =>
+    firstThumbWhere(gid, (id) => autoCoverSet.has(id)) ?? firstThumbWhere(gid, () => true);
+  // Picked cover images for collection folders (Pick image for cover).
+  const [groupCoverAt, setGroupCoverAt] = useState<Record<string, number>>(collectionGroupCoverIndex);
+  useEffect(() => { setGroupCoverAt(collectionGroupCoverIndex); }, [collectionGroupCoverIndex]);
+  // Cover for a collection folder: picked image → hand-picked print sheet →
+  // first model-photo sheet inside → any sheet cover inside.
+  const groupCoverUrl = (g: CollectionGroup): string | null => {
+    const at = groupCoverAt[g.id];
+    if (at) return `/portal/thumbnail/group/${encodeURIComponent(g.id)}?v=${at}`;
+    const id = (g.coverCollectionId != null && collections.some((c) => c.id === g.coverCollectionId && c.hasThumbnail)) ? g.coverCollectionId : firstThumbIn(g.id);
+    const c = id != null ? collections.find((x) => x.id === id) : undefined;
+    return c ? `/portal/thumbnail/collection/${c.id}?v=${new Date(c.updatedAt).getTime()}` : null;
+  };
+  // Every print sheet inside a folder (and its sub-folders), for the image picker.
+  const sheetIdsIn = (gid: string, seen = new Set<string>()): number[] => {
+    if (seen.has(gid)) return []; seen.add(gid);
+    const g = groupById.get(gid); if (!g) return [];
+    return [...g.collectionIds, ...childGroups(gid).flatMap((c) => sheetIdsIn(c.id, seen))];
+  };
+  const [imagePickerGroupId, setImagePickerGroupId] = useState<string | null>(null);
+  const [pickerImages, setPickerImages] = useState<Array<{ collectionId: number; sheetName: string; src: string }> | null>(null);
+  const [pickerBusy, setPickerBusy] = useState<string | null>(null);
+  const [pickerError, setPickerError] = useState<string | null>(null);
+  const postCoverAction = async (body: Record<string, string>) => {
+    const r = await postPortalAction<{ ok: boolean; error?: string; at?: number | null; images?: Array<{ collectionId: number; sheetName: string; src: string }> }>(body);
+    return r.data ?? { ok: false, error: "Couldn't reach the portal" };
+  };
+  const openImagePicker = async (gid: string) => {
+    setImagePickerGroupId(gid); setPickerImages(null); setPickerError(null);
+    try {
+      const r = await postCoverAction({ intent: "get_collection_cover_candidates", collectionIds: JSON.stringify(sheetIdsIn(gid)) });
+      setPickerImages(r.images ?? []);
+      if (!r.ok) setPickerError(r.error ?? "Couldn't load images");
+    } catch { setPickerImages([]); setPickerError("Couldn't load images"); }
+  };
+  const pickGroupCoverImage = async (gid: string, src: string | null) => {
+    setPickerBusy(src ?? "clear"); setPickerError(null);
+    try {
+      const r = await postCoverAction({ intent: "set_collection_group_cover_image", groupId: gid, src: src ?? "" });
+      if (!r.ok) { setPickerError(r.error ?? "Couldn't set cover"); return; }
+      setGroupCoverAt((cur) => { const n = { ...cur }; if (r.at) n[gid] = r.at; else delete n[gid]; return n; });
+      setImagePickerGroupId(null);
+    } catch { setPickerError("Couldn't set cover"); } finally { setPickerBusy(null); }
   };
   // Progressive reveal of the (potentially long) tile list so the page paints
   // instantly and fills in batch-by-batch. The cap is based on the number of
@@ -22070,7 +22155,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   const groupSelected = () => {
     const ids = Array.from(selectedIds);
     if (selectedCount < 2) return;
-    const name = window.prompt("Name this group:", "")?.trim();
+    const name = window.prompt("Name this collection:", "")?.trim();
     if (!name) return;
     const newId = newGroupId();
     let next = groups.map((g) => ({ ...g, collectionIds: g.collectionIds.filter((id) => !selectedIds.has(id)) }));
@@ -22084,7 +22169,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   // Create a new EMPTY group inside the container being viewed (nested under the
   // open group, or at the top level) — a folder to fill with collections/subgroups.
   const createGroupHere = () => {
-    const name = window.prompt(groupIdParam ? "Name the new group (inside this group):" : "Name the new group:", "")?.trim();
+    const name = window.prompt(groupIdParam ? "Name the new collection (inside this one):" : "Name the new collection:", "")?.trim();
     if (!name) return;
     saveGroups([...groups, { id: newGroupId(), name, collectionIds: [], ...(groupIdParam ? { parentId: groupIdParam } : {}) }]);
   };
@@ -22131,7 +22216,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
     saveGroups(next);
     openGroupNav(parent);
   };
-  const renameGroup = (groupId: string) => { const g = groups.find((x) => x.id === groupId); if (!g) return; const name = window.prompt("Rename group:", g.name)?.trim(); if (!name) return; saveGroups(groups.map((x) => x.id === groupId ? { ...x, name } : x)); };
+  const renameGroup = (groupId: string) => { const g = groups.find((x) => x.id === groupId); if (!g) return; const name = window.prompt("Rename collection:", g.name)?.trim(); if (!name) return; saveGroups(groups.map((x) => x.id === groupId ? { ...x, name } : x)); };
   // The page-title header (parent component) triggers a group rename by
   // dispatching this event, so the rename runs HERE with the live groups state.
   const renameGroupRef = useRef(renameGroup);
@@ -22176,6 +22261,8 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   const setGroupCover = (groupId: string, collectionId: number | null) => {
     saveGroups(groups.map((g) => g.id === groupId ? { ...g, coverCollectionId: collectionId ?? undefined } : g));
     setCoverPickerGroupId(null);
+    // A print-sheet choice replaces any picked image.
+    if (groupCoverAt[groupId]) void pickGroupCoverImage(groupId, null);
   };
   // The group folder currently open (if any) — drives the toolbar (its nav +
   // title + rename/ungroup + count all live in the bar instead of a separate row).
@@ -22386,14 +22473,14 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               {/* ← Back (up one level) + Collections (home) + path breadcrumb. */}
               <button type="button" onClick={() => { clearSelection(); openGroupNav(resolveParentId(openGroup)); }} style={{ background: "#f3f4f6", border: "1px solid #e5e7eb", borderRadius: 6, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", color: "#374151" }} title="Back one level">← Back</button>
               {resolveParentId(openGroup) !== null && (
-                <button type="button" onClick={() => { clearSelection(); openGroupNav(null); }} style={{ background: "#f3f4f6", border: "1px solid #e5e7eb", borderRadius: 6, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", color: "#374151" }} title="Back to Collections home">Collections</button>
+                <button type="button" onClick={() => { clearSelection(); openGroupNav(null); }} style={{ background: "#f3f4f6", border: "1px solid #e5e7eb", borderRadius: 6, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", color: "#374151" }} title="Back to all collections">Collections</button>
               )}
               {/* No group-name breadcrumb in the bar — ← Back goes up one level,
                   Collections goes home, and the group's name is the page title. */}
               <select
                 value=""
                 onChange={(e) => { const v = e.target.value; if (v === "__top") moveGroupToParent(openGroup.id, null); else if (v) moveGroupToParent(openGroup.id, v); }}
-                title="Move this group into another group (or to the top level)"
+                title="Move this collection into another one (or to the top level)"
                 style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 6, padding: "6px 8px", fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#374151" }}
               >
                 <option value="">Move to…</option>
@@ -22411,10 +22498,10 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         </div>
         <div style={s.productInfoActions}>
           {!showHidden && (
-            <button type="button" onClick={createGroupHere} style={{ padding: "8px 16px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "1px solid #0f766e", background: "#fff", color: "#0f766e", cursor: "pointer" }} title={openGroup ? "Create a new group inside this group" : "Create an empty group tile to fill with sheets and sub-groups"}>＋ New group</button>
+            <button type="button" onClick={createGroupHere} style={{ padding: "8px 16px", fontSize: 13, fontWeight: 700, borderRadius: 8, border: "1px solid #0f766e", background: "#fff", color: "#0f766e", cursor: "pointer" }} title={openGroup ? "Create a new collection inside this one" : "Create an empty collection to fill with print sheets"}>＋ New collection</button>
           )}
-          <button type="button" style={s.primaryActionButton} onClick={() => { setAddName(""); setAddOpen(true); }} title={openGroup ? "Add a collection sheet to this group" : "Add a collection sheet"}>
-            Add collection sheet
+          <button type="button" style={s.primaryActionButton} onClick={() => { setAddName(""); setAddOpen(true); }} title={openGroup ? "Add a print sheet to this collection" : "Add a print sheet"}>
+            Add print sheet
           </button>
         </div>
       </div>
@@ -22560,21 +22647,21 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         const selectionBar = selectedCount > 0 ? (
           <div style={{ margin: "0 14px 14px", padding: "11px 16px", background: "#fff", color: "#241a15", borderTop: "3px solid #c0562f", borderRadius: "0 0 12px 12px", boxShadow: "0 14px 26px rgba(60,30,15,0.16)", display: "flex", alignItems: "center", gap: 12, fontSize: 15, fontWeight: 700, flexWrap: "wrap" }}>
             <span style={{ fontWeight: 800 }}>{selectedCount} selected</span>
-            <button type="button" onClick={groupSelected} disabled={selectedCount < 2} style={{ ...selBtn, background: "#c0562f", color: "#fff", borderColor: "#c0562f", cursor: selectedCount < 2 ? "default" : "pointer", opacity: selectedCount < 2 ? 0.5 : 1 }} title="Put the selected sheets and groups inside one new group"><span style={{ fontSize: 16 }}>📁</span> Combine into group</button>
-            <button type="button" onClick={combineIntoCollection} disabled={!canSheet} style={{ ...selBtn, background: "#f6e3da", color: "#8f3a1c", borderColor: "#e4b5a1", cursor: canSheet ? "pointer" : "default", opacity: canSheet ? 1 : 0.5 }} title={onlySheets ? "Merge all rows into one sheet and delete the rest" : "Only sheets can be merged into one sheet"}><span style={{ fontSize: 16 }}>📄</span> Combine into one sheet</button>
+            <button type="button" onClick={groupSelected} disabled={selectedCount < 2} style={{ ...selBtn, background: "#c0562f", color: "#fff", borderColor: "#c0562f", cursor: selectedCount < 2 ? "default" : "pointer", opacity: selectedCount < 2 ? 0.5 : 1 }} title="Put the selected print sheets and collections inside one new collection"><span style={{ fontSize: 16 }}>📁</span> Combine into collection</button>
+            <button type="button" onClick={combineIntoCollection} disabled={!canSheet} style={{ ...selBtn, background: "#f6e3da", color: "#8f3a1c", borderColor: "#e4b5a1", cursor: canSheet ? "pointer" : "default", opacity: canSheet ? 1 : 0.5 }} title={onlySheets ? "Merge all rows into one print sheet and delete the rest" : "Only print sheets can be merged into one print sheet"}><span style={{ fontSize: 16 }}>📄</span> Combine into one print sheet</button>
             {groups.length > 0 && (
               <select
                 value=""
                 onChange={(e) => { if (e.target.value) addSelectedToGroup(e.target.value); }}
-                title="Move the selected sheets and groups into a group (nested groups are indented)"
+                title="Move the selected print sheets and collections into a collection (nested ones are indented)"
                 style={{ appearance: "none", WebkitAppearance: "none", MozAppearance: "none", background: "#fff url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238f3a1c' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E\") no-repeat right 11px center", backgroundSize: "20px", color: "#8f3a1c", border: "1px solid #e4b5a1", borderRadius: 9, padding: "9px 40px 9px 15px", fontWeight: 700, fontSize: 15, cursor: "pointer" }}
               >
-                <option value="">Move to group</option>
+                <option value="">Move to collection</option>
                 {groups.filter((g) => !selectedGroupIds.has(g.id) && !g.hidden).map((g) => <option key={g.id} value={g.id}>{"— ".repeat(Math.max(0, groupAncestors(g.id).length - 1))}{g.name}</option>)}
               </select>
             )}
             {openGroup && (
-              <button type="button" onClick={removeSelectedFromGroup} style={{ ...selBtn, background: "#fff", color: "#b3341f", borderColor: "#e6c0b8", cursor: "pointer" }}>Remove from group</button>
+              <button type="button" onClick={removeSelectedFromGroup} style={{ ...selBtn, background: "#fff", color: "#b3341f", borderColor: "#e6c0b8", cursor: "pointer" }}>Remove from collection</button>
             )}
             <button type="button" onClick={clearSelection} style={{ ...selBtn, background: "transparent", color: "#7a6f68", cursor: "pointer" }}>Cancel</button>
           </div>
@@ -22588,22 +22675,21 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
           const hiddenGroups = showHidden && !searchQ ? groups.filter((g) => g.hidden) : [];
           const hiddenGroupTile = (g: CollectionGroup) => {
             const colCount = totalCollectionsIn(g.id);
-            const coverId = (g.coverCollectionId != null && collections.some((c) => c.id === g.coverCollectionId && c.hasThumbnail)) ? g.coverCollectionId : firstThumbIn(g.id);
-            const cover = coverId != null ? collections.find((c) => c.id === coverId) : undefined;
+            const cover = groupCoverUrl(g);
             return (
               <div key={`g:${g.id}`} style={{ ...s.productStyleCard, position: "relative" }}>
                 <div style={{ ...s.productStyleImageWrap, aspectRatio: "1.3 / 1.8", position: "relative", background: "#0f766e" }}>
                   {cover ? (
-                    <img src={`/portal/thumbnail/collection/${cover.id}?v=${new Date(cover.updatedAt).getTime()}`} alt={g.name} draggable={false} style={{ ...s.productStyleImage, filter: "brightness(0.55)" }} loading="lazy" decoding="async" />
+                    <img src={cover} alt={g.name} draggable={false} style={{ ...s.productStyleImage, filter: "brightness(0.55)" }} loading="lazy" decoding="async" />
                   ) : (
-                    <div style={s.productStyleImageEmpty}>Group</div>
+                    <div style={s.productStyleImageEmpty}>Collection</div>
                   )}
                   <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", zIndex: 2 }}>
-                    <button type="button" onClick={() => unhideGroup(g.id)} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "#fff", color: "#111827", border: "none", borderRadius: 7, padding: "7px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", boxShadow: "0 2px 8px rgba(0,0,0,0.3)" }} title="Unhide this group">↩ Unhide group</button>
+                    <button type="button" onClick={() => unhideGroup(g.id)} style={{ display: "inline-flex", alignItems: "center", gap: 5, background: "#fff", color: "#111827", border: "none", borderRadius: 7, padding: "7px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", boxShadow: "0 2px 8px rgba(0,0,0,0.3)" }} title="Unhide this collection">↩ Unhide collection</button>
                   </div>
                   <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "5px 10px", background: "linear-gradient(to top, rgba(15,118,110,0.92), rgba(15,118,110,0.45))", color: "#fff", fontSize: 11, fontWeight: 800, letterSpacing: 0.4, pointerEvents: "none", zIndex: 1 }}>
-                    <span style={{ textTransform: "uppercase", opacity: 0.92 }}>Group</span>
-                    <span>{colCount} sheet{colCount !== 1 ? "s" : ""}</span>
+                    <span style={{ textTransform: "uppercase", opacity: 0.92 }}>Collection</span>
+                    <span>{colCount} print sheet{colCount !== 1 ? "s" : ""}</span>
                   </div>
                 </div>
                 <div style={{ padding: "8px 4px 2px" }}>
@@ -22645,8 +22731,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         const groupTile = (g: CollectionGroup) => {
           const childCount = childGroups(g.id).length;
           const colCount = totalCollectionsIn(g.id);
-          const coverId = (g.coverCollectionId != null && collections.some((c) => c.id === g.coverCollectionId && c.hasThumbnail)) ? g.coverCollectionId : firstThumbIn(g.id);
-          const cover = coverId != null ? collections.find((c) => c.id === coverId) : undefined;
+          const cover = groupCoverUrl(g);
           const token = `g:${g.id}`;
           const over = dragOverToken === token && dragToken !== token;
           const selected = selectedGroupIds.has(g.id);
@@ -22672,7 +22757,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                 <button
                   type="button"
                   onClick={(e) => { e.stopPropagation(); toggleSelectGroup(g.id); }}
-                  title={selected ? "Deselect group" : "Select this group"}
+                  title={selected ? "Deselect collection" : "Select this collection"}
                   style={{ position: "absolute", top: 8, left: 44, zIndex: 5, width: 24, height: 24, borderRadius: 6, border: "1px solid rgba(0,0,0,0.15)", background: selected ? "#0d9488" : "rgba(255,255,255,0.92)", color: "#fff", display: "grid", placeItems: "center", cursor: "pointer", fontWeight: 900, fontSize: 15, boxShadow: "0 1px 4px rgba(0,0,0,0.2)" }}
                 >{selected ? "✓" : ""}</button>
                 {/* Preview what's inside */}
@@ -22693,20 +22778,21 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                       )}
                     </button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setPreviewGroupId(g.id); }} style={menuItemBtn}>👁 Preview inside</button>
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setCoverPickerGroupId(g.id); }} style={menuItemBtn}>🖼 Change cover</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); void openImagePicker(g.id); }} style={menuItemBtn}>🖼 Pick image for cover</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setCoverPickerGroupId(g.id); }} style={menuItemBtn}>📄 Use a print sheet's cover</button>
                     <div style={{ height: 1, background: "#eef0f2", margin: "4px 2px" }} />
-                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setConfirmGroupId(g.id); }} style={{ ...menuItemBtn, color: "#b91c1c" }}>🙈 Hide group…</button>
+                    <button type="button" onClick={(e) => { e.stopPropagation(); setMenuGroupId(null); setConfirmGroupId(g.id); }} style={{ ...menuItemBtn, color: "#b91c1c" }}>🙈 Hide collection…</button>
                   </div>
                 )}
                 {cover ? (
-                  <img src={`/portal/thumbnail/collection/${cover.id}?v=${new Date(cover.updatedAt).getTime()}`} alt={g.name} draggable={false} style={{ ...s.productStyleImage, filter: "brightness(0.9)", pointerEvents: "none" }} loading="lazy" decoding="async" />
+                  <img src={cover} alt={g.name} draggable={false} style={{ ...s.productStyleImage, filter: "brightness(0.9)", pointerEvents: "none" }} loading="lazy" decoding="async" />
                 ) : (
-                  <div style={s.productStyleImageEmpty}>Group</div>
+                  <div style={s.productStyleImageEmpty}>Collection</div>
                 )}
                 {/* Bottom bar: what it is + how many. */}
                 <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "5px 10px", background: "linear-gradient(to top, rgba(15,118,110,0.92), rgba(15,118,110,0.45))", color: "#fff", fontSize: 11, fontWeight: 800, letterSpacing: 0.4, pointerEvents: "none", zIndex: 2 }}>
-                  <span style={{ textTransform: "uppercase", opacity: 0.92 }}>Group</span>
-                  <span>{childCount > 0 ? `${childCount} group${childCount !== 1 ? "s" : ""} · ` : ""}{colCount} sheet{colCount !== 1 ? "s" : ""}</span>
+                  <span style={{ textTransform: "uppercase", opacity: 0.92 }}>Collection</span>
+                  <span>{childCount > 0 ? `${childCount} collection${childCount !== 1 ? "s" : ""} · ` : ""}{colCount} print sheet{colCount !== 1 ? "s" : ""}</span>
                 </div>
                 <div style={{ position: "absolute", inset: 0, boxShadow: "inset 0 0 0 3px rgba(255,255,255,0.5)", borderRadius: 6, pointerEvents: "none" }} />
               </div>
@@ -22717,7 +22803,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               {confirmGroupId === g.id && (
                 <div onClick={(e) => e.stopPropagation()} style={{ position: "absolute", inset: 0, background: "rgba(17,24,39,0.72)", zIndex: 20, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 8, padding: 12, borderRadius: 8, textAlign: "center" }}>
                   <div style={{ color: "#fff", fontSize: 13, fontWeight: 700 }}>Hide “{g.name}”?</div>
-                  <div style={{ color: "#e5e7eb", fontSize: 11, marginTop: -3 }}>Keeps all its sheets · unhide anytime</div>
+                  <div style={{ color: "#e5e7eb", fontSize: 11, marginTop: -3 }}>Keeps all its print sheets · unhide anytime</div>
                   <div style={{ display: "flex", gap: 8, marginTop: 2 }}>
                     <button type="button" onClick={(e) => { e.stopPropagation(); hideGroup(g.id); setConfirmGroupId(null); showUndo("group", g.id, g.name); }} style={{ padding: "7px 16px", borderRadius: 7, border: "none", background: "#6b7280", color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer" }}>Hide</button>
                     <button type="button" onClick={(e) => { e.stopPropagation(); setConfirmGroupId(null); }} style={{ padding: "7px 16px", borderRadius: 7, border: "1px solid rgba(255,255,255,0.3)", background: "transparent", color: "#fff", fontSize: 13, cursor: "pointer" }}>Cancel</button>
@@ -22749,7 +22835,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               onSetReleaseDate={(d) => handleSetReleaseDate(c.id, d)}
               onSetCover={(file) => handleSetCover(c.id, file)}
               onClearCover={() => handleClearCover(c.id)}
-              typeLabel="Sheet"
+              typeLabel="Print sheet"
               selectable={!c.hidden}
               selected={selectedIds.has(c.id)}
               onToggleSelected={() => toggleSelect(c.id)}
@@ -22775,8 +22861,8 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               {orderedTokens.length === 0 && (
                 <div style={{ gridColumn: "1 / -1", padding: "48px 0", textAlign: "center", color: "#9ca3af", fontSize: 14 }}>
                   {containerId !== null
-                    ? "This group is empty — use ＋ New group to add a sub-group, or select sheets and ‘Move to group’."
-                    : (fabricStatusFilter ? "No sheets with this fabric status." : "No sheets yet. Click Add sheet to create your first one.")}
+                    ? "This collection is empty — use ＋ New collection to add one inside it, or select print sheets and ‘Move to collection’."
+                    : (fabricStatusFilter ? "No print sheets with this fabric status." : "No print sheets yet. Click Add print sheet to create your first one.")}
                 </div>
               )}
             </div>
@@ -22818,10 +22904,10 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
           <div onClick={() => setCoverPickerGroupId(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
             <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 20, width: "min(680px, 94vw)", maxHeight: "86vh", overflow: "auto", boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-                <h3 style={{ margin: 0, fontSize: 16 }}>Cover image — {g.name}</h3>
+                <h3 style={{ margin: 0, fontSize: 16 }}>Use a print sheet’s cover — {g.name}</h3>
                 <button type="button" onClick={() => setCoverPickerGroupId(null)} style={{ background: "#f3f4f6", border: "none", borderRadius: 6, padding: "6px 10px", fontSize: 13, cursor: "pointer" }}>Close</button>
               </div>
-              <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 14 }}>Pick which sheet’s image shows on the group tile.</div>
+              <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 14 }}>Pick which print sheet’s cover shows on this collection.</div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(118px, 1fr))", gap: 10 }}>
                 <button type="button" onClick={() => setGroupCover(g.id, null)} style={{ ...coverPickCard, border: g.coverCollectionId == null ? "2px solid #0f766e" : "1px solid #e5e7eb" }}>
                   <div style={{ aspectRatio: "1.3/1.8", background: "#f3f4f6", borderRadius: 6, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12, fontWeight: 800 }}>Auto</div>
@@ -22847,6 +22933,44 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         );
       })()}
 
+      {/* Pick image for cover: model photos from every print sheet in the collection. */}
+      {imagePickerGroupId && typeof document !== "undefined" && (() => {
+        const g = groups.find((x) => x.id === imagePickerGroupId);
+        if (!g) return null;
+        const close = () => { if (!pickerBusy) setImagePickerGroupId(null); };
+        const card: React.CSSProperties = { background: "#fff", borderRadius: 8, padding: 6, cursor: pickerBusy ? "wait" : "pointer", border: "1px solid #e5e7eb" };
+        return createPortal(
+          <div onClick={close} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+            <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 20, width: "min(820px, 94vw)", maxHeight: "86vh", overflow: "auto", boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                <h3 style={{ margin: 0, fontSize: 16 }}>Pick image for cover — {g.name}</h3>
+                <button type="button" onClick={close} style={{ background: "#f3f4f6", border: "none", borderRadius: 6, padding: "6px 10px", fontSize: 13, cursor: "pointer" }}>Close</button>
+              </div>
+              <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 14 }}>Model photos from the print sheets in this collection. Choose “Automatic” to go back to the first model photo.</div>
+              {pickerError && <div style={{ fontSize: 13, color: "#b91c1c", marginBottom: 10 }}>{pickerError}</div>}
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(118px, 1fr))", gap: 10 }}>
+                <button type="button" disabled={Boolean(pickerBusy)} onClick={() => void pickGroupCoverImage(g.id, null)} style={{ ...card, border: !groupCoverAt[g.id] ? "2px solid #0f766e" : card.border }}>
+                  <div style={{ aspectRatio: "1.3/1.8", background: "#f3f4f6", borderRadius: 6, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12, fontWeight: 800 }}>{pickerBusy === "clear" ? "Saving…" : "Automatic"}</div>
+                  <div style={{ fontSize: 11, marginTop: 4, textAlign: "center", color: "#374151" }}>First model photo</div>
+                </button>
+                {pickerImages === null && <div style={{ gridColumn: "1 / -1", fontSize: 13, color: "#6b7280", padding: 12 }}>Loading model photos…</div>}
+                {pickerImages && pickerImages.length === 0 && !pickerError && <div style={{ gridColumn: "1 / -1", fontSize: 13, color: "#6b7280", padding: 12 }}>No model photos on these print sheets yet.</div>}
+                {(pickerImages ?? []).map((im) => (
+                  <button key={`${im.collectionId}:${im.src}`} type="button" disabled={Boolean(pickerBusy)} onClick={() => void pickGroupCoverImage(g.id, im.src)} title={im.sheetName} style={card}>
+                    <div style={{ aspectRatio: "1.3/1.8", background: "#f3f4f6", borderRadius: 6, overflow: "hidden", position: "relative" }}>
+                      <img src={im.src} alt={im.sheetName} style={{ width: "100%", height: "100%", objectFit: "cover", opacity: pickerBusy === im.src ? 0.5 : 1 }} loading="lazy" decoding="async" />
+                      {pickerBusy === im.src && <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", fontSize: 12, fontWeight: 800 }}>Saving…</div>}
+                    </div>
+                    <div style={{ fontSize: 11, marginTop: 4, textAlign: "center", color: "#374151", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{im.sheetName}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        );
+      })()}
+
       {/* Group quick-preview: what's inside, with an Open button. */}
       {previewGroupId && typeof document !== "undefined" && (() => {
         const g = groups.find((x) => x.id === previewGroupId);
@@ -22861,20 +22985,19 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 4 }}>
                 <h3 style={{ margin: 0, fontSize: 17 }}>{g.name}</h3>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" onClick={() => { const id = g.id; setPreviewGroupId(null); openGroupNav(id); }} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Open group</button>
+                  <button type="button" onClick={() => { const id = g.id; setPreviewGroupId(null); openGroupNav(id); }} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Open collection</button>
                   <button type="button" onClick={() => setPreviewGroupId(null)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "7px 12px", fontSize: 13, cursor: "pointer" }}>Close</button>
                 </div>
               </div>
-              <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 14 }}>{subGroups.length > 0 ? `${subGroups.length} group${subGroups.length !== 1 ? "s" : ""} · ` : ""}{total} sheet{total !== 1 ? "s" : ""}</div>
+              <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 14 }}>{subGroups.length > 0 ? `${subGroups.length} collection${subGroups.length !== 1 ? "s" : ""} · ` : ""}{total} print sheet{total !== 1 ? "s" : ""}</div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: 10 }}>
                 {subGroups.map((sg) => {
-                  const cid = (sg.coverCollectionId != null && collections.some((c) => c.id === sg.coverCollectionId && c.hasThumbnail)) ? sg.coverCollectionId : firstThumbIn(sg.id);
-                  const cov = cid != null ? collections.find((c) => c.id === cid) : undefined;
+                  const cov = groupCoverUrl(sg);
                   return (
                     <button key={sg.id} type="button" onClick={() => { const id = sg.id; setPreviewGroupId(null); openGroupNav(id); }} style={{ ...tileCss, padding: 0, cursor: "pointer" }}>
                       <div style={{ aspectRatio: "1.3/1.8", background: "#0f766e", overflow: "hidden", position: "relative" }}>
-                        {cov ? <img src={`/portal/thumbnail/collection/${cov.id}?v=${new Date(cov.updatedAt).getTime()}`} alt={sg.name} style={{ width: "100%", height: "100%", objectFit: "cover", filter: "brightness(0.9)" }} loading="lazy" /> : <div style={{ width: "100%", height: "100%", display: "grid", placeItems: "center", color: "#d1fae5", fontWeight: 800, fontSize: 12 }}>Group</div>}
-                        <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, background: "rgba(15,118,110,0.9)", color: "#fff", fontSize: 10, fontWeight: 800, padding: "3px 6px", textTransform: "uppercase" }}>Group · {totalCollectionsIn(sg.id)}</div>
+                        {cov ? <img src={cov} alt={sg.name} style={{ width: "100%", height: "100%", objectFit: "cover", filter: "brightness(0.9)" }} loading="lazy" /> : <div style={{ width: "100%", height: "100%", display: "grid", placeItems: "center", color: "#d1fae5", fontWeight: 800, fontSize: 12 }}>Collection</div>}
+                        <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, background: "rgba(15,118,110,0.9)", color: "#fff", fontSize: 10, fontWeight: 800, padding: "3px 6px", textTransform: "uppercase" }}>Collection · {totalCollectionsIn(sg.id)}</div>
                       </div>
                       <div style={{ fontSize: 12, fontWeight: 700, padding: "6px 4px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sg.name}</div>
                     </button>
@@ -22889,7 +23012,7 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                     <div style={{ fontSize: 12, fontWeight: 700, padding: "6px 4px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.name}</div>
                   </button>
                 ))}
-                {subGroups.length === 0 && sheets.length === 0 && <div style={{ gridColumn: "1 / -1", padding: "30px 0", textAlign: "center", color: "#9ca3af" }}>This group is empty.</div>}
+                {subGroups.length === 0 && sheets.length === 0 && <div style={{ gridColumn: "1 / -1", padding: "30px 0", textAlign: "center", color: "#9ca3af" }}>This collection is empty.</div>}
               </div>
             </div>
           </div>,
@@ -22900,13 +23023,13 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
       {addOpen && typeof document !== "undefined" && createPortal(
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div style={{ background: "#fff", borderRadius: 10, padding: 22, minWidth: 360, boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }} onClick={(e) => e.stopPropagation()}>
-            <h3 style={{ margin: "0 0 12px", fontSize: 16 }}>New collection sheet</h3>
+            <h3 style={{ margin: "0 0 12px", fontSize: 16 }}>New print sheet</h3>
             <input
               autoFocus
               value={addName}
               onChange={(e) => setAddName(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") submitAdd(); if (e.key === "Escape") setAddOpen(false); }}
-              placeholder="Sheet name"
+              placeholder="Print sheet name"
               style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 6, padding: "8px 10px", fontSize: 14, boxSizing: "border-box" }}
             />
             <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 14 }}>

@@ -1,0 +1,205 @@
+// Automatic covers for print sheets and collections (group folders).
+//
+// • Print sheet (Collection row): when it has NO cover yet and any product on
+//   it has a model photo (modelPicture column), that photo becomes its cover
+//   automatically. Covers already set by hand are never replaced. Sheets whose
+//   cover was set this way are recorded in AUTO_COVERS_KEY so the Collections
+//   page can prefer them as a collection's cover.
+// • Collection (group folder): "Pick image for cover" lets the user choose any
+//   model photo from the sheets inside it. The chosen image is stored as a small
+//   JPEG under GROUP_COVER_PREFIX + groupId (served by /portal/thumbnail/group/<id>),
+//   with a light index (GROUP_COVER_INDEX_KEY: { [groupId]: timestamp }) loaded
+//   on page load for cache-busting.
+//
+// Writes the thumbnail with raw SQL so the sheet's updatedAt (used by autosave
+// conflict detection) is NOT bumped. Never touches rows.
+import prisma from "./db.server";
+
+export const AUTO_COVERS_KEY = "collections-auto-covers-v1"; // { ids: number[] }
+export const GROUP_COVER_INDEX_KEY = "collections-group-cover-index-v1"; // { [groupId]: number }
+export const GROUP_COVER_PREFIX = "collection-group-cover:"; // + groupId → { dataUrl }
+
+type Entry = { thumb: string; key?: string; kind?: string; filename?: string; src?: string };
+type Row = Record<string, unknown>;
+
+function parseEntries(value: unknown): Entry[] {
+  const v = typeof value === "string" ? value.trim() : "";
+  if (!v) return [];
+  if (v.startsWith("[")) {
+    try {
+      const arr = JSON.parse(v);
+      if (!Array.isArray(arr)) return [];
+      return arr.map((x): Entry | null => {
+        if (typeof x === "string" && x) return { thumb: x };
+        if (x && typeof x === "object") {
+          const thumb = typeof x.thumb === "string" ? x.thumb : "";
+          const key = typeof x.key === "string" ? x.key : undefined;
+          if (thumb || key) return { thumb, key, kind: typeof x.kind === "string" ? x.kind : undefined, filename: typeof x.filename === "string" ? x.filename : undefined, src: typeof x.src === "string" ? x.src : undefined };
+        }
+        return null;
+      }).filter((x): x is Entry => x !== null);
+    } catch { return []; }
+  }
+  return [{ thumb: v }];
+}
+const isVideo = (e: Entry) => e.kind === "video" || /\.(mp4|mov|m4v|webm)(\?|$)/i.test(`${e.filename ?? ""} ${e.src ?? ""} ${e.thumb.startsWith("data:") ? "" : e.thumb}`);
+
+// Model photos on a sheet, in sheet order (one list, all products).
+export function modelPhotos(rows: unknown): Entry[] {
+  if (!Array.isArray(rows)) return [];
+  const out: Entry[] = [];
+  for (const r of rows as Row[]) {
+    if (!r || typeof r !== "object") continue;
+    for (const e of parseEntries(r.modelPicture)) if (!isVideo(e)) out.push(e);
+  }
+  return out;
+}
+// Browser-loadable URL for an entry (null for inline data — too heavy to list).
+export function entryUrl(e: Entry): string | null {
+  if (e.key) return `/portal/collection-image/${e.key}`;
+  if (/^https?:\/\//i.test(e.thumb)) return e.thumb;
+  return null;
+}
+
+async function bytesForSrc(src: string): Promise<Buffer | null> {
+  try {
+    const m = src.match(/^\/portal\/collection-image\/([^/?#]+)/);
+    if (m) {
+      const rows = await prisma.$queryRawUnsafe<Array<{ bytes: Buffer }>>(`SELECT "bytes" FROM "CollectionImage" WHERE "key" = $1 LIMIT 1`, decodeURIComponent(m[1]));
+      if (!rows.length) return null;
+      const b = rows[0].bytes;
+      return Buffer.isBuffer(b) ? b : Buffer.from(b as unknown as ArrayBuffer);
+    }
+    const d = src.match(/^data:[^;]+;base64,(.+)$/s);
+    if (d) return Buffer.from(d[1], "base64");
+    if (/^https:\/\//i.test(src)) {
+      const res = await fetch(src);
+      if (!res.ok) return null;
+      return Buffer.from(await res.arrayBuffer());
+    }
+  } catch (e) {
+    console.warn("[covers] fetch image failed:", e);
+  }
+  return null;
+}
+async function entryBytes(e: Entry): Promise<Buffer | null> {
+  return bytesForSrc(e.key ? `/portal/collection-image/${e.key}` : e.thumb);
+}
+// Small cover JPEG (same scale as the tile grid).
+async function toCoverDataUrl(buf: Buffer): Promise<string | null> {
+  try {
+    const sharp = (await import("sharp")).default;
+    const out = await sharp(buf).rotate().resize({ width: 600, height: 600, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 78, mozjpeg: true }).toBuffer();
+    return `data:image/jpeg;base64,${out.toString("base64")}`;
+  } catch (e) {
+    console.warn("[covers] resize failed:", e);
+    return null;
+  }
+}
+
+async function readSetting<T>(key: string, fallback: T): Promise<T> {
+  const s = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);
+  return (s?.value as T) ?? fallback;
+}
+async function writeSetting(key: string, value: unknown) {
+  await prisma.portalSetting.upsert({ where: { key }, create: { key, value: value as object }, update: { value: value as object } });
+}
+
+export function normalizeAutoCoverIds(value: unknown): number[] {
+  const ids = value && typeof value === "object" && Array.isArray((value as { ids?: unknown }).ids) ? (value as { ids: unknown[] }).ids : [];
+  return ids.map(Number).filter((n) => Number.isInteger(n));
+}
+export function normalizeGroupCoverIndex(value: unknown): Record<string, number> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) if (typeof v === "number") out[k] = v;
+  return out;
+}
+
+// Give a sheet its model-photo cover if it has no cover yet. Returns true if set.
+export async function ensureAutoCover(collectionId: number, rows?: unknown): Promise<boolean> {
+  const c = await prisma.collection.findUnique({ where: { id: collectionId }, select: { kind: true, ...(rows === undefined ? { rows: true } : {}) } }).catch(() => null);
+  if (!c || c.kind !== "collection") return false;
+  const has = await prisma.$queryRawUnsafe<Array<{ has: boolean }>>(`SELECT (thumbnail IS NOT NULL AND thumbnail <> '') AS has FROM "Collection" WHERE id = $1`, collectionId).catch(() => [{ has: true }]);
+  if (has[0]?.has !== false) return false; // already has a cover (hand-picked or earlier auto)
+  const photos = modelPhotos(rows === undefined ? (c as { rows?: unknown }).rows : rows);
+  for (const e of photos.slice(0, 3)) {
+    const buf = await entryBytes(e);
+    const dataUrl = buf ? await toCoverDataUrl(buf) : null;
+    if (!dataUrl) continue;
+    // Only fill if still empty — never overwrite a cover set meanwhile.
+    const n = await prisma.$executeRawUnsafe(`UPDATE "Collection" SET thumbnail = $1 WHERE id = $2 AND (thumbnail IS NULL OR thumbnail = '')`, dataUrl, collectionId);
+    if (n > 0) {
+      const ids = new Set(normalizeAutoCoverIds(await readSetting(AUTO_COVERS_KEY, {})));
+      ids.add(collectionId);
+      await writeSetting(AUTO_COVERS_KEY, { ids: [...ids] });
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+// Fill covers for every coverless sheet that has model photos. Throttled.
+let lastBackfill = 0;
+let running = false;
+export async function backfillAutoCovers(): Promise<number> {
+  const now = Date.now();
+  if (running || now - lastBackfill < 5 * 60 * 1000) return 0;
+  running = true; lastBackfill = now;
+  let done = 0;
+  try {
+    const ids = await prisma.$queryRawUnsafe<Array<{ id: number }>>(
+      `SELECT id FROM "Collection" WHERE kind = 'collection' AND (thumbnail IS NULL OR thumbnail = '') AND rows::text LIKE '%modelPicture%' ORDER BY id LIMIT 40`,
+    ).catch(() => []);
+    for (const { id } of ids) { if (await ensureAutoCover(id).catch(() => false)) done++; }
+  } finally { running = false; }
+  return done;
+}
+
+// Model photos available to pick from, for the given sheets.
+export async function coverCandidates(collectionIds: number[], perSheet = 12, total = 120) {
+  const out: Array<{ collectionId: number; sheetName: string; src: string }> = [];
+  if (!collectionIds.length) return out;
+  const sheets: Array<{ id: number; name: string; rows: unknown }> = await prisma.collection.findMany({ where: { id: { in: collectionIds } }, select: { id: true, name: true, rows: true } });
+  const byId = new Map(sheets.map((s) => [s.id, s] as const));
+  for (const id of collectionIds) {
+    const s = byId.get(id); if (!s) continue;
+    const seen = new Set<string>();
+    let n = 0;
+    for (const e of modelPhotos(s.rows)) {
+      const src = entryUrl(e);
+      if (!src || seen.has(src)) continue;
+      seen.add(src); out.push({ collectionId: s.id, sheetName: s.name, src });
+      if (++n >= perSheet || out.length >= total) break;
+    }
+    if (out.length >= total) break;
+  }
+  return out;
+}
+
+// Set (or clear, with src=null) a collection folder's picked cover image.
+export async function setGroupCoverImage(groupId: string, src: string | null): Promise<number | null> {
+  const index = normalizeGroupCoverIndex(await readSetting(GROUP_COVER_INDEX_KEY, {}));
+  if (!src) {
+    delete index[groupId];
+    await writeSetting(GROUP_COVER_INDEX_KEY, index);
+    await prisma.portalSetting.deleteMany({ where: { key: GROUP_COVER_PREFIX + groupId } }).catch(() => {});
+    return null;
+  }
+  // Only images the portal already holds (or Shopify's CDN) — never arbitrary URLs.
+  if (!/^\/portal\/collection-image\//.test(src) && !/^https:\/\/cdn\.shopify\.com\//i.test(src)) throw new Error("unsupported image");
+  const buf = await bytesForSrc(src);
+  const dataUrl = buf ? await toCoverDataUrl(buf) : null;
+  if (!dataUrl) throw new Error("could not load image");
+  await writeSetting(GROUP_COVER_PREFIX + groupId, { dataUrl });
+  const at = Date.now();
+  index[groupId] = at;
+  await writeSetting(GROUP_COVER_INDEX_KEY, index);
+  return at;
+}
+
+export async function groupCoverDataUrl(groupId: string): Promise<string | null> {
+  const v = await readSetting<{ dataUrl?: string } | null>(GROUP_COVER_PREFIX + groupId, null);
+  return v && typeof v.dataUrl === "string" ? v.dataUrl : null;
+}
