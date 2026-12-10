@@ -282,6 +282,7 @@ const readTools: ToolDef[] = [
         sold_per_day_30d: x.perDay30 ?? null,
         koku_moved_to: x.pinnedAt ?? null,
         koku_flag: x.override ?? null,
+        ai_reason: x.aiReason ?? null,
       }));
       const stages: Record<string, unknown> = {};
       for (const [st, items] of Object.entries(plan.stages)) {
