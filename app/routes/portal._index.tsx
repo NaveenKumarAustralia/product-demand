@@ -22907,11 +22907,14 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
                 {(() => {
                   const prints = printsIn(g.id);
                   if (!prints.length) return null;
-                  const meta = { in_stock: { label: "In stock", bg: "#d1fae5", fg: "#065f46" }, on_order: { label: "On order", bg: "#fef3c7", fg: "#92400e" }, out: { label: "No stock", bg: "#fee2e2", fg: "#991b1b" } } as const;
+                  const meta = { in_stock: { label: "In stock", bg: "#d1fae5", fg: "#065f46" }, on_order: { label: "On order", bg: "#fef3c7", fg: "#92400e" }, out: { label: "Not in stock", bg: "#fee2e2", fg: "#991b1b" } } as const;
                   return (
-                    <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 3 }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                       {prints.map((p) => (
-                        <span key={p.name} title={`${p.name} — ${meta[p.status].label}`} style={{ display: "inline-flex", alignItems: "center", gap: 4, background: meta[p.status].bg, color: meta[p.status].fg, borderRadius: 999, padding: "1px 7px", fontSize: 10.5, fontWeight: 700, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
+                        <div key={p.name} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11.5, lineHeight: 1.3 }}>
+                          <span style={{ color: "#111827", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p.name}>{p.name}</span>
+                          <span style={{ flexShrink: 0, background: meta[p.status].bg, color: meta[p.status].fg, borderRadius: 999, padding: "0 6px", fontSize: 10, fontWeight: 800 }}>{meta[p.status].label}</span>
+                        </div>
                       ))}
                     </div>
                   );

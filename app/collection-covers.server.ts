@@ -213,9 +213,9 @@ export async function groupCoverDataUrl(groupId: string): Promise<string | null>
 // Each product's print is found by matching its Name against the fabric names
 // on the Fabric pages (in stock + on order); the longest matching fabric name
 // wins (so "Indigo Thread" beats "Indigo"). Read-only: names only, no images.
-export type PrintStatus = "in_stock" | "on_order" | "out" ;
+export type PrintStatus = "in_stock" | "on_order" | "out";
 export type SheetPrint = { name: string; status: PrintStatus };
-type FabricLike = { name: string; meters: number; kind: "stock" | "order" };
+type FabricLike = { name: string; meters: number; kind: "stock" | "order"; fabricType?: string };
 
 // Lower-case words, punctuation and line breaks removed, plurals trimmed, so
 // "Indigo Threads" matches the fabric "Indigo Thread".
@@ -224,37 +224,54 @@ function normWords(v: string): string {
 }
 // Words that are never a print on their own.
 const NOT_PRINTS = new Set(["new", "new sample", "remnant", "rfd", "less for slip"]);
+// The fabric base, e.g. "40x40", "60x60", "rayon" — from a fabric type or a sheet name.
+export function fabricBase(v: string | null | undefined): string | null {
+  const t = String(v ?? "").toLowerCase();
+  const m = t.match(/(\d{2})\s*[x/×]\s*(\d{2})/);
+  if (m) return `${m[1]}x${m[2]}`;
+  for (const w of ["rayon", "corduroy", "velvet", "voil", "seersucker", "twill", "lace"]) if (t.includes(w)) return w;
+  return null;
+}
+const statusOf = (stock: number, order: boolean): PrintStatus => (stock > 0 ? "in_stock" : order ? "on_order" : "out");
 
-export function fabricStatusByName(fabrics: FabricLike[]): Map<string, { name: string; status: PrintStatus }> {
-  const out = new Map<string, { name: string; status: PrintStatus; stock: number; order: boolean }>();
+// name → display name + per-base stock, plus all bases combined.
+type FabricInfo = { name: string; bases: Map<string, { stock: number; order: boolean }>; stock: number; order: boolean };
+function fabricInfoByName(fabrics: FabricLike[]): Map<string, FabricInfo> {
+  const out = new Map<string, FabricInfo>();
   for (const f of fabrics) {
     const name = String(f.name ?? "").replace(/\s+/g, " ").trim();
     const key = normWords(name).trim();
     if (key.length < 3 || NOT_PRINTS.has(key)) continue;
-    const cur = out.get(key) ?? { name, status: "out" as PrintStatus, stock: 0, order: false };
-    if (f.kind === "stock") cur.stock += Number(f.meters) || 0; else cur.order = true;
-    cur.status = cur.stock > 0 ? "in_stock" : cur.order ? "on_order" : "out";
+    const cur = out.get(key) ?? { name, bases: new Map(), stock: 0, order: false };
+    const meters = f.kind === "stock" ? Number(f.meters) || 0 : 0;
+    const ordered = f.kind !== "stock";
+    cur.stock += meters; cur.order = cur.order || ordered;
+    const base = fabricBase(f.fabricType);
+    if (base) { const b = cur.bases.get(base) ?? { stock: 0, order: false }; b.stock += meters; b.order = b.order || ordered; cur.bases.set(base, b); }
     out.set(key, cur);
   }
-  return new Map([...out].map(([k, v]) => [k, { name: v.name, status: v.status }]));
+  return out;
 }
 
 export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<number, SheetPrint[]>> {
-  const byName = fabricStatusByName(fabrics);
+  const info = fabricInfoByName(fabrics);
   // Longest names first so the most specific fabric matches ("Blue Depths" before "Blue").
-  const names = [...byName.keys()].sort((a, b) => b.length - a.length);
+  const names = [...info.keys()].sort((a, b) => b.length - a.length);
   const match = (text: string): string | null => {
     const t = normWords(text);
     return names.find((n) => t.includes(` ${n} `)) ?? null;
   };
-  const rows: Array<{ id: number; sheet: string | null; name: string | null }> = await prisma.$queryRawUnsafe(
-    `SELECT c."id" AS id, c."name" AS sheet, r->>'name' AS name
+  const rows: Array<{ id: number; name: string | null }> = await prisma.$queryRawUnsafe(
+    `SELECT c."id" AS id, r->>'name' AS name
        FROM "Collection" c, jsonb_array_elements(CASE WHEN jsonb_typeof(c."rows") = 'array' THEN c."rows" ELSE '[]'::jsonb END) AS r
       WHERE c."kind" = 'collection'`,
   ).catch(() => []);
   const sheets: Array<{ id: number; name: string }> = await prisma.$queryRawUnsafe(
     `SELECT id, name FROM "Collection" WHERE kind = 'collection'`,
   ).catch(() => []);
+  // The sheet's base (e.g. "Indigo Threads 40x40" → 40x40) decides which
+  // fabric's stock counts, and is shown with the print name.
+  const baseBySheet = new Map(sheets.map((sh) => [sh.id, fabricBase(sh.name)] as const));
   const out: Record<number, SheetPrint[]> = {};
   const seen = new Map<number, Set<string>>();
   const cache = new Map<string, string | null>();
@@ -263,8 +280,14 @@ export async function printsBySheet(fabrics: FabricLike[]): Promise<Record<numbe
     const s = seen.get(id) ?? new Set<string>();
     if (s.has(hit)) return;
     s.add(hit); seen.set(id, s);
-    const f = byName.get(hit)!;
-    (out[id] ??= []).push({ name: f.name, status: f.status });
+    const f = info.get(hit)!;
+    const base = baseBySheet.get(id) ?? null;
+    if (base) {
+      const b = f.bases.get(base);
+      (out[id] ??= []).push({ name: `${f.name} ${base}`, status: b ? statusOf(b.stock, b.order) : "out" });
+    } else {
+      (out[id] ??= []).push({ name: f.name, status: statusOf(f.stock, f.order) });
+    }
   };
   for (const r of rows) {
     const title = String(r.name ?? "").trim();
