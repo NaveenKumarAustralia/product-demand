@@ -19226,6 +19226,10 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
       )}
       <button type="button" onClick={() => toggle(t)} aria-label={t.done ? "Mark not done" : "Tick off"}
         style={{ width: 18, height: 18, borderRadius: 999, border: t.done ? "none" : "1.6px solid #c9a227", background: t.done ? "#e0a82e" : "transparent", color: "#fff", fontSize: 12, lineHeight: "18px", cursor: "pointer", flexShrink: 0, marginTop: 2, padding: 0 }}>{t.done ? "✓" : ""}</button>
+      {/* ▾ opens the to-do's drop-down: its history, replies, and Hand off / Send back / Undo. */}
+      <button type="button" aria-label={openReplies === t.id ? "Close" : "Open history, replies and hand off"} title="History, replies and hand off"
+        onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); if (openReplies === t.id) { setHandoffFor(null); setSendBackFor(null); } }}
+        style={{ border: "none", borderRadius: 6, padding: "0 4px", minWidth: 22, height: 22, marginTop: 0, flexShrink: 0, cursor: "pointer", fontSize: 12, lineHeight: "22px", whiteSpace: "nowrap", background: openReplies === t.id ? "#f5f5f4" : "transparent", color: "#78716c" }}>{(replies[t.id]?.length ?? 0) > 0 ? `💬 ${replies[t.id].length} ` : ""}{openReplies === t.id ? "▴" : "▾"}</button>
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -19256,10 +19260,6 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
               return <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} title={overdue ? "Overdue" : undefined} style={{ ...lineChip, background: overdue ? "#fee2e2" : t.due ? "#fdf0db" : "transparent", color: overdue ? "#b91c1c" : t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}{overdue ? " · overdue" : ""}</button>;
             })()}
             <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: peopleOf(t).length ? "#e0f2fe" : "transparent", color: peopleOf(t).length ? "#075985" : "#a8a29e" }}>@ {peopleOf(t).length ? peopleOf(t).map((p) => p.name.split(/\s+/)[0]).join(", ") : "Assign"}</button>
-            {/* ▾ opens the to-do's drop-down: its history, replies, and Hand off / Send back / Undo. */}
-            <button type="button" aria-label={openReplies === t.id ? "Close" : "Open history, replies and hand off"} title="History, replies and hand off"
-              onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); if (openReplies === t.id) { setHandoffFor(null); setSendBackFor(null); } }}
-              style={{ ...lineChip, padding: "4px 10px", background: openReplies === t.id ? "#f5f5f4" : "transparent", color: "#78716c" }}>{(replies[t.id]?.length ?? 0) > 0 ? `💬 ${replies[t.id].length} ` : ""}{openReplies === t.id ? "▴" : "▾"}</button>
           </div>
         )}
         </div>
