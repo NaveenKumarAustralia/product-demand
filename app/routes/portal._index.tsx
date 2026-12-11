@@ -1202,11 +1202,10 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
 // Never touches: JJ, corduroy, velvet, live pre-order products, USA orders,
 // uncut / in-shipment orders, packing-list orders, Sale products, products on
 // sale < 21 days, or any destination a PERSON set (only blank, AI-set or
-// this job's own marks are changed). If a run would change more than
-// AUTO_MARK_MAX_CHANGES orders it changes nothing and logs the plan for review.
+// this job's own marks are changed). Every change is logged (auto-mark-log-v1).
 const AUTO_MARK_KEY = "auto-mark-v1";
 const AUTO_MARK_LOG_KEY = "auto-mark-log-v1";
-const AUTO_MARK_MAX_CHANGES = 40;
+
 const AM_READY_DAYS: Record<string, number> = { ...ETD_DAYS_LEFT, on_cutting: 30 };
 const AM_SEA_TRANSIT = 75;
 const AM_DEST_OK = new Set(["", "send_to_au", "aus_sea_jan", "send_to_aus_sea", "keep_at_factory"]);
@@ -1311,6 +1310,7 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
       const take = (n: number, maxReady: number, bucket: AmBucket) => {
         const order = [...lst].sort((a, b) => Number(a.cur !== bucket) - Number(b.cur !== bucket) || a.ready - b.ready);
         for (const it of order) { if (n <= 0) break; if (it.qty <= 0 || it.ready > maxReady) continue; const k = Math.min(n, it.qty); it.qty -= k; n -= k; put(it.oid, bucket, sz, k); }
+        return n; // pieces still missing
       };
       // person-set AU-bound pieces count as supply
       for (const o of list) { if (managed(o)) continue; if (o.destination === "keep_at_factory") continue; for (const l of o.lines) if (canonicalRestockSize(l.variantTitle) === sz) have += Math.max(0, l.qtyOrdered - l.qtyReceived); }
@@ -1320,7 +1320,10 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
       seas.forEach((s, i) => {
         const target = i < seas.length - 1 ? seas[i + 1].arr + 14 : s.arr + 90;
         const need = rate > 0 ? c5(rate * target - covered) : 0;
-        take(need, s.dep, s.dest); covered += need;
+        const missing = take(need, s.dep, s.dest);
+        // Not ready in time for this sea but needed before the next one lands → air.
+        if (missing > 0 && i < seas.length - 1) take(missing, 999, "send_to_au");
+        covered += need;
       });
       for (const it of lst) if (it.qty > 0) { put(it.oid, "rest", sz, it.qty); it.qty = 0; }
     }
@@ -1347,12 +1350,6 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
   }
   const log = await loadFactoryJson<Array<Record<string, unknown>>>(AUTO_MARK_LOG_KEY, []);
   const stamp = new Date().toISOString();
-  if (plans.length > AUTO_MARK_MAX_CHANGES) {
-    console.log("[auto-mark] held", JSON.stringify(plans).slice(0, 20000));
-    const entry = { at: stamp, held: true, note: `Would change ${plans.length} orders (more than ${AUTO_MARK_MAX_CHANGES}); nothing changed — needs Koku's review`, plans: plans.slice(0, 200) };
-    await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
-    return { changed: 0, skipped: "too many changes; held for review" };
-  }
   const nextMap: Record<string, string> = { ...jobMap };
   const done: Array<Record<string, unknown>> = [];
   for (const pl of plans) {
