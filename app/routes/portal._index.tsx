@@ -1117,7 +1117,7 @@ const SEA_SHIPMENTS: Record<string, string[]> = {
   aus_sea_jan: ["2027-01-25"],
 };
 const SEA_LATER = ["2027-03-15", "2027-08-05"];
-const ETD_SCHEDULE_VERSION = "2026-12-11e";
+const ETD_SCHEDULE_VERSION = "2026-12-11f";
 const USA_AIR = "2027-01-20";
 const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
 // Rough days of work left from each stage to Ready.
@@ -1152,7 +1152,7 @@ function autoEtdFor(o: { supplierStatus: string; destination: string | null }, d
     return new Date(`${USA_AIR}T00:00:00Z`).getTime() >= earliest.getTime() ? USA_AIR : firstAir();
   }
   if (dest === "send_to_au") {
-    const needBy = daysOfStock == null ? new Date(today.getTime() + 75 * 86400000) : new Date(today.getTime() + (daysOfStock - 12) * 86400000);
+    const needBy = daysOfStock == null ? new Date(today.getTime() + 75 * 86400000) : new Date(today.getTime() + (daysOfStock - 5) * 86400000); // air reaches Australia in ~5 days (Koku)
     const slots = airSlotsBetween(earliest, 30).filter((d) => d.getTime() <= needBy.getTime());
     return slots.length ? ymd(slots[slots.length - 1]) : firstAir();
   }
