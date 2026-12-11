@@ -1190,6 +1190,213 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
   await prisma.portalSetting.upsert({ where: { key: AUTO_ETD_KEY }, create: { key: AUTO_ETD_KEY, value: { ...next, __ranAt: new Date().toISOString(), __schedule: ETD_SCHEDULE_VERSION } as unknown as object }, update: { value: { ...next, __ranAt: new Date().toISOString(), __schedule: ETD_SCHEDULE_VERSION } as unknown as object } });
   return { updated, skippedManual };
 }
+// ── Daily auto-marking (Koku, 11 Dec 2026) ───────────────────────────────────
+// Every day the whole sheet of CUT orders is checked again and each order gets
+// its destination (Air / Dec-Jan sea / Keep at factory), splitting by size:
+// - Australia gets ~90 days of stock by air (per-size sales speed = sold in the
+//   last 90 days ÷ days the product has really been on sale).
+// - Later need goes on a sea shipment leaving within the next 45 days, only if
+//   the goods are ready by its departure; sea lands ~75 days later.
+// - What Australia won't need goes to Keep at factory when that part is ≥20 pcs;
+//   smaller leftovers ride the last sea shipment in the window (or air).
+// Never touches: JJ, corduroy, velvet, live pre-order products, USA orders,
+// uncut / in-shipment orders, packing-list orders, Sale products, products on
+// sale < 21 days, or any destination a PERSON set (only blank, AI-set or
+// this job's own marks are changed). If a run would change more than
+// AUTO_MARK_MAX_CHANGES orders it changes nothing and logs the plan for review.
+const AUTO_MARK_KEY = "auto-mark-v1";
+const AUTO_MARK_LOG_KEY = "auto-mark-log-v1";
+const AUTO_MARK_MAX_CHANGES = 40;
+const AM_READY_DAYS: Record<string, number> = { ...ETD_DAYS_LEFT, on_cutting: 30 };
+const AM_SEA_TRANSIT = 75;
+const AM_DEST_OK = new Set(["", "send_to_au", "aus_sea_jan", "send_to_aus_sea", "keep_at_factory"]);
+type AmBucket = "send_to_au" | "send_to_aus_sea" | "aus_sea_jan" | "keep_at_factory";
+async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> {
+  if ((process.env.AUTO_MARKING ?? "").toLowerCase() === "off") return { changed: 0, skipped: "switched off" };
+  const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+  if (!session?.shop || !session.accessToken) return { changed: 0, skipped: "no Shopify session" };
+  const shop = session.shop, token = session.accessToken;
+  const now = new Date();
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const dayOf = (iso: string) => Math.round((new Date(`${iso}T00:00:00Z`).getTime() - today.getTime()) / 86400000);
+  const c5 = (x: number) => Math.ceil(Math.max(0, x) / 5) * 5;
+  const winterOrSkip = (s: string) => /cord|velvet/i.test(s);
+  // Sea shipments leaving within 45 days, earliest first.
+  const seas: Array<{ dest: AmBucket; dep: number; arr: number }> = [];
+  for (const [dest, dates] of Object.entries(SEA_SHIPMENTS)) for (const d of dates) { const dep = dayOf(d); if (dep >= 0 && dep <= 45) seas.push({ dest: dest as AmBucket, dep, arr: dep + AM_SEA_TRANSIT }); }
+  seas.sort((a, b) => a.dep - b.dep);
+
+  const orders = await prisma.supplierOrder.findMany({
+    where: { status: "open" },
+    select: { id: true, supplier: true, supplierStatus: true, destination: true, productId: true, productTitle: true, productType: true, packingListId: true, lines: { select: { variantTitle: true, qtyOrdered: true, qtyReceived: true } } },
+  });
+  const pidNum = (p: string | null) => String(p ?? "").replace(/\D/g, "");
+  const preorderIds = new Set((await prisma.preorderBatchSetting.findMany({ where: { enabled: true }, select: { supplierOrderId: true } }).catch(() => [])).map((r) => r.supplierOrderId));
+  const preorderProducts = new Set(orders.filter((o) => preorderIds.has(o.id)).map((o) => pidNum(o.productId)));
+  const jobMap = await loadFactoryJson<Record<string, string>>(AUTO_MARK_KEY, {});
+  // AI-set destinations (MCP audit) also count as "not a person's choice".
+  const aiRows = await prisma.mcpAuditLog.findMany({
+    where: { outcome: "applied", tool: { in: ["auto_set_destination", "auto_split_order", "auto_undo_split"] } },
+    orderBy: { createdAt: "desc" }, select: { entityId: true, after: true }, take: 5000,
+  }).catch(() => [] as Array<{ entityId: string | null; after: unknown }>);
+  const aiLast = new Map<string, string | null>();
+  for (const r of aiRows) { const id = String(r.entityId ?? ""); const a = r.after as Record<string, unknown> | null; if (!id || aiLast.has(id) || !a || !("destination" in a)) continue; aiLast.set(id, (a.destination as string | null) ?? null); }
+
+  const stockProducts = await getAllShopifyProductsWithInventory(shop, token, false).catch(() => [] as ReorderStockProduct[]);
+  const prodById = new Map(stockProducts.map((p) => [pidNum(p.id), p]));
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const sales = await fetchReorderSalesAllVariantsDirect(shop, token, iso(new Date(today.getTime() - 90 * 86400000)), iso(today));
+  if (!sales) return { changed: 0, skipped: "sales not available" };
+
+  const isCut = (s: string | null) => AM_READY_DAYS[s ?? ""] !== undefined;
+  const cand = orders.filter((o) => {
+    const t = `${o.productTitle ?? ""} ${o.productType ?? ""}`;
+    if ((o.supplier ?? "").trim().toUpperCase() === "JJ" || winterOrSkip(t) || o.packingListId) return false;
+    if (!isCut(o.supplierStatus) || !AM_DEST_OK.has(o.destination ?? "")) return false;
+    const p = prodById.get(pidNum(o.productId));
+    if (!p || preorderProducts.has(pidNum(o.productId))) return false;
+    if (/^(sale|seconds)$/i.test(p.productType ?? "") || (p.tags ?? []).some((x) => /^(sale|seconds sale)$/i.test(x))) return false;
+    const pub = p.publishedAt ? new Date(p.publishedAt) : null;
+    if (pub && (today.getTime() - pub.getTime()) / 86400000 < 21) return false;
+    return true;
+  });
+  if (!cand.length) return { changed: 0 };
+  const managed = (o: (typeof cand)[number]) => !o.destination || jobMap[String(o.id)] === o.destination || aiLast.get(String(o.id)) === o.destination;
+
+  // AU location stock per size for the candidate products.
+  const locId = await getPrimaryShopifyLocationId(shop, token);
+  const auStock = new Map<string, Record<string, number>>();
+  const pids = Array.from(new Set(cand.map((o) => pidNum(o.productId))));
+  for (let i = 0; i < pids.length && locId; i += 25) {
+    const ids = pids.slice(i, i + 25).map((n) => `gid://shopify/Product/${n}`);
+    const j = await shopifyGraphql<any>(shop, token, `query($ids:[ID!]!,$loc:ID!){nodes(ids:$ids){... on Product{id variants(first:30){nodes{title inventoryItem{inventoryLevel(locationId:$loc){quantities(names:["available"]){quantity}}}}}}}}`, { ids, loc: locId });
+    for (const n of j?.data?.nodes ?? []) {
+      if (!n?.id) continue;
+      const m: Record<string, number> = {};
+      for (const v of n.variants?.nodes ?? []) { const sz = canonicalRestockSize(v.title); m[sz] = (m[sz] ?? 0) + Math.max(0, Number(v.inventoryItem?.inventoryLevel?.quantities?.[0]?.quantity ?? 0) || 0); }
+      auStock.set(pidNum(n.id), m);
+    }
+  }
+  // Goods already on the way to Australia.
+  const transit = new Map<string, Record<string, number>>();
+  for (const o of orders) {
+    if (o.supplierStatus !== "in_shipment" || o.destination === "send_to_us") continue;
+    const m = transit.get(pidNum(o.productId)) ?? {};
+    for (const l of o.lines) { const sz = canonicalRestockSize(l.variantTitle); m[sz] = (m[sz] ?? 0) + Math.max(0, l.qtyOrdered - l.qtyReceived); }
+    transit.set(pidNum(o.productId), m);
+  }
+
+  type Piece = { oid: number; ready: number; qty: number; cur: string; fixed: boolean };
+  const assign = new Map<number, Record<string, Record<string, number>>>(); // oid -> bucket -> size -> qty
+  const put = (oid: number, b: string, sz: string, q: number) => { if (q <= 0) return; const a = assign.get(oid) ?? {}; a[b] = a[b] ?? {}; a[b][sz] = (a[b][sz] ?? 0) + q; assign.set(oid, a); };
+  const byProduct = new Map<string, typeof cand>();
+  for (const o of cand) { const k = pidNum(o.productId); byProduct.set(k, [...(byProduct.get(k) ?? []), o]); }
+  for (const [pid, list] of byProduct) {
+    const p = prodById.get(pid)!;
+    const pub = p.publishedAt ? new Date(p.publishedAt) : null;
+    const activeDays = Math.max(1, Math.min(90, pub ? Math.floor((today.getTime() - pub.getTime()) / 86400000) : 90));
+    const soldBySize: Record<string, number> = {};
+    for (const [vt, n] of Object.entries(sales[pid] ?? {})) { const sz = canonicalRestockSize(vt); soldBySize[sz] = (soldBySize[sz] ?? 0) + (Number(n) || 0); }
+    const pieces = new Map<string, Piece[]>();
+    for (const o of list) for (const l of o.lines) {
+      const q = Math.max(0, l.qtyOrdered - l.qtyReceived); if (!q) continue;
+      const sz = canonicalRestockSize(l.variantTitle);
+      pieces.set(sz, [...(pieces.get(sz) ?? []), { oid: o.id, ready: AM_READY_DAYS[o.supplierStatus ?? ""] ?? 30, qty: q, cur: o.destination ?? "", fixed: !managed(o) }]);
+    }
+    for (const [sz, lst] of pieces) {
+      // A person's choice stays as it is and counts towards cover.
+      for (const it of lst) if (it.fixed) { put(it.oid, it.cur || "keep_at_factory", sz, it.qty); it.qty = 0; }
+      const rate = (soldBySize[sz] ?? 0) / activeDays;
+      let have = (auStock.get(pid)?.[sz] ?? 0) + (transit.get(pid)?.[sz] ?? 0);
+      const take = (n: number, maxReady: number, bucket: AmBucket) => {
+        const order = [...lst].sort((a, b) => Number(a.cur !== bucket) - Number(b.cur !== bucket) || a.ready - b.ready);
+        for (const it of order) { if (n <= 0) break; if (it.qty <= 0 || it.ready > maxReady) continue; const k = Math.min(n, it.qty); it.qty -= k; n -= k; put(it.oid, bucket, sz, k); }
+      };
+      // person-set AU-bound pieces count as supply
+      for (const o of list) { if (managed(o)) continue; if (o.destination === "keep_at_factory") continue; for (const l of o.lines) if (canonicalRestockSize(l.variantTitle) === sz) have += Math.max(0, l.qtyOrdered - l.qtyReceived); }
+      let covered = have;
+      const airNeed = c5(rate * 90 - covered);
+      take(airNeed, 999, "send_to_au"); covered += airNeed;
+      seas.forEach((s, i) => {
+        const target = i < seas.length - 1 ? seas[i + 1].arr + 14 : s.arr + 90;
+        const need = rate > 0 ? c5(rate * target - covered) : 0;
+        take(need, s.dep, s.dest); covered += need;
+      });
+      for (const it of lst) if (it.qty > 0) { put(it.oid, "rest", sz, it.qty); it.qty = 0; }
+    }
+  }
+  // Turn each order's buckets into changes.
+  const lastSea = seas.length ? seas[seas.length - 1].dest : "send_to_au";
+  const plans: Array<{ id: number; title: string; cur: string; main: AmBucket; splits: Array<{ dest: AmBucket; qtys: Record<string, number> }> }> = [];
+  for (const o of cand) {
+    if (!managed(o)) continue;
+    const a = assign.get(o.id); if (!a) continue;
+    const rest = a.rest ?? {}; delete a.rest;
+    const restTot = Object.values(rest).reduce((s, n) => s + n, 0);
+    if (restTot) { const b = restTot >= 20 ? "keep_at_factory" : lastSea; a[b] = a[b] ?? {}; for (const [sz, q] of Object.entries(rest)) a[b][sz] = (a[b][sz] ?? 0) + q; }
+    const tot = (b: string) => Object.values(a[b] ?? {}).reduce((s, n) => s + n, 0);
+    const keys = Object.keys(a).filter((b) => tot(b) > 0) as AmBucket[];
+    if (!keys.length) continue;
+    const cur = o.destination ?? "";
+    let main = keys.includes(cur as AmBucket) ? (cur as AmBucket) : keys.reduce((x, y) => (tot(y) > tot(x) ? y : x));
+    for (const b of keys) if (b !== main && tot(b) < 5) { for (const [sz, q] of Object.entries(a[b])) a[main][sz] = (a[main][sz] ?? 0) + q; delete a[b]; }
+    if (!a[main]) main = keys[0];
+    const splits = (Object.keys(a) as AmBucket[]).filter((b) => b !== main && tot(b) > 0).map((b) => ({ dest: b, qtys: a[b] }));
+    if (!splits.length && main === cur) continue;
+    plans.push({ id: o.id, title: o.productTitle ?? "", cur, main, splits });
+  }
+  const log = await loadFactoryJson<Array<Record<string, unknown>>>(AUTO_MARK_LOG_KEY, []);
+  const stamp = new Date().toISOString();
+  if (plans.length > AUTO_MARK_MAX_CHANGES) {
+    const entry = { at: stamp, held: true, note: `Would change ${plans.length} orders (more than ${AUTO_MARK_MAX_CHANGES}); nothing changed — needs Koku's review`, plans: plans.slice(0, 200) };
+    await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
+    return { changed: 0, skipped: "too many changes; held for review" };
+  }
+  const nextMap: Record<string, string> = { ...jobMap };
+  const done: Array<Record<string, unknown>> = [];
+  for (const pl of plans) {
+    try {
+      for (const sp of pl.splits) {
+        const newId = await amSplitOrder(pl.id, sp.dest, sp.qtys);
+        if (newId) { nextMap[String(newId)] = sp.dest; done.push({ order: pl.id, newOrder: newId, title: pl.title, dest: sp.dest, qtys: sp.qtys }); }
+      }
+      if (pl.main !== pl.cur) await prisma.supplierOrder.update({ where: { id: pl.id }, data: { destination: pl.main } });
+      nextMap[String(pl.id)] = pl.main;
+      done.push({ order: pl.id, title: pl.title, from: pl.cur || null, to: pl.main });
+    } catch (e) { done.push({ order: pl.id, error: e instanceof Error ? e.message : String(e) }); }
+  }
+  await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_KEY }, create: { key: AUTO_MARK_KEY, value: { ...nextMap, __ranAt: stamp } as unknown as object }, update: { value: { ...nextMap, __ranAt: stamp } as unknown as object } });
+  const entry = { at: stamp, changed: plans.length, changes: done };
+  await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
+  return { changed: plans.length };
+}
+// Same as the portal's "Split to destination": move per-size pieces to a new
+// order (same product/status) with the given destination.
+async function amSplitOrder(orderId: number, destination: string, qtys: Record<string, number>): Promise<number | null> {
+  const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, include: { lines: { orderBy: { id: "asc" } } } });
+  if (!order) return null;
+  const firstLine = new Map<string, (typeof order.lines)[number]>(); const avail = new Map<string, number>();
+  for (const l of order.lines) { const cs = canonicalRestockSize(l.variantTitle); if (!firstLine.has(cs)) firstLine.set(cs, l); avail.set(cs, (avail.get(cs) ?? 0) + l.qtyOrdered); }
+  const create: Array<{ variantId: string; variantTitle: string; sku: string | null; barcode: string | null; qtyOrdered: number; costPrice: number | null }> = [];
+  const ded: Array<{ size: string; qty: number }> = [];
+  for (const [raw, q] of Object.entries(qtys)) {
+    const size = canonicalRestockSize(raw); const move = Math.min(Math.max(0, Math.floor(q)), avail.get(size) ?? 0); if (move <= 0) continue;
+    const src = firstLine.get(size);
+    create.push({ variantId: src?.variantId ?? `${orderId}:${size}`, variantTitle: src?.variantTitle ?? size, sku: src?.sku ?? null, barcode: src?.barcode ?? null, qtyOrdered: move, costPrice: src?.costPrice ?? null });
+    ded.push({ size, qty: move });
+  }
+  const moving = create.reduce((s, l) => s + l.qtyOrdered, 0);
+  if (!moving || moving >= order.totalQty) return null;
+  let newId = 0;
+  await prisma.$transaction(async (tx) => {
+    const c = await tx.supplierOrder.create({ data: { shop: order.shop, poNumber: order.poNumber, supplier: order.supplier, productId: order.productId, productTitle: order.productTitle, productType: order.productType, status: "open", supplierStatus: order.supplierStatus, priority: order.priority, productImageUrl: order.productImageUrl, eta: order.eta, departureDate: null, destination, createdAt: order.createdAt, totalQty: moving, lines: { create } }, select: { id: true } });
+    newId = c.id;
+    for (const d of ded) { let rem = d.qty; for (const l of order.lines.filter((x) => canonicalRestockSize(x.variantTitle) === d.size)) { if (rem <= 0) break; const t = Math.min(rem, l.qtyOrdered); if (t > 0) { await tx.orderLine.update({ where: { id: l.id }, data: { qtyOrdered: l.qtyOrdered - t } }); rem -= t; } } }
+    const sl = await tx.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
+    await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: sl.reduce((s, l) => s + l.qtyOrdered, 0) } });
+  });
+  return newId || null;
+}
 // Build the list every morning at 7 am Adelaide time (~2 am India, so it's
 // ready before the shift starts). Started lazily from the loader; one timer per server.
 const adelaideNow = () => {
@@ -1212,7 +1419,11 @@ function ensureFactoryPlanScheduler() {
       const etdRow = await prisma.portalSetting.findUnique({ where: { key: AUTO_ETD_KEY }, select: { value: true } }).catch(() => null);
       const etdRan = (etdRow?.value as { __ranAt?: string } | null)?.__ranAt;
       const etdVer = (etdRow?.value as { __schedule?: string } | null)?.__schedule;
-      if (!etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
+      const amRow = await prisma.portalSetting.findUnique({ where: { key: AUTO_MARK_KEY }, select: { value: true } }).catch(() => null);
+      const amRan = (amRow?.value as { __ranAt?: string } | null)?.__ranAt;
+      const amDue = !amRan || adelaideDateOf(amRan) !== now.date;
+      if (amDue) await runAutoMarking().catch((e) => console.warn("[auto-mark] failed", e));
+      if (amDue || !etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
       await buildFactoryPlan();
     } catch (e) {
