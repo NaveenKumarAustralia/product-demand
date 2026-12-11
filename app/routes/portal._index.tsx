@@ -1305,89 +1305,112 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
     transit.set(pidNum(o.productId), m);
   }
 
-  type Piece = { oid: number; ready: number; qty: number; cur: string; fixed: boolean };
-  const assign = new Map<number, Record<string, Record<string, number>>>(); // oid -> bucket -> size -> qty
-  const put = (oid: number, b: string, sz: string, q: number) => { if (q <= 0) return; const a = assign.get(oid) ?? {}; a[b] = a[b] ?? {}; a[b][sz] = (a[b][sz] ?? 0) + q; assign.set(oid, a); };
+  // ── Koku's photo rules (12 Dec 2026) ──
+  // • Australia gets ~90 days of stock by AIR; all of a product's Australia-bound
+  //   pieces of one stage travel together in ONE row (no small parts, no sea).
+  // • What Australia doesn't need: if it's ≥20 pcs for the product → Keep at
+  //   factory (may go to the USA later); if less → it just goes with the air.
+  // • Rows of the same product + stage are combined into one row; at most one
+  //   Keep-at-factory part is split off it.
+  // • USA rows, person-set rows and FO-tracked rows are left as they are.
+  const foTracked = new Set<string>();
+  for (const st of FACTORY_STAGES) { const m = await loadFactoryCutting(st).catch(() => ({} as FactoryCutMap)); for (const [oid, sizes] of Object.entries(m)) if (Object.values(sizes ?? {}).some((arr) => Array.isArray(arr) && arr.length)) foTracked.add(String(oid)); }
+  type Step = { kind: "merge"; base: number; other: number } | { kind: "split"; id: number; dest: AmBucket; qtys: Record<string, number> } | { kind: "dest"; id: number; from: string; to: AmBucket };
+  const steps: Step[] = [];
   const byProduct = new Map<string, typeof cand>();
-  for (const o of cand) { const k = pidNum(o.productId); byProduct.set(k, [...(byProduct.get(k) ?? []), o]); }
+  for (const o of cand) { if (o.supplierStatus === "on_cutting") continue; const k = pidNum(o.productId); byProduct.set(k, [...(byProduct.get(k) ?? []), o]); }
+  const lineQty = (o: (typeof cand)[number]) => { const m: Record<string, number> = {}; for (const l of o.lines) { const q = Math.max(0, l.qtyOrdered - l.qtyReceived); if (q) { const sz = canonicalRestockSize(l.variantTitle); m[sz] = (m[sz] ?? 0) + q; } } return m; };
   for (const [pid, list] of byProduct) {
     const p = prodById.get(pid)!;
     const pub = p.publishedAt ? new Date(p.publishedAt) : null;
     const activeDays = Math.max(1, Math.min(90, pub ? Math.floor((today.getTime() - pub.getTime()) / 86400000) : 90));
     const soldBySize: Record<string, number> = {};
     for (const [vt, n] of Object.entries(sales[pid] ?? {})) { const sz = canonicalRestockSize(vt); soldBySize[sz] = (soldBySize[sz] ?? 0) + (Number(n) || 0); }
-    const pieces = new Map<string, Piece[]>();
-    for (const o of list) for (const l of o.lines) {
-      const q = Math.max(0, l.qtyOrdered - l.qtyReceived); if (!q) continue;
-      const sz = canonicalRestockSize(l.variantTitle);
-      pieces.set(sz, [...(pieces.get(sz) ?? []), { oid: o.id, ready: AM_READY_DAYS[o.supplierStatus ?? ""] ?? 30, qty: q, cur: o.destination ?? "", fixed: !managed(o) }]);
-    }
-    for (const [sz, lst] of pieces) {
-      // A person's choice stays as it is and counts towards cover.
-      for (const it of lst) if (it.fixed) { put(it.oid, it.cur || "keep_at_factory", sz, it.qty); it.qty = 0; }
+    const mine = list.filter((o) => managed(o));
+    if (!mine.length) continue;
+    // Supply already headed to Australia from rows we don't touch.
+    const fixedAu: Record<string, number> = {};
+    for (const o of list) if (!managed(o) && o.destination && o.destination !== "keep_at_factory") for (const [sz, q] of Object.entries(lineQty(o))) fixedAu[sz] = (fixedAu[sz] ?? 0) + q;
+    // Group our rows by stage (earliest-ready stage first).
+    const groups = new Map<string, typeof mine>();
+    for (const o of mine) groups.set(o.supplierStatus ?? "", [...(groups.get(o.supplierStatus ?? "") ?? []), o]);
+    const stages = Array.from(groups.keys()).sort((x, y) => (AM_READY_DAYS[x] ?? 30) - (AM_READY_DAYS[y] ?? 30));
+    const pool: Record<string, Record<string, number>> = {}; // stage -> size -> qty
+    for (const st of stages) { pool[st] = {}; for (const o of groups.get(st)!) for (const [sz, q] of Object.entries(lineQty(o))) pool[st][sz] = (pool[st][sz] ?? 0) + q; }
+    const air: Record<string, Record<string, number>> = {}; const rest: Record<string, Record<string, number>> = {};
+    const sizes = new Set<string>(); for (const st of stages) for (const sz of Object.keys(pool[st])) sizes.add(sz);
+    for (const sz of sizes) {
       const rate = (soldBySize[sz] ?? 0) / activeDays;
-      let have = (auStock.get(pid)?.[sz] ?? 0) + (transit.get(pid)?.[sz] ?? 0);
-      const take = (n: number, maxReady: number, bucket: AmBucket) => {
-        const order = [...lst].sort((a, b) => Number(a.cur !== bucket) - Number(b.cur !== bucket) || a.ready - b.ready);
-        for (const it of order) { if (n <= 0) break; if (it.qty <= 0 || it.ready > maxReady) continue; const k = Math.min(n, it.qty); it.qty -= k; n -= k; put(it.oid, bucket, sz, k); }
-        return n; // pieces still missing
-      };
-      // person-set AU-bound pieces count as supply
-      for (const o of list) { if (managed(o)) continue; if (o.destination === "keep_at_factory") continue; for (const l of o.lines) if (canonicalRestockSize(l.variantTitle) === sz) have += Math.max(0, l.qtyOrdered - l.qtyReceived); }
-      let covered = have;
-      const airNeed = c5(rate * 90 - covered);
-      take(airNeed, 999, "send_to_au"); covered += airNeed;
-      seas.forEach((s, i) => {
-        const target = i < seas.length - 1 ? seas[i + 1].arr + 14 : s.arr + 90;
-        const need = rate > 0 ? c5(rate * target - covered) : 0;
-        const missing = take(need, s.dep, s.dest);
-        // Not ready in time for this sea but needed before the next one lands → air.
-        if (missing > 0 && i < seas.length - 1) take(missing, 999, "send_to_au");
-        covered += need;
-      });
-      for (const it of lst) if (it.qty > 0) { put(it.oid, "rest", sz, it.qty); it.qty = 0; }
+      let need = c5(rate * 90 - (auStock.get(pid)?.[sz] ?? 0) - (transit.get(pid)?.[sz] ?? 0) - (fixedAu[sz] ?? 0));
+      for (const st of stages) {
+        const have = pool[st][sz] ?? 0; if (!have) continue;
+        const k = Math.min(need, have); need -= k;
+        air[st] = air[st] ?? {}; rest[st] = rest[st] ?? {};
+        if (k) air[st][sz] = k; if (have - k) rest[st][sz] = have - k;
+      }
+    }
+    const restTotal = stages.reduce((s, st) => s + Object.values(rest[st] ?? {}).reduce((a, b) => a + b, 0), 0);
+    const toFactory = restTotal >= 20;
+    for (const st of stages) {
+      const rows = groups.get(st)!.slice().sort((x, y) => Object.values(lineQty(y)).reduce((a, b) => a + b, 0) - Object.values(lineQty(x)).reduce((a, b) => a + b, 0));
+      const airQ: Record<string, number> = { ...(air[st] ?? {}) };
+      const facQ: Record<string, number> = {};
+      for (const [sz, q] of Object.entries(rest[st] ?? {})) { if (toFactory) facQ[sz] = q; else airQ[sz] = (airQ[sz] ?? 0) + q; }
+      const airTot = Object.values(airQ).reduce((a, b) => a + b, 0), facTot = Object.values(facQ).reduce((a, b) => a + b, 0);
+      // Combine: rows that FO tracks or that sit in a packing list stay as they are.
+      const mergeable = rows.filter((o) => !foTracked.has(String(o.id)));
+      const base = mergeable[0];
+      if (!base) continue;
+      for (const o of mergeable.slice(1)) steps.push({ kind: "merge", base: base.id, other: o.id });
+      const target: AmBucket = airTot >= facTot || airTot > 0 ? "send_to_au" : "keep_at_factory";
+      if (airTot > 0 && facTot > 0) steps.push({ kind: "split", id: base.id, dest: "keep_at_factory", qtys: facQ });
+      steps.push({ kind: "dest", id: base.id, from: base.destination ?? "", to: target });
+      for (const o of rows.filter((r) => foTracked.has(String(r.id)))) if (o.destination !== target && !(facTot > 0 && airTot === 0)) steps.push({ kind: "dest", id: o.id, from: o.destination ?? "", to: target });
     }
   }
-  // Turn each order's buckets into changes.
-  const lastSea = seas.length ? seas[seas.length - 1].dest : "send_to_au";
-  const plans: Array<{ id: number; title: string; cur: string; main: AmBucket; splits: Array<{ dest: AmBucket; qtys: Record<string, number> }> }> = [];
-  for (const o of cand) {
-    if (!managed(o)) continue;
-    const a = assign.get(o.id); if (!a) continue;
-    const rest = a.rest ?? {}; delete a.rest;
-    const restTot = Object.values(rest).reduce((s, n) => s + n, 0);
-    if (restTot) { const b = restTot >= 20 ? "keep_at_factory" : lastSea; a[b] = a[b] ?? {}; for (const [sz, q] of Object.entries(rest)) a[b][sz] = (a[b][sz] ?? 0) + q; }
-    const tot = (b: string) => Object.values(a[b] ?? {}).reduce((s, n) => s + n, 0);
-    const keys = Object.keys(a).filter((b) => tot(b) > 0) as AmBucket[];
-    if (!keys.length) continue;
-    const cur = o.destination ?? "";
-    let main = keys.includes(cur as AmBucket) ? (cur as AmBucket) : keys.reduce((x, y) => (tot(y) > tot(x) ? y : x));
-    for (const b of keys) if (b !== main && tot(b) < 5) { for (const [sz, q] of Object.entries(a[b])) a[main][sz] = (a[main][sz] ?? 0) + q; delete a[b]; }
-    if (!a[main]) main = keys[0];
-    const splits = (Object.keys(a) as AmBucket[]).filter((b) => b !== main && tot(b) > 0).map((b) => ({ dest: b, qtys: a[b] }));
-    if (!splits.length && main === cur) continue;
-    plans.push({ id: o.id, title: o.productTitle ?? "", cur, main, splits });
-  }
+  // Drop no-op destination steps.
+  const plans = steps.filter((st) => !(st.kind === "dest" && st.from === st.to));
   const log = await loadFactoryJson<Array<Record<string, unknown>>>(AUTO_MARK_LOG_KEY, []);
   const stamp = new Date().toISOString();
   const nextMap: Record<string, string> = { ...jobMap };
   const done: Array<Record<string, unknown>> = [];
-  for (const pl of plans) {
+  for (const st of plans) {
     try {
-      for (const sp of pl.splits) {
-        const newId = await amSplitOrder(pl.id, sp.dest, sp.qtys);
-        if (newId) { nextMap[String(newId)] = sp.dest; done.push({ order: pl.id, newOrder: newId, title: pl.title, dest: sp.dest, qtys: sp.qtys }); }
-      }
-      if (pl.main !== pl.cur) await prisma.supplierOrder.update({ where: { id: pl.id }, data: { destination: pl.main } });
-      nextMap[String(pl.id)] = pl.main;
-      done.push({ order: pl.id, title: pl.title, from: pl.cur || null, to: pl.main });
-    } catch (e) { done.push({ order: pl.id, error: e instanceof Error ? e.message : String(e) }); }
+      if (st.kind === "merge") { const ok = await amMergeInto(st.base, st.other); if (ok) { delete nextMap[String(st.other)]; done.push({ merged: st.other, into: st.base }); } }
+      else if (st.kind === "split") { const newId = await amSplitOrder(st.id, st.dest, st.qtys); if (newId) { nextMap[String(newId)] = st.dest; done.push({ order: st.id, newOrder: newId, dest: st.dest, qtys: st.qtys }); } }
+      else { await prisma.supplierOrder.update({ where: { id: st.id }, data: { destination: st.to, departureDate: null } }); nextMap[String(st.id)] = st.to; done.push({ order: st.id, from: st.from || null, to: st.to }); }
+    } catch (e) { done.push({ step: st, error: e instanceof Error ? e.message : String(e) }); }
   }
+  // Every row we now manage keeps our mark (so tomorrow it is ours to adjust).
+  for (const st of plans) if (st.kind === "dest") nextMap[String(st.id)] = st.to;
   await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_KEY }, create: { key: AUTO_MARK_KEY, value: { ...nextMap, __ranAt: stamp, __version: AUTO_MARK_VERSION } as unknown as object }, update: { value: { ...nextMap, __ranAt: stamp, __version: AUTO_MARK_VERSION } as unknown as object } });
-  const entry = { at: stamp, changed: plans.length, changes: done };
+  const entry = { at: stamp, changed: done.length, changes: done };
   console.log("[auto-mark] changes", JSON.stringify(done).slice(0, 20000));
   await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
-  return { changed: plans.length };
+  return { changed: done.length };
+}
+// Combine two rows of the same product + stage: move the other row's pieces into
+// the base row and remove the other row (same as the portal's "undo split").
+async function amMergeInto(baseId: number, otherId: number): Promise<boolean> {
+  const [base, other] = await Promise.all([
+    prisma.supplierOrder.findUnique({ where: { id: baseId }, include: { lines: true } }),
+    prisma.supplierOrder.findUnique({ where: { id: otherId }, include: { lines: true } }),
+  ]);
+  if (!base || !other || base.productId !== other.productId || base.supplierStatus !== other.supplierStatus || other.packingListId || base.packingListId) return false;
+  await prisma.$transaction(async (tx) => {
+    for (const l of other.lines) {
+      const add = Math.max(0, l.qtyOrdered - (l.qtyReceived ?? 0)); if (!add) continue;
+      const size = canonicalRestockSize(l.variantTitle);
+      const target = base.lines.find((x) => canonicalRestockSize(x.variantTitle) === size);
+      if (target) { await tx.orderLine.update({ where: { id: target.id }, data: { qtyOrdered: { increment: add } } }); }
+      else { const c = await tx.orderLine.create({ data: { orderId: baseId, variantId: l.variantId ?? `${baseId}:${size}`, variantTitle: l.variantTitle, sku: l.sku, barcode: l.barcode, qtyOrdered: add, costPrice: l.costPrice } }); base.lines.push(c as (typeof base.lines)[number]); }
+    }
+    await tx.portalMessage.deleteMany({ where: { orderId: otherId } }).catch(() => {});
+    await tx.supplierOrder.delete({ where: { id: otherId } });
+    const sl = await tx.orderLine.findMany({ where: { orderId: baseId }, select: { qtyOrdered: true } });
+    await tx.supplierOrder.update({ where: { id: baseId }, data: { totalQty: sl.reduce((s, x) => s + x.qtyOrdered, 0) } });
+  });
+  return true;
 }
 // Same as the portal's "Split to destination": move per-size pieces to a new
 // order (same product/status) with the given destination.
