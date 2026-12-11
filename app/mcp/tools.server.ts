@@ -1298,7 +1298,7 @@ const autoTools: ToolDef[] = [
         const ai = await lastAiDestination(id);
         // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
         // too (USA / sea part out of them) — only when the caller says so.
-        const personAuOk = current === "send_to_au" && args.allow_person_au === true;
+        const personAuOk = current === "send_to_au" && (args.allow_person_au === true || String(args.allow_person_au).toLowerCase() === "true");
         if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
       if ((d || null) === current) return { structured: { status: "unchanged", order_id: id, destination: current }, text: `Order #${id} already ${current ?? "(none)"}` };
@@ -1340,7 +1340,7 @@ const autoTools: ToolDef[] = [
         const ai = await lastAiDestination(id);
         // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
         // too (USA / sea part out of them) — only when the caller says so.
-        const personAuOk = current === "send_to_au" && args.allow_person_au === true;
+        const personAuOk = current === "send_to_au" && (args.allow_person_au === true || String(args.allow_person_au).toLowerCase() === "true");
         if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
       const SPLIT_DESTS = ["keep_at_factory", "send_to_us", "aus_sea_jan", "send_to_aus_sea", "send_to_au"];
