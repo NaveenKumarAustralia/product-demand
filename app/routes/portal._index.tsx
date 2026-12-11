@@ -1110,11 +1110,14 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
 // shipment after it's ready. ETDs a person typed are never changed — only the
 // ones this job set (remembered in AUTO_ETD_KEY) are updated.
 const AUTO_ETD_KEY = "auto-etd-v1";
+// Sea dates Koku gave on 11 Dec 2026: Dec 25, Jan 25, 15 Mar, 5 Aug (Aug
+// lands ~19 Oct, before the November sale).
 const SEA_SHIPMENTS: Record<string, string[]> = {
-  send_to_aus_sea: ["2026-12-20"],
-  aus_sea_jan: ["2027-01-20"],
+  send_to_aus_sea: ["2026-12-25"],
+  aus_sea_jan: ["2027-01-25"],
 };
-const SEA_LATER = ["2027-03-15", "2027-08-15"];
+const SEA_LATER = ["2027-03-15", "2027-08-05"];
+const ETD_SCHEDULE_VERSION = "2026-12-11b";
 const USA_AIR = "2027-01-20";
 const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
 // Rough days of work left from each stage to Ready.
@@ -1181,7 +1184,7 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
       updated++;
     }
   }
-  await prisma.portalSetting.upsert({ where: { key: AUTO_ETD_KEY }, create: { key: AUTO_ETD_KEY, value: { ...next, __ranAt: new Date().toISOString() } as unknown as object }, update: { value: { ...next, __ranAt: new Date().toISOString() } as unknown as object } });
+  await prisma.portalSetting.upsert({ where: { key: AUTO_ETD_KEY }, create: { key: AUTO_ETD_KEY, value: { ...next, __ranAt: new Date().toISOString(), __schedule: ETD_SCHEDULE_VERSION } as unknown as object }, update: { value: { ...next, __ranAt: new Date().toISOString(), __schedule: ETD_SCHEDULE_VERSION } as unknown as object } });
   return { updated, skippedManual };
 }
 // Build the list every morning at 7 am Adelaide time (~2 am India, so it's
@@ -1205,7 +1208,8 @@ function ensureFactoryPlanScheduler() {
       const builtAt = (row?.value as { builtAt?: string } | null)?.builtAt;
       const etdRow = await prisma.portalSetting.findUnique({ where: { key: AUTO_ETD_KEY }, select: { value: true } }).catch(() => null);
       const etdRan = (etdRow?.value as { __ranAt?: string } | null)?.__ranAt;
-      if (!etdRan || adelaideDateOf(etdRan) !== now.date) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
+      const etdVer = (etdRow?.value as { __schedule?: string } | null)?.__schedule;
+      if (!etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
       await buildFactoryPlan();
     } catch (e) {
