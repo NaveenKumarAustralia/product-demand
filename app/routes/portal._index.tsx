@@ -2361,6 +2361,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     : 0;
   // Pop-up on opening the portal: open notes/tasks assigned to me.
   const allTasksForMe = currentUser ? await readAllCollectionTasks().catch(() => []) : [];
+  // Open items on the shared Collections to-do list (badge on the To-do button).
+  const todoOpenCount = allTasksForMe.filter((t) => t.scopeType === "group" && t.scopeId === "__todo" && !t.done).length;
   const myOpenTasks = currentUser
     ? allTasksForMe
         .filter((t) => t.assigneeId === currentUser.id && !t.done)
@@ -2571,6 +2573,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const collectionGroupCoverIndex = isCollectionsPage ? normalizeGroupCoverIndex(wrap(GROUP_COVER_INDEX_KEY)?.value) : {};
   // Shared Collections to-do list: saved order + collection links.
   const collectionsTodoMeta = (page === "collections" || page === "collections-yearly") ? normalizeCollectionsTodoMeta(wrap(COLLECTIONS_TODO_META_KEY)?.value) : { order: [], links: {} };
+  // Print sheets a to-do can link to (names only).
+  const todoSheets: Array<{ id: number; name: string }> = (page === "collections" || page === "collections-yearly")
+    ? await prisma.collection.findMany({ where: { kind: "collection" }, select: { id: true, name: true }, orderBy: { name: "asc" } }).catch(() => [])
+    : [];
   // Fill covers for coverless sheets that now have model photos (throttled,
   // runs in the background so the page isn't held up).
   if (page === "collections") void backfillAutoCovers().catch((e) => console.warn("[covers] backfill failed:", e));
@@ -2769,6 +2775,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     collectionGroupCoverIndex,
     collectionPrints,
     collectionsTodoMeta,
+    todoSheets,
+    todoOpenCount,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -9770,14 +9778,15 @@ const COLLECTION_GROUPS_KEY = "collections-groups-v1";
 // tile. Optional — falls back to the first member that has a thumbnail.
 // parentId: the group this group lives inside (undefined = top level).
 const COLLECTIONS_TODO_META_KEY = "collections-todo-meta-v1";
-function normalizeCollectionsTodoMeta(value: unknown): { order: string[]; links: Record<string, { id: string; name: string }> } {
+function normalizeCollectionsTodoMeta(value: unknown): { order: string[]; links: Record<string, { id: string; name: string; kind: "collection" | "sheet" }> } {
   const v = (value && typeof value === "object" ? value : {}) as { order?: unknown; links?: unknown };
   const order = Array.isArray(v.order) ? v.order.filter((x): x is string => typeof x === "string").slice(0, 2000) : [];
-  const links: Record<string, { id: string; name: string }> = {};
+  const links: Record<string, { id: string; name: string; kind: "collection" | "sheet" }> = {};
   if (v.links && typeof v.links === "object") {
     for (const [k, l] of Object.entries(v.links as Record<string, unknown>)) {
       const o = l as { id?: unknown; name?: unknown };
-      if (o && typeof o.id === "string" && typeof o.name === "string") links[k] = { id: o.id, name: o.name.slice(0, 200) };
+      const kind = (o as { kind?: unknown }).kind === "sheet" ? "sheet" as const : "collection" as const;
+      if (o && typeof o.id === "string" && typeof o.name === "string") links[k] = { id: o.id, name: o.name.slice(0, 200), kind };
     }
   }
   return { order, links };
@@ -16314,6 +16323,8 @@ export default function PortalDashboard() {
     collectionGroupCoverIndex,
     collectionPrints,
     collectionsTodoMeta,
+    todoSheets,
+    todoOpenCount,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -17243,6 +17254,13 @@ export default function PortalDashboard() {
                   </button>
                 );
               })()}
+              {/* To-do — the shared Collections to-do list, as a pop-up on every Collections page. */}
+              {currentUser && (page === "collections" || page === "collections-yearly") && (
+                <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-todo"))} title="Collections to-do list"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
+                  ✅ To-do{(todoOpenCount ?? 0) > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{todoOpenCount}</span> : null}
+                </button>
+              )}
               {(page === "restock" || page === "usa-stock" || page === "packing" || page === "fabric" || page === "productinfo" || page === "samples") && (
                 <label style={s.filterLabel}>
                   Search
@@ -17344,6 +17362,9 @@ export default function PortalDashboard() {
               >✨ AI</button>
               <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
               <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
+              {(page === "collections" || page === "collections-yearly") && (
+                <CollectionsTodoPopup users={users} currentUser={currentUser} groups={collectionNavGroups ?? []} sheets={todoSheets ?? []} initialMeta={collectionsTodoMeta ?? { order: [], links: {} }} />
+              )}
               <ThreadPanel users={users} currentUser={currentUser} />
               <CollectionHubDrawer users={users} currentUser={currentUser} />
               <ColourPrintsModal />
@@ -18853,11 +18874,15 @@ function CollectionChecklistPreview({ groupId }: { groupId: string }) {
 // The shared Collections to-do list uses the same checklist, with extras: drag
 // to reorder, a link to a collection on each line, overdue dates in red and a
 // "Just mine" filter. Order and links are kept in COLLECTIONS_TODO_META_KEY.
-type CollectionsTodoMeta = { order: string[]; links: Record<string, { id: string; name: string }> };
+type CollectionsTodoLink = { id: string; name: string; kind?: "collection" | "sheet" };
+type CollectionsTodoMeta = { order: string[]; links: Record<string, CollectionsTodoLink> };
+const todoLinkHref = (l: CollectionsTodoLink) => l.kind === "sheet"
+  ? `/portal?page=collections&collectionId=${encodeURIComponent(l.id)}`
+  : `/portal?page=collections&groupId=${encodeURIComponent(l.id)}`;
 const COLLECTIONS_TODO_SCOPE = "__todo";
 function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, inline = false, todo }: {
   groupId: string; groupName: string; users: PortalUser[]; onClose?: () => void; onOpenHub?: () => void; inline?: boolean;
-  todo?: { collections: Array<{ id: string; name: string }>; meta: CollectionsTodoMeta; saveMeta: (m: CollectionsTodoMeta) => void; currentUserId: string | null; currentUserName: string | null };
+  todo?: { collections: CollectionsTodoLink[]; meta: CollectionsTodoMeta; saveMeta: (m: CollectionsTodoMeta) => void; currentUserId: string | null; currentUserName: string | null };
 }) {
   const { tasks, replies, post } = useCollectionChecklist(groupId);
   const [justMine, setJustMine] = useState(false);
@@ -18922,7 +18947,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
     ordered.splice(Math.max(0, ordered.indexOf(targetId)), 0, dragId);
     todo.saveMeta({ ...todo.meta, order: ordered });
   };
-  const setLink = (taskId: string, c: { id: string; name: string } | null) => {
+  const setLink = (taskId: string, c: CollectionsTodoLink | null) => {
     if (!todo) return;
     const links = { ...todo.meta.links };
     if (c) links[taskId] = c; else delete links[taskId];
@@ -18958,7 +18983,15 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
           <div style={{ display: "flex", gap: 6, flexShrink: 0, justifyContent: "flex-end", alignItems: "center", marginTop: 1 }}>
             {todo && (() => {
               const link = todo.meta.links[t.id];
-              return <button type="button" onClick={() => { setMenu(menu?.id === t.id && menu.kind === "link" ? null : { id: t.id, kind: "link" }); setLinkSearch(""); }} style={{ ...lineChip, background: link ? "#f0fdfa" : "transparent", color: link ? "#0f766e" : "#a8a29e", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis" }}>🔗 {link ? link.name : "Link"}</button>;
+              const toggleMenu = () => { setMenu(menu?.id === t.id && menu.kind === "link" ? null : { id: t.id, kind: "link" }); setLinkSearch(""); };
+              if (!link) return <button type="button" onClick={toggleMenu} style={{ ...lineChip, background: "transparent", color: "#a8a29e" }}>🔗 Link</button>;
+              // Linked: the name goes straight there; ▾ changes or removes the link.
+              return (
+                <span style={{ ...lineChip, background: "#f0fdfa", color: "#0f766e", padding: 0, gap: 0, cursor: "default" }}>
+                  <a href={todoLinkHref(link)} title={`Open ${link.name}`} style={{ color: "inherit", textDecoration: "none", padding: "4px 4px 4px 12px", maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{link.kind === "sheet" ? "📄" : "📁"} {link.name} →</a>
+                  <button type="button" onClick={toggleMenu} title="Change link" style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", padding: "4px 10px 4px 4px", fontSize: 12 }}>▾</button>
+                </span>
+              );
             })()}
             {(() => {
               const overdue = Boolean(t.due && t.due < todayIso);
@@ -18992,17 +19025,17 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
         {todo && menu?.id === t.id && menu.kind === "link" && (() => {
           const link = todo.meta.links[t.id];
           const q = linkSearch.trim().toLowerCase();
-          const options = todo.collections.filter((c) => !q || c.name.toLowerCase().includes(q)).slice(0, 30);
+          const options = todo.collections.filter((c) => !q || c.name.toLowerCase().includes(q)).slice(0, 40);
           return (
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                {link && <a href={`/portal?page=collections&groupId=${encodeURIComponent(link.id)}`} style={{ ...chip, background: "#0f766e", color: "#fff", textDecoration: "none", padding: "4px 12px", fontSize: 13 }}>Open {link.name} →</a>}
+                {link && <a href={todoLinkHref(link)} style={{ ...chip, background: "#0f766e", color: "#fff", textDecoration: "none", padding: "4px 12px", fontSize: 13 }}>Open {link.name} →</a>}
                 {link && <button type="button" onClick={() => setLink(t.id, null)} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Unlink</button>}
-                <input autoFocus value={linkSearch} onChange={(e) => setLinkSearch(e.target.value)} placeholder="Find a collection…" style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
+                <input autoFocus value={linkSearch} onChange={(e) => setLinkSearch(e.target.value)} placeholder="Find a collection or sheet…" style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end", maxWidth: 640 }}>
                 {options.map((c) => (
-                  <button key={c.id} type="button" onClick={() => setLink(t.id, c)} style={{ ...chip, background: link?.id === c.id ? "#0f766e" : "#f0fdfa", color: link?.id === c.id ? "#fff" : "#0f766e" }}>{c.name}</button>
+                  <button key={`${c.kind ?? "collection"}:${c.id}`} type="button" onClick={() => setLink(t.id, c)} style={{ ...chip, background: link?.id === c.id && (link.kind ?? "collection") === (c.kind ?? "collection") ? "#0f766e" : c.kind === "sheet" ? "#f8fafc" : "#f0fdfa", color: link?.id === c.id && (link.kind ?? "collection") === (c.kind ?? "collection") ? "#fff" : "#0f766e" }}>{c.kind === "sheet" ? "📄 " : "📁 "}{c.name}</button>
                 ))}
                 {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No collection matches</span>}
               </div>
@@ -19075,9 +19108,10 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
 }
 
 // The shared Collections to-do list (Yearly overview and each year page).
-function CollectionsTodoList({ users, currentUser: currentUserProp, groups, initialMeta }: {
+function CollectionsTodoList({ users, currentUser: currentUserProp, groups, initialMeta, sheets = [], onClose }: {
   users: PortalUser[]; currentUser: PortalUser | null | undefined;
   groups: Array<{ id: string; name: string; parentId?: string; hidden?: boolean }>; initialMeta: CollectionsTodoMeta;
+  sheets?: Array<{ id: number; name: string }>; onClose?: () => void;
 }) {
   const loaderData = useLoaderData<typeof loader>() as { currentUser?: PortalUser | null };
   const currentUser = currentUserProp === undefined ? (loaderData.currentUser ?? null) : currentUserProp;
@@ -19088,14 +19122,29 @@ function CollectionsTodoList({ users, currentUser: currentUserProp, groups, init
     fetcher.submit({ intent: "collections_todo_meta", meta: JSON.stringify(m) }, { method: "post", action: "/portal" });
   };
   // Collections to link: every visible folder except the year folders.
-  const collections = groups
-    .filter((g) => !g.hidden && !(!g.parentId && /\b20\d\d\b/.test(g.name)))
-    .map((g) => ({ id: g.id, name: g.name }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const collections: CollectionsTodoLink[] = [
+    ...groups
+      .filter((g) => !g.hidden && !(!g.parentId && /\b20\d\d\b/.test(g.name)))
+      .map((g) => ({ id: g.id, name: g.name, kind: "collection" as const }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+    ...sheets.map((sh) => ({ id: String(sh.id), name: sh.name, kind: "sheet" as const })),
+  ];
   return (
-    <CollectionChecklist groupId={COLLECTIONS_TODO_SCOPE} groupName="Collections to-do" users={users} inline
+    <CollectionChecklist groupId={COLLECTIONS_TODO_SCOPE} groupName="Collections to-do" users={users} inline={!onClose} onClose={onClose}
       todo={{ collections, meta, saveMeta, currentUserId: currentUser?.id ?? null, currentUserName: currentUser?.name ?? null }} />
   );
+}
+
+// ✅ To-do button → the shared to-do list as a pop-up over any Collections page.
+function CollectionsTodoPopup(props: { users: PortalUser[]; currentUser: PortalUser | null; groups: Array<{ id: string; name: string; parentId?: string; hidden?: boolean }>; sheets: Array<{ id: number; name: string }>; initialMeta: CollectionsTodoMeta }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const onOpen = () => setOpen(true);
+    window.addEventListener("ke-open-todo", onOpen);
+    return () => window.removeEventListener("ke-open-todo", onOpen);
+  }, []);
+  if (!open) return null;
+  return <CollectionsTodoList {...props} onClose={() => setOpen(false)} />;
 }
 
 // "Overview / To-do" (Yearly overview) or "Collections / To-do" (year pages).
