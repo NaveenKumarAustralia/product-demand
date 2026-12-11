@@ -23950,7 +23950,22 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
             <div style={{ ...s.productInfoList, gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}>
               {/* Notes for the open collection — always the first tile. A
                   notes-app style checklist: dot points, dates, @assign, tick off. */}
-              {openGroup && !showHidden && (
+              {/* Year pages: the first tile is that year's Yearly overview. */}
+              {openGroup && !showHidden && isYearPage && (() => {
+                const yr = openGroup.name.match(/\b(20\d\d)\b/)?.[1] ?? "";
+                const href = `/portal?page=collections-yearly&ccYears=${yr}`;
+                return (
+                  <a key="year-overview-tile" href={href} title={`${yr} yearly overview`} style={{ ...s.productStyleCard, cursor: "pointer", position: "relative", textDecoration: "none", color: "inherit" }}>
+                    <div style={{ ...s.productStyleImageWrap, aspectRatio: "1.3 / 1.55", position: "relative", background: "linear-gradient(160deg, #ecfdf5, #ccfbf1)", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, padding: 12, boxSizing: "border-box", borderTop: "4px solid #0f766e" }}>
+                      <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#0f766e" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden><rect x="3" y="4.5" width="18" height="16" rx="2" /><path d="M3 9.5h18M8 3v3M16 3v3M7 13.5h3M7 17h3M14 13.5h3" /></svg>
+                      <div style={{ fontSize: 26, fontWeight: 800, color: "#0f766e" }}>{yr}</div>
+                      <div style={{ fontSize: 12, color: "#115e59", textAlign: "center" }}>Release calendar · month by month</div>
+                    </div>
+                    <div style={{ padding: "6px 6px 4px", textAlign: "center", fontSize: 12, fontWeight: 700, color: "#0f766e" }}>Yearly overview</div>
+                  </a>
+                );
+              })()}
+              {openGroup && !showHidden && !isYearPage && (
                 <div key="notes-tile" role="button" tabIndex={0}
                   onClick={() => setChecklistGroupId(openGroup.id)}
                   onKeyDown={(e) => { if (e.key === "Enter") setChecklistGroupId(openGroup.id); }}
