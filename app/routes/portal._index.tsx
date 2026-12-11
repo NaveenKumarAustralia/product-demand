@@ -1316,7 +1316,11 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
   // • USA rows, person-set rows and FO-tracked rows are left as they are.
   const foTracked = new Set<string>();
   for (const st of FACTORY_STAGES) { const m = await loadFactoryCutting(st).catch(() => ({} as FactoryCutMap)); for (const [oid, sizes] of Object.entries(m)) if (Object.values(sizes ?? {}).some((arr) => Array.isArray(arr) && arr.length)) foTracked.add(String(oid)); }
-  type Step = { kind: "merge"; base: number; other: number } | { kind: "split"; id: number; dest: AmBucket; qtys: Record<string, number> } | { kind: "dest"; id: number; from: string; to: AmBucket };
+  type Step = { kind: "merge"; base: number; other: number } | { kind: "split"; id: number; dest: AmBucket; qtys: Record<string, number> } | { kind: "dest"; id: number; from: string; to: AmBucket } | { kind: "usa"; id: number; qtys: Record<string, number>; into: number | null };
+  // USA rows (any stage, not In Shipment) per product: Koku's USA top-up (12 Dec 2026).
+  const isUsa = (d: string | null) => d === "send_to_us" || d === "send_to_usa";
+  const usaRows = new Map<string, typeof orders>();
+  for (const o of orders) if (isUsa(o.destination) && (o.supplier ?? "").trim().toUpperCase() !== "JJ") { const k = pidNum(o.productId); usaRows.set(k, [...(usaRows.get(k) ?? []), o]); }
   const steps: Step[] = [];
   const byProduct = new Map<string, typeof cand>();
   for (const o of cand) { if (o.supplierStatus === "on_cutting") continue; const k = pidNum(o.productId); byProduct.set(k, [...(byProduct.get(k) ?? []), o]); }
@@ -1338,6 +1342,27 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
     const stages = Array.from(groups.keys()).sort((x, y) => (AM_READY_DAYS[x] ?? 30) - (AM_READY_DAYS[y] ?? 30));
     const pool: Record<string, Record<string, number>> = {}; // stage -> size -> qty
     for (const st of stages) { pool[st] = {}; for (const o of groups.get(st)!) for (const [sz, q] of Object.entries(lineQty(o))) pool[st][sz] = (pool[st][sz] ?? 0) + q; }
+    // USA top-up (Koku, Nora Pants Shikari / Tulsi Sahara): when a style already
+    // has USA rows, the USA should hold about 5 of each size S–2XL and 3 of XS
+    // and 3XL. Missing pieces come out of our Australia-bound rows first.
+    const usTake: Record<string, Record<string, number>> = {};
+    const usList = usaRows.get(pid) ?? [];
+    if (usList.length) {
+      const usHave: Record<string, number> = {};
+      for (const o of usList) for (const [sz, q] of Object.entries(lineQty(o))) usHave[sz] = (usHave[sz] ?? 0) + q;
+      const allSizes = new Set<string>(); for (const st of stages) for (const sz of Object.keys(pool[st])) allSizes.add(sz);
+      for (const sz of allSizes) {
+        let want = Math.max(0, (sz === "XS" || sz === "3XL" ? 3 : 5) - (usHave[sz] ?? 0));
+        // Prefer a stage that already has a USA row (so it joins that row).
+        const order = stages.slice().sort((a, b) => Number(usList.some((u) => u.supplierStatus === b)) - Number(usList.some((u) => u.supplierStatus === a)));
+        for (const st of order) {
+          if (!want) break;
+          const k = Math.min(want, pool[st][sz] ?? 0); if (!k) continue;
+          pool[st][sz] -= k; if (!pool[st][sz]) delete pool[st][sz]; want -= k;
+          (usTake[st] ??= {})[sz] = ((usTake[st] ?? {})[sz] ?? 0) + k;
+        }
+      }
+    }
     const air: Record<string, Record<string, number>> = {}; const rest: Record<string, Record<string, number>> = {};
     const sizes = new Set<string>(); for (const st of stages) for (const sz of Object.keys(pool[st])) sizes.add(sz);
     for (const sz of sizes) {
@@ -1363,6 +1388,10 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
       const base = mergeable[0];
       if (!base) continue;
       for (const o of mergeable.slice(1)) steps.push({ kind: "merge", base: base.id, other: o.id });
+      if (usTake[st] && Object.keys(usTake[st]).length) {
+        const usHome = usList.find((u) => u.supplierStatus === st && !u.packingListId && !foTracked.has(String(u.id)));
+        steps.push({ kind: "usa", id: base.id, qtys: usTake[st], into: usHome?.id ?? null });
+      }
       const target: AmBucket = airTot >= facTot || airTot > 0 ? "send_to_au" : "keep_at_factory";
       if (airTot > 0 && facTot > 0) steps.push({ kind: "split", id: base.id, dest: "keep_at_factory", qtys: facQ });
       // A row a person set for the same product, stage and destination is the
@@ -1382,6 +1411,7 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
   for (const st of plans) {
     try {
       if (st.kind === "merge") { const ok = await amMergeInto(st.base, st.other); if (ok) { delete nextMap[String(st.other)]; done.push({ merged: st.other, into: st.base }); } }
+      else if (st.kind === "usa") { const newId = await amSplitOrder(st.id, "send_to_us", st.qtys); if (newId) { if (st.into && (await amMergeInto(st.into, newId))) done.push({ order: st.id, toUsa: st.qtys, into: st.into }); else { nextMap[String(newId)] = "send_to_us"; done.push({ order: st.id, newOrder: newId, dest: "send_to_us", qtys: st.qtys }); } } }
       else if (st.kind === "split") { const newId = await amSplitOrder(st.id, st.dest, st.qtys); if (newId) { nextMap[String(newId)] = st.dest; done.push({ order: st.id, newOrder: newId, dest: st.dest, qtys: st.qtys }); } }
       else { await prisma.supplierOrder.update({ where: { id: st.id }, data: { destination: st.to, departureDate: null } }); nextMap[String(st.id)] = st.to; done.push({ order: st.id, from: st.from || null, to: st.to }); }
     } catch (e) { done.push({ step: st, error: e instanceof Error ? e.message : String(e) }); }
