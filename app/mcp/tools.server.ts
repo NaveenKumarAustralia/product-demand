@@ -1273,6 +1273,7 @@ const autoTools: ToolDef[] = [
         order_id: { type: "integer" },
         destination: { type: "string", description: "send_to_au, send_to_us, keep_at_factory, send_to_aus_sea or aus_sea_jan; empty string clears an AI-set destination" },
         reason: { type: "string", maxLength: 500 },
+        allow_person_au: { type: "boolean", description: "true = also act on an order a person marked send_to_au (Koku allowed this on 11 Dec 2026 for the AU / USA / sea split)" },
       },
       required: ["order_id", "destination"],
       additionalProperties: false,
@@ -1295,7 +1296,10 @@ const autoTools: ToolDef[] = [
       if (current === "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
       if (current) {
         const ai = await lastAiDestination(id);
-        if (ai === undefined || ai !== current) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
+        // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
+        // too (USA / sea part out of them) — only when the caller says so.
+        const personAuOk = current === "send_to_au" && args.allow_person_au === true;
+        if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
       if ((d || null) === current) return { structured: { status: "unchanged", order_id: id, destination: current }, text: `Order #${id} already ${current ?? "(none)"}` };
       const reason = typeof args.reason === "string" ? args.reason.slice(0, 500) : undefined;
@@ -1316,6 +1320,7 @@ const autoTools: ToolDef[] = [
         destination: { type: "string", description: "Destination of the split-off part: keep_at_factory (default), send_to_us, aus_sea_jan or send_to_aus_sea" },
         remaining_destination: { type: "string", description: "Destination of what stays on the original order: send_to_au (default), send_to_us, keep_at_factory, aus_sea_jan or send_to_aus_sea" },
         reason: { type: "string", maxLength: 500 },
+        allow_person_au: { type: "boolean", description: "true = also act on an order a person marked send_to_au (Koku allowed this on 11 Dec 2026 for the AU / USA / sea split)" },
       },
       required: ["order_id", "factory_qtys"],
       additionalProperties: false,
@@ -1333,7 +1338,10 @@ const autoTools: ToolDef[] = [
       if (current === "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
       if (current) {
         const ai = await lastAiDestination(id);
-        if (ai === undefined || ai !== current) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
+        // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
+        // too (USA / sea part out of them) — only when the caller says so.
+        const personAuOk = current === "send_to_au" && args.allow_person_au === true;
+        if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
       const SPLIT_DESTS = ["keep_at_factory", "send_to_us", "aus_sea_jan", "send_to_aus_sea", "send_to_au"];
       const newDest = String(args.destination ?? "keep_at_factory").trim() || "keep_at_factory";
