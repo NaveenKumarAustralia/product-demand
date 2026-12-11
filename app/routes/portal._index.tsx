@@ -1205,6 +1205,8 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
 // this job's own marks are changed). Every change is logged (auto-mark-log-v1).
 const AUTO_MARK_KEY = "auto-mark-v1";
 const AUTO_MARK_LOG_KEY = "auto-mark-log-v1";
+// Bump to make the job run again right away (rules changed).
+const AUTO_MARK_VERSION = "2026-12-11b";
 
 const AM_READY_DAYS: Record<string, number> = { ...ETD_DAYS_LEFT, on_cutting: 30 };
 const AM_SEA_TRANSIT = 75;
@@ -1370,7 +1372,7 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
       done.push({ order: pl.id, title: pl.title, from: pl.cur || null, to: pl.main });
     } catch (e) { done.push({ order: pl.id, error: e instanceof Error ? e.message : String(e) }); }
   }
-  await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_KEY }, create: { key: AUTO_MARK_KEY, value: { ...nextMap, __ranAt: stamp } as unknown as object }, update: { value: { ...nextMap, __ranAt: stamp } as unknown as object } });
+  await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_KEY }, create: { key: AUTO_MARK_KEY, value: { ...nextMap, __ranAt: stamp, __version: AUTO_MARK_VERSION } as unknown as object }, update: { value: { ...nextMap, __ranAt: stamp, __version: AUTO_MARK_VERSION } as unknown as object } });
   const entry = { at: stamp, changed: plans.length, changes: done };
   console.log("[auto-mark] changes", JSON.stringify(done).slice(0, 20000));
   await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
@@ -1427,7 +1429,8 @@ function ensureFactoryPlanScheduler() {
       const etdVer = (etdRow?.value as { __schedule?: string } | null)?.__schedule;
       const amRow = await prisma.portalSetting.findUnique({ where: { key: AUTO_MARK_KEY }, select: { value: true } }).catch(() => null);
       const amRan = (amRow?.value as { __ranAt?: string } | null)?.__ranAt;
-      const amDue = !amRan || adelaideDateOf(amRan) !== now.date;
+      const amVer = (amRow?.value as { __version?: string } | null)?.__version;
+      const amDue = !amRan || adelaideDateOf(amRan) !== now.date || amVer !== AUTO_MARK_VERSION;
       if (amDue) await runAutoMarking().then((r) => console.log("[auto-mark] done", JSON.stringify(r))).catch((e) => console.warn("[auto-mark] failed", e));
       if (amDue || !etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
@@ -1439,6 +1442,9 @@ function ensureFactoryPlanScheduler() {
   setTimeout(tick, 60_000);
   setInterval(tick, 15 * 60 * 1000);
 }
+
+// Start the morning jobs as soon as the server boots (not only on first page view).
+if (typeof window === "undefined") { try { ensureFactoryPlanScheduler(); } catch { /* ignore */ } }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   ensureFactoryPlanScheduler();
