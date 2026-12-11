@@ -1219,6 +1219,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     COLLECTION_FABRIC_LINK_KEY,
     COLLECTION_GROUPS_KEY,
     AUTO_COVERS_KEY,
+    COLLECTIONS_TODO_META_KEY,
     GROUP_COVER_INDEX_KEY,
     COLLECTION_TILE_ORDER_KEY,
     INR_AUD_CACHE_KEY,
@@ -2568,6 +2569,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // collection's cover) and picked collection-folder covers (cache-bust stamps).
   const collectionAutoCoverIds = isCollectionsPage ? normalizeAutoCoverIds(wrap(AUTO_COVERS_KEY)?.value) : [];
   const collectionGroupCoverIndex = isCollectionsPage ? normalizeGroupCoverIndex(wrap(GROUP_COVER_INDEX_KEY)?.value) : {};
+  // Shared Collections to-do list: saved order + collection links.
+  const collectionsTodoMeta = (page === "collections" || page === "collections-yearly") ? normalizeCollectionsTodoMeta(wrap(COLLECTIONS_TODO_META_KEY)?.value) : { order: [], links: {} };
   // Fill covers for coverless sheets that now have model photos (throttled,
   // runs in the background so the page isn't held up).
   if (page === "collections") void backfillAutoCovers().catch((e) => console.warn("[covers] backfill failed:", e));
@@ -2765,6 +2768,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     collectionAutoCoverIds,
     collectionGroupCoverIndex,
     collectionPrints,
+    collectionsTodoMeta,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -6803,6 +6807,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return null;
   }
   // "Pick image for cover" on a collection folder: model photos from its sheets.
+  // Collections to-do list: order (drag) and collection links.
+  if (intent === "collections_todo_meta") {
+    let raw: unknown = null;
+    try { raw = JSON.parse(String(form.get("meta") ?? "null")); } catch { raw = null; }
+    const meta = normalizeCollectionsTodoMeta(raw);
+    await prisma.portalSetting.upsert({ where: { key: COLLECTIONS_TODO_META_KEY }, create: { key: COLLECTIONS_TODO_META_KEY, value: meta }, update: { value: meta } });
+    return jsonResponse({ ok: true });
+  }
   if (intent === "get_collection_cover_candidates") {
     let ids: number[] = [];
     try { ids = (JSON.parse(String(form.get("collectionIds") ?? "[]")) as unknown[]).map(Number).filter((n) => Number.isInteger(n)); } catch { ids = []; }
@@ -9343,7 +9355,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (intent === "vb_get_item" || intent === "get_sample_full"
     || intent === "get_sample_iteration_thumbnails"
     || intent === "get_collection_full" || intent === "ps_get_shoot"
-    || intent === "get_collection_cover_candidates" || intent === "set_collection_group_cover_image"
+    || intent === "get_collection_cover_candidates" || intent === "set_collection_group_cover_image" || intent === "collections_todo_meta"
     || intent === "reorder_search" || intent === "reorder_plan" || intent === "reorder_overview"
     || intent === "product_sales") return false;
   return defaultShouldRevalidate;
@@ -9757,6 +9769,19 @@ const COLLECTION_GROUPS_KEY = "collections-groups-v1";
 // coverCollectionId: which member collection's thumbnail is the group's cover
 // tile. Optional — falls back to the first member that has a thumbnail.
 // parentId: the group this group lives inside (undefined = top level).
+const COLLECTIONS_TODO_META_KEY = "collections-todo-meta-v1";
+function normalizeCollectionsTodoMeta(value: unknown): { order: string[]; links: Record<string, { id: string; name: string }> } {
+  const v = (value && typeof value === "object" ? value : {}) as { order?: unknown; links?: unknown };
+  const order = Array.isArray(v.order) ? v.order.filter((x): x is string => typeof x === "string").slice(0, 2000) : [];
+  const links: Record<string, { id: string; name: string }> = {};
+  if (v.links && typeof v.links === "object") {
+    for (const [k, l] of Object.entries(v.links as Record<string, unknown>)) {
+      const o = l as { id?: unknown; name?: unknown };
+      if (o && typeof o.id === "string" && typeof o.name === "string") links[k] = { id: o.id, name: o.name.slice(0, 200) };
+    }
+  }
+  return { order, links };
+}
 // releaseDate: the collection's expected release (YYYY-MM-DD), set on its cover.
 type CollectionGroup = { id: string; name: string; collectionIds: number[]; coverCollectionId?: number; parentId?: string; hidden?: boolean; releaseDate?: string };
 function normalizeCollectionGroups(value: unknown): CollectionGroup[] {
@@ -16288,6 +16313,7 @@ export default function PortalDashboard() {
     collectionAutoCoverIds,
     collectionGroupCoverIndex,
     collectionPrints,
+    collectionsTodoMeta,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -17509,12 +17535,20 @@ export default function PortalDashboard() {
           />
         ) : page === "collections-yearly" ? (
           collectionCalendar ? (
-            <CollectionCalendarPanel
-              releases={collectionCalendar.releases}
-              collections={collectionCalendar.collections}
-              releaseProducts={collectionCalendar.releaseProducts}
-              canEdit
-            />
+            <>
+              <CollectionsTodoTabs firstLabel="Overview" todoOpen={searchParams.get("todo") === "1"}
+                onChange={(t) => { const n = new URLSearchParams(searchParams); if (t) n.set("todo", "1"); else n.delete("todo"); setSearchParams(n); }} />
+              {searchParams.get("todo") === "1" ? (
+                <CollectionsTodoList users={users} currentUser={currentUser} groups={collectionNavGroups ?? []} initialMeta={collectionsTodoMeta ?? { order: [], links: {} }} />
+              ) : (
+                <CollectionCalendarPanel
+                  releases={collectionCalendar.releases}
+                  collections={collectionCalendar.collections}
+                  releaseProducts={collectionCalendar.releaseProducts}
+                  canEdit
+                />
+              )}
+            </>
           ) : (
             <p style={{ color: "#6b7280" }}>You don't have access to Collections.</p>
           )
@@ -17559,6 +17593,7 @@ export default function PortalDashboard() {
                 collectionAutoCoverIds={collectionAutoCoverIds}
                 collectionGroupCoverIndex={collectionGroupCoverIndex}
                 collectionPrints={collectionPrints}
+                collectionsTodoMeta={collectionsTodoMeta}
                 collectionGroups={collectionGroups}
                 collectionTileOrder={collectionTileOrder}
                 taskCounts={collectionTaskCounts}
@@ -18815,8 +18850,21 @@ function CollectionChecklistPreview({ groupId }: { groupId: string }) {
     </div>
   );
 }
-function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: { groupId: string; groupName: string; users: PortalUser[]; onClose: () => void; onOpenHub: () => void }) {
+// The shared Collections to-do list uses the same checklist, with extras: drag
+// to reorder, a link to a collection on each line, overdue dates in red and a
+// "Just mine" filter. Order and links are kept in COLLECTIONS_TODO_META_KEY.
+type CollectionsTodoMeta = { order: string[]; links: Record<string, { id: string; name: string }> };
+const COLLECTIONS_TODO_SCOPE = "__todo";
+function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, inline = false, todo }: {
+  groupId: string; groupName: string; users: PortalUser[]; onClose?: () => void; onOpenHub?: () => void; inline?: boolean;
+  todo?: { collections: Array<{ id: string; name: string }>; meta: CollectionsTodoMeta; saveMeta: (m: CollectionsTodoMeta) => void; currentUserId: string | null; currentUserName: string | null };
+}) {
   const { tasks, replies, post } = useCollectionChecklist(groupId);
+  const [justMine, setJustMine] = useState(false);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [overId, setOverId] = useState<string | null>(null);
+  const [linkSearch, setLinkSearch] = useState("");
+  const todayIso = new Date().toISOString().slice(0, 10);
   const [draft, setDraft] = useState("");
   const [openReplies, setOpenReplies] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState("");
@@ -18827,7 +18875,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
   };
   const [editing, setEditing] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
-  const [menu, setMenu] = useState<{ id: string; kind: "date" | "person" } | null>(null);
+  const [menu, setMenu] = useState<{ id: string; kind: "date" | "person" | "link" } | null>(null);
   const active = users.filter((u) => (u as { active?: boolean }).active !== false);
   const scope = { scopeType: "group", scopeId: groupId, scopeName: groupName };
   // "@Jani" anywhere in the line assigns Jani (matched on first name or username).
@@ -18855,13 +18903,44 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
     if (text !== t.text || assigneeId) update(t.id, { text: text || raw, ...(assigneeId ? { assigneeId } : {}) });
   };
   const list = tasks ?? [];
-  const open = list.filter((t) => !t.done);
+  let open = list.filter((t) => !t.done);
   const done = list.filter((t) => t.done);
+  if (todo) {
+    // Saved order first (drag to reorder); anything new goes to the bottom.
+    const rank = new Map(todo.meta.order.map((id, k) => [id, k] as const));
+    open = [...open].sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9));
+    if (justMine) {
+      const me = (todo.currentUserName ?? "").trim().toLowerCase();
+      open = open.filter((t) => t.assigneeId === todo.currentUserId || (!t.assigneeId && (t as { createdBy?: string | null }).createdBy?.trim().toLowerCase() === me));
+    }
+  }
+  const dropOn = (targetId: string) => {
+    if (!todo || !dragId || dragId === targetId) return;
+    const ids = (tasks ?? []).filter((t) => !t.done).map((t) => t.id);
+    const rank = new Map(todo.meta.order.map((id, k) => [id, k] as const));
+    const ordered = [...ids].sort((a, b) => (rank.get(a) ?? 1e9) - (rank.get(b) ?? 1e9)).filter((id) => id !== dragId);
+    ordered.splice(Math.max(0, ordered.indexOf(targetId)), 0, dragId);
+    todo.saveMeta({ ...todo.meta, order: ordered });
+  };
+  const setLink = (taskId: string, c: { id: string; name: string } | null) => {
+    if (!todo) return;
+    const links = { ...todo.meta.links };
+    if (c) links[taskId] = c; else delete links[taskId];
+    todo.saveMeta({ ...todo.meta, links });
+    setMenu(null); setLinkSearch("");
+  };
   const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "1px 8px", fontSize: 11.5, cursor: "pointer", whiteSpace: "nowrap" };
   // Bigger chips on the line itself, filling most of the ruled line's height.
   const lineChip: React.CSSProperties = { ...chip, padding: "4px 12px", fontSize: 14, fontWeight: 600, minHeight: 28, display: "inline-flex", alignItems: "center", gap: 4 };
   const line = (t: ChecklistTask) => (
-    <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", position: "relative", borderBottom: "1px solid #efe4c8" }}>
+    <div key={t.id}
+      onDragOver={todo && !t.done ? (e) => { e.preventDefault(); if (overId !== t.id) setOverId(t.id); } : undefined}
+      onDrop={todo && !t.done ? (e) => { e.preventDefault(); dropOn(t.id); setDragId(null); setOverId(null); } : undefined}
+      style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", position: "relative", borderBottom: "1px solid #efe4c8", borderTop: todo && overId === t.id && dragId && dragId !== t.id ? "2px solid #e0a82e" : undefined, opacity: dragId === t.id ? 0.45 : 1 }}>
+      {todo && !t.done && (
+        <span draggable onDragStart={(e) => { setDragId(t.id); e.dataTransfer.effectAllowed = "move"; }} onDragEnd={() => { setDragId(null); setOverId(null); }}
+          title="Drag to reorder" style={{ cursor: "grab", color: "#d6c9a5", fontSize: 16, lineHeight: "22px", userSelect: "none", flexShrink: 0 }}>⋮⋮</span>
+      )}
       <button type="button" onClick={() => toggle(t)} aria-label={t.done ? "Mark not done" : "Tick off"}
         style={{ width: 18, height: 18, borderRadius: 999, border: t.done ? "none" : "1.6px solid #c9a227", background: t.done ? "#e0a82e" : "transparent", color: "#fff", fontSize: 12, lineHeight: "18px", cursor: "pointer", flexShrink: 0, marginTop: 2, padding: 0 }}>{t.done ? "✓" : ""}</button>
       <div style={{ flex: 1, minWidth: 0 }}>
@@ -18877,7 +18956,14 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
         </div>
         {!t.done && (
           <div style={{ display: "flex", gap: 6, flexShrink: 0, justifyContent: "flex-end", alignItems: "center", marginTop: 1 }}>
-            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} style={{ ...lineChip, background: t.due ? "#fdf0db" : "transparent", color: t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}</button>
+            {todo && (() => {
+              const link = todo.meta.links[t.id];
+              return <button type="button" onClick={() => { setMenu(menu?.id === t.id && menu.kind === "link" ? null : { id: t.id, kind: "link" }); setLinkSearch(""); }} style={{ ...lineChip, background: link ? "#f0fdfa" : "transparent", color: link ? "#0f766e" : "#a8a29e", maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis" }}>🔗 {link ? link.name : "Link"}</button>;
+            })()}
+            {(() => {
+              const overdue = Boolean(t.due && t.due < todayIso);
+              return <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} title={overdue ? "Overdue" : undefined} style={{ ...lineChip, background: overdue ? "#fee2e2" : t.due ? "#fdf0db" : "transparent", color: overdue ? "#b91c1c" : t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}{overdue ? " · overdue" : ""}</button>;
+            })()}
             <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: t.assigneeName ? "#e0f2fe" : "transparent", color: t.assigneeName ? "#075985" : "#a8a29e" }}>@ {t.assigneeName ?? "Assign"}</button>
             <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...lineChip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
           </div>
@@ -18903,6 +18989,26 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
             {t.due && <button type="button" onClick={() => { update(t.id, { due: "" }); setMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
           </div>
         )}
+        {todo && menu?.id === t.id && menu.kind === "link" && (() => {
+          const link = todo.meta.links[t.id];
+          const q = linkSearch.trim().toLowerCase();
+          const options = todo.collections.filter((c) => !q || c.name.toLowerCase().includes(q)).slice(0, 30);
+          return (
+            <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                {link && <a href={`/portal?page=collections&groupId=${encodeURIComponent(link.id)}`} style={{ ...chip, background: "#0f766e", color: "#fff", textDecoration: "none", padding: "4px 12px", fontSize: 13 }}>Open {link.name} →</a>}
+                {link && <button type="button" onClick={() => setLink(t.id, null)} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Unlink</button>}
+                <input autoFocus value={linkSearch} onChange={(e) => setLinkSearch(e.target.value)} placeholder="Find a collection…" style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
+              </div>
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end", maxWidth: 640 }}>
+                {options.map((c) => (
+                  <button key={c.id} type="button" onClick={() => setLink(t.id, c)} style={{ ...chip, background: link?.id === c.id ? "#0f766e" : "#f0fdfa", color: link?.id === c.id ? "#fff" : "#0f766e" }}>{c.name}</button>
+                ))}
+                {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No collection matches</span>}
+              </div>
+            </div>
+          );
+        })()}
         {menu?.id === t.id && menu.kind === "person" && (
           <div style={{ marginTop: 6, display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
             {active.map((u) => (
@@ -18915,20 +19021,29 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
       <button type="button" onClick={() => remove(t.id)} title="Delete" style={{ background: "transparent", border: "none", color: "#d6d3d1", cursor: "pointer", fontSize: 15, padding: "0 2px" }}>×</button>
     </div>
   );
-  if (typeof document === "undefined") return null;
-  return createPortal(
-    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+  const body = (
+    <>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
           <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>{groupName}</h2>
-          <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            {todo && (
+              <div style={{ display: "inline-flex", border: "1px solid #eadfc2", borderRadius: 999, overflow: "hidden" }}>
+                {([["all", "Everyone"], ["mine", "Just mine"]] as const).map(([k, label]) => (
+                  <button key={k} type="button" onClick={() => setJustMine(k === "mine")} style={{ border: "none", padding: "5px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer", background: (k === "mine") === justMine ? "#e0a82e" : "#fffdf7", color: (k === "mine") === justMine ? "#fff" : "#92400e" }}>{label}</button>
+                ))}
+              </div>
+            )}
+            {onClose && <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>}
+          </div>
         </div>
-        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Type a note and press Enter · @name to assign · ▾ to reply · tick the circle when it's done</div>
+        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>{todo
+          ? "Type a to-do and press Enter · @name to give it to someone · 🔗 link a collection · drag ⋮⋮ to put the most important at the top"
+          : "Type a note and press Enter · @name to assign · ▾ to reply · tick the circle when it's done"}</div>
         {tasks === null && <div style={{ color: "#a8a29e", fontSize: 14 }}>Loading…</div>}
         {open.map(line)}
         <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
           <span style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px dashed #e7d8a8", flexShrink: 0 }} />
-          <MentionInput value={draft} onChange={setDraft} onEnter={add} users={active} placeholder="New note…  type @ to assign"
+          <MentionInput value={draft} onChange={setDraft} onEnter={add} users={active} placeholder={todo ? "New to-do…  type @ to give it to someone" : "New note…  type @ to assign"}
             style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
         </div>
         {done.length > 0 && (
@@ -18939,12 +19054,58 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub }: 
         )}
         {/* Empty ruled lines for the rest of the page, like the Notes app. */}
         <div style={{ flex: 1, minHeight: 120, backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 37px, #efe4c8 37px, #efe4c8 38px)" }} />
-        <div style={{ marginTop: 10, textAlign: "right" }}>
-          <button type="button" onClick={onOpenHub} style={{ background: "transparent", border: "none", color: "#78716c", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}>Comments &amp; attachments</button>
-        </div>
+        {onOpenHub && (
+          <div style={{ marginTop: 10, textAlign: "right" }}>
+            <button type="button" onClick={onOpenHub} style={{ background: "transparent", border: "none", color: "#78716c", fontSize: 12, cursor: "pointer", textDecoration: "underline" }}>Comments &amp; attachments</button>
+          </div>
+        )}
+    </>
+  );
+  const paper: React.CSSProperties = { background: "#fffdf7", borderRadius: 16, padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" };
+  if (inline) return <div style={{ ...paper, minHeight: "70vh", border: "1px solid #f0e6c8", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>{body}</div>;
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ ...paper, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)" }}>
+        {body}
       </div>
     </div>,
     document.body,
+  );
+}
+
+// The shared Collections to-do list (Yearly overview and each year page).
+function CollectionsTodoList({ users, currentUser: currentUserProp, groups, initialMeta }: {
+  users: PortalUser[]; currentUser: PortalUser | null | undefined;
+  groups: Array<{ id: string; name: string; parentId?: string; hidden?: boolean }>; initialMeta: CollectionsTodoMeta;
+}) {
+  const loaderData = useLoaderData<typeof loader>() as { currentUser?: PortalUser | null };
+  const currentUser = currentUserProp === undefined ? (loaderData.currentUser ?? null) : currentUserProp;
+  const [meta, setMeta] = useState<CollectionsTodoMeta>(initialMeta);
+  const fetcher = useFetcher();
+  const saveMeta = (m: CollectionsTodoMeta) => {
+    setMeta(m);
+    fetcher.submit({ intent: "collections_todo_meta", meta: JSON.stringify(m) }, { method: "post", action: "/portal" });
+  };
+  // Collections to link: every visible folder except the year folders.
+  const collections = groups
+    .filter((g) => !g.hidden && !(!g.parentId && /\b20\d\d\b/.test(g.name)))
+    .map((g) => ({ id: g.id, name: g.name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return (
+    <CollectionChecklist groupId={COLLECTIONS_TODO_SCOPE} groupName="Collections to-do" users={users} inline
+      todo={{ collections, meta, saveMeta, currentUserId: currentUser?.id ?? null, currentUserName: currentUser?.name ?? null }} />
+  );
+}
+
+// "Overview / To-do" (Yearly overview) or "Collections / To-do" (year pages).
+function CollectionsTodoTabs({ firstLabel, todoOpen, onChange }: { firstLabel: string; todoOpen: boolean; onChange: (todo: boolean) => void }) {
+  const tab = (active: boolean): React.CSSProperties => ({ border: "none", background: "transparent", padding: "8px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer", color: active ? "#111827" : "#6b7280", borderBottom: active ? "3px solid #0f766e" : "3px solid transparent" });
+  return (
+    <div style={{ display: "flex", gap: 4, borderBottom: "1px solid #e5e7eb", marginBottom: 14 }}>
+      <button type="button" onClick={() => onChange(false)} style={tab(!todoOpen)}>{firstLabel}</button>
+      <button type="button" onClick={() => onChange(true)} style={tab(todoOpen)}>✅ To-do</button>
+    </div>
   );
 }
 
@@ -19298,6 +19459,7 @@ function portalMessageHref(m: PortalMessageItem): string {
   }
   const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
   // A to-do on a collection's notes opens that collection with its notes up.
+  if (entityKey === "group:__todo") return "/portal?page=collections-yearly&todo=1";
   if (entityType === "collection_task" && entityKey.startsWith("group:")) {
     const gid = entityKey.slice(6);
     return `/portal?${new URLSearchParams({ page: "collections", groupId: gid, notes: gid }).toString()}`;
@@ -19397,7 +19559,8 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
     setSent((c) => new Set(c).add(i.key)); setReplyText(""); setReplyFor(null);
   };
   const hrefFor = (i: (typeof items)[number]) => i.kind === "task"
-    ? (i.task.scopeType === "group"
+    ? (i.task.scopeType === "group" && i.task.scopeId === "__todo" ? "/portal?page=collections-yearly&todo=1"
+      : i.task.scopeType === "group"
       ? `/portal?page=collections&groupId=${encodeURIComponent(i.task.scopeId)}&notes=${encodeURIComponent(i.task.scopeId)}`
       : `/portal?page=collections&collectionId=${encodeURIComponent(i.task.scopeId)}&hub=collection:${encodeURIComponent(i.task.scopeId)}&hubtab=tasks`)
     : portalMessageHref(i.msg);
@@ -22714,7 +22877,7 @@ function ButtonSpinner({ size = 14, color = "currentColor" }: { size?: number; c
 // which shipments each size went in and how many. Drives the collection size-cell
 // annotation + the auto "Not / Partly / Fully in shipment" status.
 type CollectionShipDetailMap = Record<string, Record<string, { total: number; parts: Array<{ ship: string; qty: number }> }>>;
-function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], collectionAutoCoverIds = [], collectionGroupCoverIndex = {}, collectionPrints = {}, taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; collectionAutoCoverIds?: number[]; collectionGroupCoverIndex?: Record<string, number>; collectionPrints?: Record<number, Array<{ name: string; status: "in_stock" | "on_order" | "out"; units?: number; meters?: number }>>; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
+function CollectionsPanel({ collections: initialCollections, collectionSettings, restockSettings, productInfo, fabricStockIndex, inrPerAudCachedRate, isAdmin, shopDomain, users, photoShoots, etaByProductId, shipmentByProductId, shipmentDetailByProductId = {}, restockStatusByProductId = {}, collectionKind = "collection", hidePhotoShootToggle = false, costCurrency = "INR", thbPerAudCachedRate = null, collectionGroups = [], collectionTileOrder = [], collectionAutoCoverIds = [], collectionGroupCoverIndex = {}, collectionPrints = {}, collectionsTodoMeta = { order: [], links: {} }, taskCounts = {}, canSeeProductStatus = false, search = "", onTotalsChange, onGroupsChange }: { collections: CollectionListItem[]; collectionSettings: CollectionSettings; restockSettings: RestockSettings; productInfo: ProductInfo; fabricStockIndex: FabricStockEntry[]; inrPerAudCachedRate: number | null; isAdmin: boolean; shopDomain: string | null; users: PortalUser[]; photoShoots: PhotoShootListItem[]; etaByProductId: Record<string, string>; shipmentByProductId: Record<string, { label: string; partial: boolean }>; shipmentDetailByProductId?: CollectionShipDetailMap; restockStatusByProductId?: Record<string, string>; collectionKind?: string; hidePhotoShootToggle?: boolean; costCurrency?: "INR" | "THB"; thbPerAudCachedRate?: number | null; collectionGroups?: CollectionGroup[]; collectionTileOrder?: string[]; collectionAutoCoverIds?: number[]; collectionGroupCoverIndex?: Record<string, number>; collectionPrints?: Record<number, Array<{ name: string; status: "in_stock" | "on_order" | "out"; units?: number; meters?: number }>>; collectionsTodoMeta?: CollectionsTodoMeta; taskCounts?: Record<string, number>; canSeeProductStatus?: boolean; search?: string; onTotalsChange?: (totals: { qty: number; cost: number; aud: number; currency: "INR" | "THB" } | null) => void; onGroupsChange?: (groups: CollectionGroup[]) => void }) {
   const fetcher = useFetcher();
   // Kept: "Import one tab (Google Sheet)" (importFetcher) and "Upload tab
   // (creates collection)" (tabImportFetcher). The bulk-import / recompress /
@@ -23718,8 +23881,22 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
           );
         };
         let shownCols = 0;
+        // Year pages (2026, 2027…) get "Collections / To-do" tabs; the to-do
+        // list is the same shared list as on the Yearly overview.
+        const isYearPage = Boolean(openGroup && !openGroup.parentId && /\b20\d\d\b/.test(openGroup.name));
+        const todoOpen = isYearPage && searchParams.get("todo") === "1";
+        const setTodo = (t: boolean) => { const n = new URLSearchParams(searchParams); if (t) n.set("todo", "1"); else n.delete("todo"); setSearchParams(n); };
+        if (todoOpen) {
+          return (
+            <div>
+              <CollectionsTodoTabs firstLabel="Collections" todoOpen onChange={setTodo} />
+              <CollectionsTodoList users={users} currentUser={undefined} groups={groups} initialMeta={collectionsTodoMeta} />
+            </div>
+          );
+        }
         return (
           <div>
+            {isYearPage && <CollectionsTodoTabs firstLabel="Collections" todoOpen={false} onChange={setTodo} />}
             {selectionBar}
             <div style={{ ...s.productInfoList, gridTemplateColumns: "repeat(6, minmax(0, 1fr))" }}>
               {/* Notes for the open collection — always the first tile. A
