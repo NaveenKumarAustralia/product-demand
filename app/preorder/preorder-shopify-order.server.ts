@@ -15,6 +15,7 @@ import { getOfflineToken, addOrderTags, holdAllReservedPreorderLines } from "./p
 import { captureNoPlanLinesForOrder, type PreorderPlacedItem } from "./preorder-missed-capture.server";
 import { reconcilePreorderInventoryPolicyForVariants } from "./preorder-inventory-policy.server";
 import { sendPreorderPlacedEvent } from "./preorder-klaviyo.server";
+import { requestShelfSync, invalidateWatchedInventoryItems } from "./preorder-release.server";
 
 const API_VERSION = "2025-10";
 
@@ -165,6 +166,9 @@ export async function processShopifyOrderCreated(shop: string, payload: unknown)
     }
   }
 
+  // A new size may now have a booking → let the inventory webhook watch it.
+  if (capturedMissed > 0 || normalized.lines.length > 0) invalidateWatchedInventoryItems();
+
   // Klaviyo "Pre-order Placed" email fires ONLY for NO-PLAN lines (Shop Pay /
   // PayPal / express). Plan/button orders already show the pre-order block in the
   // Shopify order-confirmation email, so we deliberately don't double-email them.
@@ -298,6 +302,9 @@ export async function processShopifyOrderCancelled(shop: string, payload: unknow
   const result = await releasePreorderOrder(shop, orderId);
   // Cancelling frees capacity → a previously-full variant can sell again (CONTINUE).
   await reconcilePreorderInventoryPolicyForVariants(shop, variantIds).catch(() => undefined);
+  // A cancelled order can free a shelf piece for the next customer in line — run
+  // the FIFO shelf rule for those sizes now.
+  if (variantIds.length) requestShelfSync(variantIds, "order cancelled");
   return { released: result.count };
 }
 
