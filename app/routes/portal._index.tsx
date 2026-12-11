@@ -4792,7 +4792,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const due = /^\d{4}-\d{2}-\d{2}$/.test(dueRaw) ? dueRaw : null;
       const imageKey = String(form.get("imageKey") ?? "").trim() || null;
       const task: CollectionTask = {
-        id: `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        // The page may pick the id (so it can link the new to-do to a collection straight away).
+        id: (() => { const want = String(form.get("id") ?? "").trim(); return /^t_[a-z0-9_]{6,40}$/.test(want) && !tasks.some((t) => t.id === want) ? want : `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`; })(),
         scopeType, scopeId, scopeName, text,
         assigneeId: assignee?.id ?? null, assigneeName: assignee?.name ?? null,
         ...(people.length ? { assignees: people.map((u) => ({ id: u.id, name: u.name })) } : {}),
@@ -19106,12 +19107,19 @@ const todoLinkHref = (l: CollectionsTodoLink) => l.kind === "sheet"
   ? `/portal?page=collections&collectionId=${encodeURIComponent(l.id)}`
   : `/portal?page=collections&groupId=${encodeURIComponent(l.id)}`;
 const COLLECTIONS_TODO_SCOPE = "__todo";
-function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, inline = false, todo }: {
+function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, inline = false, todo, onMinimise, minimised = false }: {
   groupId: string; groupName: string; users: PortalUser[]; onClose?: () => void; onOpenHub?: () => void; inline?: boolean;
+  onMinimise?: () => void; minimised?: boolean;
   todo?: { collections: CollectionsTodoLink[]; meta: CollectionsTodoMeta; saveMeta: (m: CollectionsTodoMeta) => void; currentUserId: string | null; currentUserName: string | null };
 }) {
   const { tasks, replies, chains, post } = useCollectionChecklist(groupId);
-  const [justMine, setJustMine] = useState(false);
+  const [justMine, setJustMine] = useState(true);   // the to-do list opens on Just mine
+  // Tags for the new to-do, picked before pressing Enter.
+  const [newIds, setNewIds] = useState<string[]>([]);
+  const [newDue, setNewDue] = useState("");
+  const [newLink, setNewLink] = useState<CollectionsTodoLink | null>(null);
+  const [newMenu, setNewMenu] = useState<"link" | "date" | "person" | null>(null);
+  const [newSearch, setNewSearch] = useState("");
   const me = (useLoaderData<typeof loader>() as { currentUser?: PortalUser | null }).currentUser ?? null;
   const [handoffFor, setHandoffFor] = useState<string | null>(null);
   const [sendBackFor, setSendBackFor] = useState<string | null>(null);
@@ -19154,13 +19162,17 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
   const [showEveryone, setShowEveryone] = useState(false);
   const add = () => {
     const raw = draft.trim(); if (!raw) return;
-    const { text, ids } = parseAssignee(raw);
+    const parsed = parseAssignee(raw);
+    const ids = [...new Set([...newIds, ...parsed.ids])];
+    const text = parsed.text;
     const people = ids.map((id) => active.find((u) => u.id === id)).filter((u): u is PortalUser => Boolean(u)).map((u) => ({ id: u.id, name: u.name }));
-    post({ ...scope, intent: "collection_task_add", text: text || raw, assigneeIds: ids.join(","), due: "" }, (ts) => [...ts, {
-      id: `tmp_${Date.now().toString(36)}`, text: text || raw, done: false, due: null,
+    const id = `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    post({ ...scope, intent: "collection_task_add", id, text: text || raw, assigneeIds: ids.join(","), due: newDue }, (ts) => [...ts, {
+      id, text: text || raw, done: false, due: newDue || null,
       assigneeId: people[0]?.id ?? null, assigneeName: people[0]?.name ?? null, assignees: people, createdBy: null,
     }]);
-    setDraft("");
+    if (todo && newLink) todo.saveMeta({ ...todo.meta, links: { ...todo.meta.links, [id]: newLink } });
+    setDraft(""); setNewIds([]); setNewDue(""); setNewLink(null); setNewMenu(null); setNewSearch("");
   };
   // Apply a change on screen first, then save it.
   const update = (id: string, fields: Record<string, string>) => post({ ...scope, intent: "collection_task_update", taskId: id, ...fields }, (ts) => ts.map((t) => {
@@ -19269,7 +19281,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
             {(t.history?.length ?? 0) > 1 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingBottom: 6, borderBottom: "1px dashed #e7e5e4" }}>
             {(t.history ?? []).map((h, k) => (
-              <div key={k} style={{ fontSize: 13, color: "#292524" }}>
+              <div key={k} style={{ fontSize: 15, color: "#292524" }}>
                 <b>{h.by ?? "Someone"}</b>{" "}
                 {h.kind === "created" ? <>made the to-do{h.step ? <>: {h.step}</> : null}</>
                   : h.kind === "handoff" ? <>finished “{h.step}” and handed it to <b>{h.to}</b>: {h.next}</>
@@ -19282,14 +19294,14 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
           </div>
         )}
             {(replies[t.id] ?? []).map((r) => (
-              <div key={r.id} style={{ fontSize: 13, color: "#292524" }}>
+              <div key={r.id} style={{ fontSize: 15, color: "#292524" }}>
                 <span style={{ fontWeight: 700 }}>{r.fromName ?? "Someone"}</span>
                 <span style={{ color: "#a8a29e", fontSize: 11, marginLeft: 6 }}>{new Date(r.createdAt).toLocaleDateString("en-AU", { day: "numeric", month: "short" })}</span>
                 <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{r.body}</div>
               </div>
             ))}
             <MentionInput value={replyDraft} onChange={setReplyDraft} onEnter={() => sendReply(t)} onEscape={() => setOpenReplies(null)} users={active}
-              placeholder="Reply…  type @ to tag someone else" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 13, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+              placeholder="Reply…  type @ to tag someone else" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 15, background: "#fff", outline: "none", fontFamily: "inherit" }} />
             {!t.done && (
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
             {(() => {
@@ -19414,12 +19426,17 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             {todo && (
               <div style={{ display: "inline-flex", border: "1px solid #eadfc2", borderRadius: 999, overflow: "hidden" }}>
-                {([["all", "Everyone"], ["mine", "Just mine"]] as const).map(([k, label]) => (
+                {([["mine", "Just mine"], ["all", "Everyone"]] as const).map(([k, label]) => (
                   <button key={k} type="button" onClick={() => setJustMine(k === "mine")} style={{ border: "none", padding: "5px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer", background: (k === "mine") === justMine ? "#e0a82e" : "#fffdf7", color: (k === "mine") === justMine ? "#fff" : "#92400e" }}>{label}</button>
                 ))}
               </div>
             )}
-            {onClose && <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>}
+            {onClose && onMinimise ? (
+              <div style={{ display: "inline-flex", gap: 6 }}>
+                <button type="button" onClick={onMinimise} title="Minimise" aria-label="Minimise" style={{ width: 34, height: 34, borderRadius: 8, border: "1px solid #eadfc2", background: "#fffdf7", color: "#78716c", fontSize: 18, lineHeight: "18px", cursor: "pointer" }}>–</button>
+                <button type="button" onClick={onClose} title="Close" aria-label="Close" style={{ width: 34, height: 34, borderRadius: 8, border: "1px solid #eadfc2", background: "#fffdf7", color: "#78716c", fontSize: 16, lineHeight: "16px", cursor: "pointer" }}>✕</button>
+              </div>
+            ) : onClose && <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>}
           </div>
         </div>
         <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>{todo
@@ -19440,10 +19457,57 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
         {chainsOpen && <TodoChainsPanel chains={chains} users={active} post={post} scope={scope} onStarted={() => setChainsOpen(false)} />}
         {tasks === null && <div style={{ color: "#a8a29e", fontSize: 14 }}>Loading…</div>}
         {open.map(line)}
-        <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
+        <div style={{ padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <span style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px dashed #e7d8a8", flexShrink: 0 }} />
-          <MentionInput value={draft} onChange={setDraft} onEnter={add} users={active} placeholder={todo ? "New to-do…  type @ to give it to someone" : "New note…  type @ to assign"}
-            style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
+          <MentionInput value={draft} onChange={setDraft} onEnter={add} users={active} placeholder={todo ? "New to-do…  pick the tags on the right, then press Enter" : "New note…  type @ to assign"}
+            style={{ flex: "1 1 240px", border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
+          {/* Tags picked before pressing Enter, same chips as on each to-do. */}
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
+            {todo && <button type="button" onClick={() => { setNewMenu(newMenu === "link" ? null : "link"); setNewSearch(""); }} style={{ ...lineChip, background: newLink ? "#f0fdfa" : "transparent", color: newLink ? "#0f766e" : "#a8a29e" }}>{newLink ? `${newLink.kind === "sheet" ? "📄" : "📁"} ${newLink.name}` : "🔗 Collection"}</button>}
+            <button type="button" onClick={() => setNewMenu(newMenu === "date" ? null : "date")} style={{ ...lineChip, background: newDue ? "#fdf0db" : "transparent", color: newDue ? "#b45309" : "#a8a29e" }}>📅 {newDue ? shortDate(newDue) : "Date"}</button>
+            <button type="button" onClick={() => setNewMenu(newMenu === "person" ? null : "person")} style={{ ...lineChip, background: newIds.length ? "#e0f2fe" : "transparent", color: newIds.length ? "#075985" : "#a8a29e" }}>@ {newIds.length ? newIds.map((x) => active.find((u) => u.id === x)?.name.split(/\s+/)[0] ?? "").join(", ") : "Person"}</button>
+          </div>
+        </div>
+        {newMenu === "link" && todo && (() => {
+          const q = newSearch.trim().toLowerCase();
+          const options = todo.collections.filter((c) => !q || c.name.toLowerCase().includes(q)).slice(0, 40);
+          return (
+            <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                {newLink && <button type="button" onClick={() => { setNewLink(null); setNewMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
+                <input autoFocus value={newSearch} onChange={(e) => setNewSearch(e.target.value)} placeholder="Find a collection or sheet…" style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
+              </div>
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end", maxWidth: 640 }}>
+                {options.map((c) => {
+                  const on = newLink?.id === c.id && (newLink.kind ?? "collection") === (c.kind ?? "collection");
+                  return <button key={`${c.kind ?? "collection"}:${c.id}`} type="button" onClick={() => { setNewLink(c); setNewMenu(null); }} style={{ ...chip, background: on ? "#0f766e" : c.kind === "sheet" ? "#f8fafc" : "#f0fdfa", color: on ? "#fff" : "#0f766e" }}>{c.kind === "sheet" ? "📄 " : "📁 "}{c.name}</button>;
+                })}
+                {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No collection matches</span>}
+              </div>
+            </div>
+          );
+        })()}
+        {newMenu === "date" && (
+          <div style={{ marginTop: 6, display: "flex", gap: 6, alignItems: "center", justifyContent: "flex-end" }}>
+            <input type="date" autoFocus value={newDue} onChange={(e) => { setNewDue(e.target.value); setNewMenu(null); }} style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 6px", fontSize: 13 }} />
+            {newDue && <button type="button" onClick={() => { setNewDue(""); setNewMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
+          </div>
+        )}
+        {newMenu === "person" && (
+          <div style={{ marginTop: 6, display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {active.filter((u) => isCorePerson(u) || newIds.includes(u.id) || showEveryone)
+              .sort((a, b) => Number(isCorePerson(b)) - Number(isCorePerson(a)) || a.name.localeCompare(b.name))
+              .map((u) => {
+                const on = newIds.includes(u.id);
+                return <button key={u.id} type="button" onClick={() => setNewIds(on ? newIds.filter((x) => x !== u.id) : [...newIds, u.id])} style={{ ...chip, padding: "3px 10px", fontSize: 13, background: on ? "#0369a1" : "#f0f9ff", color: on ? "#fff" : "#075985" }}>{on ? "✓ " : ""}{u.name}</button>;
+              })}
+            {!showEveryone && active.some((u) => !isCorePerson(u) && !newIds.includes(u.id)) && (
+              <button type="button" onClick={() => setShowEveryone(true)} style={{ ...chip, padding: "3px 10px", fontSize: 13, background: "#f5f5f4", color: "#57534e" }}>+ Anyone else</button>
+            )}
+            <button type="button" onClick={() => { setNewMenu(null); setShowEveryone(false); }} style={{ ...chip, padding: "3px 12px", fontSize: 13, background: "#e0a82e", color: "#fff", fontWeight: 700 }}>Done</button>
+          </div>
+        )}
         </div>
         {done.length > 0 && (
           <div style={{ marginTop: 14, borderTop: "1px solid #f5efe0", paddingTop: 8 }}>
@@ -19463,6 +19527,17 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
   const paper: React.CSSProperties = { background: "#fffdf7", borderRadius: 16, padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" };
   if (inline) return <div style={{ ...paper, minHeight: "70vh", border: "1px solid #f0e6c8", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>{body}</div>;
   if (typeof document === "undefined") return null;
+  // Minimised: a small bar at the bottom of the screen; click it to open the list again.
+  if (minimised) {
+    const mine = (tasks ?? []).filter((t) => !t.done && todo && peopleOf(t).some((p) => p.id === todo.currentUserId)).length;
+    return createPortal(
+      <div style={{ position: "fixed", right: 20, bottom: 0, zIndex: 1300, display: "flex", alignItems: "center", gap: 4, background: "#fffdf7", border: "1px solid #eadfc2", borderBottom: "none", borderRadius: "12px 12px 0 0", boxShadow: "0 -4px 16px rgba(0,0,0,0.12)", padding: "6px 8px 6px 14px", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+        <button type="button" onClick={onMinimise} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 14, fontWeight: 800, color: "#1c1917", padding: "4px 6px" }}>✅ {groupName}{mine ? ` · ${mine} mine` : ""} ▴</button>
+        {onClose && <button type="button" onClick={onClose} title="Close" aria-label="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 14, color: "#a8a29e", padding: "4px 6px" }}>✕</button>}
+      </div>,
+      document.body,
+    );
+  }
   return createPortal(
     <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div onClick={(e) => e.stopPropagation()} style={{ ...paper, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)" }}>
@@ -19594,10 +19669,10 @@ function TodoChainsPanel({ chains, users, post, scope, onStarted }: {
 }
 
 // The shared Collections to-do list (Yearly overview and each year page).
-function CollectionsTodoList({ users, currentUser: currentUserProp, groups, initialMeta, sheets = [], onClose }: {
+function CollectionsTodoList({ users, currentUser: currentUserProp, groups, initialMeta, sheets = [], onClose, onMinimise, minimised }: {
   users: PortalUser[]; currentUser: PortalUser | null | undefined;
   groups: Array<{ id: string; name: string; parentId?: string; hidden?: boolean }>; initialMeta: CollectionsTodoMeta;
-  sheets?: Array<{ id: number; name: string }>; onClose?: () => void;
+  sheets?: Array<{ id: number; name: string }>; onClose?: () => void; onMinimise?: () => void; minimised?: boolean;
 }) {
   const loaderData = useLoaderData<typeof loader>() as { currentUser?: PortalUser | null };
   const currentUser = currentUserProp === undefined ? (loaderData.currentUser ?? null) : currentUserProp;
@@ -19616,7 +19691,7 @@ function CollectionsTodoList({ users, currentUser: currentUserProp, groups, init
     ...sheets.map((sh) => ({ id: String(sh.id), name: sh.name, kind: "sheet" as const })),
   ];
   return (
-    <CollectionChecklist groupId={COLLECTIONS_TODO_SCOPE} groupName="Collections to-do" users={users} inline={!onClose} onClose={onClose}
+    <CollectionChecklist groupId={COLLECTIONS_TODO_SCOPE} groupName="Collections to-do" users={users} inline={!onClose} onClose={onClose} onMinimise={onMinimise} minimised={minimised}
       todo={{ collections, meta, saveMeta, currentUserId: currentUser?.id ?? null, currentUserName: currentUser?.name ?? null }} />
   );
 }
@@ -19624,13 +19699,14 @@ function CollectionsTodoList({ users, currentUser: currentUserProp, groups, init
 // ✅ To-do button → the shared to-do list as a pop-up over any Collections page.
 function CollectionsTodoPopup(props: { users: PortalUser[]; currentUser: PortalUser | null; groups: Array<{ id: string; name: string; parentId?: string; hidden?: boolean }>; sheets: Array<{ id: number; name: string }>; initialMeta: CollectionsTodoMeta }) {
   const [open, setOpen] = useState(false);
+  const [mini, setMini] = useState(false);
   useEffect(() => {
-    const onOpen = () => setOpen(true);
+    const onOpen = () => { setOpen(true); setMini(false); };
     window.addEventListener("ke-open-todo", onOpen);
     return () => window.removeEventListener("ke-open-todo", onOpen);
   }, []);
   if (!open) return null;
-  return <CollectionsTodoList {...props} onClose={() => setOpen(false)} />;
+  return <CollectionsTodoList {...props} minimised={mini} onMinimise={() => setMini(!mini)} onClose={() => { setOpen(false); setMini(false); }} />;
 }
 
 // "Overview / To-do" (Yearly overview) or "Collections / To-do" (year pages).
