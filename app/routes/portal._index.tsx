@@ -1364,6 +1364,10 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
       for (const o of mergeable.slice(1)) steps.push({ kind: "merge", base: base.id, other: o.id });
       const target: AmBucket = airTot >= facTot || airTot > 0 ? "send_to_au" : "keep_at_factory";
       if (airTot > 0 && facTot > 0) steps.push({ kind: "split", id: base.id, dest: "keep_at_factory", qtys: facQ });
+      // A row a person set for the same product, stage and destination is the
+      // natural home: join ours into it (their destination/date stay as set).
+      const home = list.find((o) => !managed(o) && o.supplierStatus === st && (o.destination ?? "") === target && !o.packingListId && !foTracked.has(String(o.id)));
+      if (home) { steps.push({ kind: "merge", base: home.id, other: base.id }); continue; }
       steps.push({ kind: "dest", id: base.id, from: base.destination ?? "", to: target });
       for (const o of rows.filter((r) => foTracked.has(String(r.id)))) if (o.destination !== target && !(facTot > 0 && airTot === 0)) steps.push({ kind: "dest", id: o.id, from: o.destination ?? "", to: target });
     }
