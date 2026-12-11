@@ -1348,6 +1348,7 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
   const log = await loadFactoryJson<Array<Record<string, unknown>>>(AUTO_MARK_LOG_KEY, []);
   const stamp = new Date().toISOString();
   if (plans.length > AUTO_MARK_MAX_CHANGES) {
+    console.log("[auto-mark] held", JSON.stringify(plans).slice(0, 20000));
     const entry = { at: stamp, held: true, note: `Would change ${plans.length} orders (more than ${AUTO_MARK_MAX_CHANGES}); nothing changed — needs Koku's review`, plans: plans.slice(0, 200) };
     await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
     return { changed: 0, skipped: "too many changes; held for review" };
@@ -1367,6 +1368,7 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
   }
   await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_KEY }, create: { key: AUTO_MARK_KEY, value: { ...nextMap, __ranAt: stamp } as unknown as object }, update: { value: { ...nextMap, __ranAt: stamp } as unknown as object } });
   const entry = { at: stamp, changed: plans.length, changes: done };
+  console.log("[auto-mark] changes", JSON.stringify(done).slice(0, 20000));
   await prisma.portalSetting.upsert({ where: { key: AUTO_MARK_LOG_KEY }, create: { key: AUTO_MARK_LOG_KEY, value: [entry, ...log].slice(0, 60) as unknown as object }, update: { value: [entry, ...log].slice(0, 60) as unknown as object } });
   return { changed: plans.length };
 }
@@ -1422,7 +1424,7 @@ function ensureFactoryPlanScheduler() {
       const amRow = await prisma.portalSetting.findUnique({ where: { key: AUTO_MARK_KEY }, select: { value: true } }).catch(() => null);
       const amRan = (amRow?.value as { __ranAt?: string } | null)?.__ranAt;
       const amDue = !amRan || adelaideDateOf(amRan) !== now.date;
-      if (amDue) await runAutoMarking().catch((e) => console.warn("[auto-mark] failed", e));
+      if (amDue) await runAutoMarking().then((r) => console.log("[auto-mark] done", JSON.stringify(r))).catch((e) => console.warn("[auto-mark] failed", e));
       if (amDue || !etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
       await buildFactoryPlan();
