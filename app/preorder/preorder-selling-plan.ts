@@ -49,6 +49,9 @@ export function buildPreorderSellingPlanUpdateInput(input: { batchId: number; sh
         id: input.sellingPlanId,
         name: `${KARMA_EAST_PREORDER_PLAN_PREFIX} · Batch #${input.batchId} · Expected ${dateLabel}`,
         options: `Expected dispatch ${dateLabel}`,
+        // Also moves plans made before the fix onto ON_SALE (runs on every
+        // date refresh, incl. the one ~1 min after each deploy).
+        inventoryPolicy: { reserve: "ON_SALE" },
       },
     ],
   };
@@ -87,8 +90,12 @@ export function buildPreorderSellingPlanGroup(input: PreorderSellingPlanInput) {
           deliveryPolicy: {
             fixed: { fulfillmentTrigger: "UNKNOWN" },
           },
+          // ON_SALE: the order books (commits) the stock the moment it is
+          // bought — exactly like a Shop Pay / express order. ON_FULFILLMENT left
+          // button orders un-booked, so when the batch landed Shopify showed e.g.
+          // 50 free instead of 49 and the site sold the same piece twice.
           inventoryPolicy: {
-            reserve: "ON_FULFILLMENT",
+            reserve: "ON_SALE",
           },
         },
       ],

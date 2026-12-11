@@ -18,7 +18,7 @@ test("builds a 100 percent upfront Shopify preorder selling plan", () => {
   assert.equal(plan.billingPolicy.fixed.checkoutCharge.value.percentage, 100);
   assert.equal(plan.billingPolicy.fixed.remainingBalanceChargeTrigger, "NO_REMAINING_BALANCE");
   assert.equal(plan.deliveryPolicy.fixed.fulfillmentTrigger, "UNKNOWN");
-  assert.equal(plan.inventoryPolicy.reserve, "ON_FULFILLMENT");
+  assert.equal(plan.inventoryPolicy.reserve, "ON_SALE");
   assert.deepEqual(result.resources.productVariantIds, [
     "gid://shopify/ProductVariant/456",
     "gid://shopify/ProductVariant/789",
