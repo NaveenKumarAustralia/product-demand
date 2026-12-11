@@ -1100,6 +1100,90 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
   await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: plan as unknown as object }, update: { value: plan as unknown as object } });
   return plan;
 }
+// ─── Auto ETD (Koku, 11 Dec 2026) ───────────────────────────────────────────
+// Every cut order with a destination gets the day it must leave the factory,
+// so the stamp reads e.g. "Send to AU · Air · 25 Jan" and the factory knows what
+// to send when. Air shipments leave on the 10th and 25th of every month; sea
+// shipments on the fixed dates below. Australia (air): the last air shipment
+// that still lands before the store runs out (stock ÷ daily sales, minus 5 days
+// flight and ~7 days to unload/load); if it's already short, the first air
+// shipment after it's ready. ETDs a person typed are never changed — only the
+// ones this job set (remembered in AUTO_ETD_KEY) are updated.
+const AUTO_ETD_KEY = "auto-etd-v1";
+const SEA_SHIPMENTS: Record<string, string[]> = {
+  send_to_aus_sea: ["2026-12-20"],
+  aus_sea_jan: ["2027-01-20"],
+};
+const SEA_LATER = ["2027-03-15", "2027-08-15"];
+const USA_AIR = "2027-01-20";
+const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
+// Rough days of work left from each stage to Ready.
+const ETD_DAYS_LEFT: Record<string, number> = {
+  on_production: 25, cutting_done: 25, on_stitching: 20, stitching_done: 15, on_finishing: 12, finishing_done: 10,
+  on_checking: 8, checking_done: 7, on_ironing: 6, ironing_done: 5, on_labelling: 4, labelling_done: 3, on_packing: 2, ready: 0,
+};
+const ymd = (d: Date) => d.toISOString().slice(0, 10);
+function airSlotsBetween(from: Date, count = 30): Date[] {
+  const out: Date[] = [];
+  let y = from.getUTCFullYear(), m = from.getUTCMonth();
+  while (out.length < count) {
+    for (const day of [10, 25]) {
+      const d = new Date(Date.UTC(y, m, day));
+      if (d.getTime() >= from.getTime()) out.push(d);
+    }
+    m++; if (m > 11) { m = 0; y++; }
+  }
+  return out;
+}
+function autoEtdFor(o: { supplierStatus: string; destination: string | null }, daysOfStock: number | null, now = new Date()): string | null {
+  const dest = o.destination ?? "";
+  if (!dest || dest === "keep_at_factory") return null;
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const earliest = new Date(today.getTime() + (ETD_DAYS_LEFT[o.supplierStatus] ?? 25) * 86400000);
+  const firstAir = () => ymd(airSlotsBetween(earliest, 1)[0]);
+  if (SEA_SHIPMENTS[dest]) {
+    const pick = [...SEA_SHIPMENTS[dest], ...SEA_LATER].find((d) => new Date(`${d}T00:00:00Z`).getTime() >= earliest.getTime());
+    return pick ?? null;
+  }
+  if (dest === "send_to_us") {
+    return new Date(`${USA_AIR}T00:00:00Z`).getTime() >= earliest.getTime() ? USA_AIR : firstAir();
+  }
+  if (dest === "send_to_au") {
+    const needBy = daysOfStock == null ? new Date(today.getTime() + 75 * 86400000) : new Date(today.getTime() + (daysOfStock - 12) * 86400000);
+    const slots = airSlotsBetween(earliest, 30).filter((d) => d.getTime() <= needBy.getTime());
+    return slots.length ? ymd(slots[slots.length - 1]) : firstAir();
+  }
+  return null;
+}
+async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ updated: number; skippedManual: number }> {
+  const p = prio ?? (await computeFactoryPriority().catch(() => null))?.byProduct ?? {};
+  const daysById = new Map<string, number | null>();
+  for (const [id, v] of Object.entries(p)) daysById.set(String(id).replace(/\D/g, ""), v.sale ? null : v.days);
+  const auto = await loadFactoryJson<Record<string, string>>(AUTO_ETD_KEY, {});
+  const orders = await prisma.supplierOrder.findMany({
+    where: { status: "open", destination: { not: null } },
+    select: { id: true, supplier: true, supplierStatus: true, destination: true, productId: true, departureDate: true },
+  });
+  let updated = 0, skippedManual = 0;
+  const next: Record<string, string> = {};
+  for (const o of orders) {
+    if ((o.supplier ?? "").trim().toUpperCase() === "JJ") continue;
+    if (ETD_SKIP_STATUSES.has(o.supplierStatus ?? "")) continue;
+    const cur = o.departureDate ? ymd(o.departureDate) : null;
+    const mine = auto[String(o.id)];
+    if (cur && cur !== mine) { skippedManual++; continue; } // a person typed this ETD
+    const days = o.productId ? (daysById.get(String(o.productId).replace(/\D/g, "")) ?? null) : null;
+    const etd = autoEtdFor({ supplierStatus: o.supplierStatus ?? "", destination: o.destination }, days);
+    if (!etd) { if (cur && cur === mine) await prisma.supplierOrder.update({ where: { id: o.id }, data: { departureDate: null } }).catch(() => {}); continue; }
+    next[String(o.id)] = etd;
+    if (cur !== etd) {
+      await prisma.supplierOrder.update({ where: { id: o.id }, data: { departureDate: new Date(`${etd}T00:00:00Z`) } }).catch(() => {});
+      updated++;
+    }
+  }
+  await prisma.portalSetting.upsert({ where: { key: AUTO_ETD_KEY }, create: { key: AUTO_ETD_KEY, value: { ...next, __ranAt: new Date().toISOString() } as unknown as object }, update: { value: { ...next, __ranAt: new Date().toISOString() } as unknown as object } });
+  return { updated, skippedManual };
+}
 // Build the list every morning at 7 am Adelaide time (~2 am India, so it's
 // ready before the shift starts). Started lazily from the loader; one timer per server.
 const adelaideNow = () => {
@@ -1119,6 +1203,9 @@ function ensureFactoryPlanScheduler() {
       if (now.hour < 7) return;
       const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_PLAN_KEY }, select: { value: true } }).catch(() => null);
       const builtAt = (row?.value as { builtAt?: string } | null)?.builtAt;
+      const etdRow = await prisma.portalSetting.findUnique({ where: { key: AUTO_ETD_KEY }, select: { value: true } }).catch(() => null);
+      const etdRan = (etdRow?.value as { __ranAt?: string } | null)?.__ranAt;
+      if (!etdRan || adelaideDateOf(etdRan) !== now.date) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
       await buildFactoryPlan();
     } catch (e) {
@@ -9358,6 +9445,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const parsedDate = raw ? parsePortalDate(raw) : null;
     if (raw && !parsedDate) return null;
     updates.departureDate = parsedDate;
+    // A person set this ETD: the auto-ETD job leaves it alone from now on.
+    {
+      const auto = await loadFactoryJson<Record<string, string>>(AUTO_ETD_KEY, {});
+      if (auto[String(orderId)]) { delete auto[String(orderId)]; await prisma.portalSetting.update({ where: { key: AUTO_ETD_KEY }, data: { value: auto as unknown as object } }).catch(() => {}); }
+    }
   }
   if (intent === "update_destination") {
     // Destination is admin-only to change (suppliers can see it, not edit it).
@@ -9776,15 +9868,30 @@ const DESTINATION_STAMP_PALETTE: Record<string, { rowBg: string; stampColor: str
   send_to_aus:     { rowBg: "#fefce8", stampColor: "#a16207" },
   send_to_usa:     { rowBg: "#ecfeff", stampColor: "#0e7490" },
 };
+// How a destination travels: Sea for the sea-shipment chips, Air otherwise
+// (Send to AU is air; Send to USA is the air shipment to the USA).
+function destinationShipMethod(value: string): "Air" | "Sea" | null {
+  if (!value || value === "keep_at_factory") return null;
+  return /sea/i.test(value) ? "Sea" : "Air";
+}
+// The stamp also says HOW and WHEN it goes, e.g. "Send to AU · Air · 25 Jan"
+// (date = ETD, the day it must leave the factory). Koku, 11 Dec 2026.
 function destinationStampStyle(
   value: string,
   options: RestockOption[],
+  departure?: string | Date | null,
 ): { rowBg: string; stampColor: string; label: string } | null {
   if (!value) return null;
   const option = options.find((item) => item.value === value);
   if (!option) return null;
   const palette = DESTINATION_STAMP_PALETTE[value] ?? { rowBg: option.bg, stampColor: option.color };
-  return { rowBg: palette.rowBg, stampColor: palette.stampColor, label: option.label };
+  let label = option.label;
+  const method = destinationShipMethod(value);
+  const d = departure ? new Date(departure) : null;
+  if (method && d && Number.isFinite(d.getTime())) {
+    label = `${label} · ${method} · ${d.toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" })}`;
+  }
+  return { rowBg: palette.rowBg, stampColor: palette.stampColor, label };
 }
 const FABRIC_CHIP_COLORS = [
   { bg: "#dbeafe", color: "#1e3a8a" },
@@ -38722,7 +38829,7 @@ function OrderRow({
   // translucent stamp across the first frozen cells (order date /
   // picture / name) using the per-destination palette. Hard to miss
   // when scanning the table.
-  const destinationStamp = destinationStampStyle(destinationLocal, restockSettings.destinationOptions);
+  const destinationStamp = destinationStampStyle(destinationLocal, restockSettings.destinationOptions, (order as { departureDate?: string | Date | null }).departureDate ?? null);
   const destinationRowBg = destinationStamp ? { background: destinationStamp.rowBg } : undefined;
   // Preorder enabled state is lifted to the row so turning it on/off in the
   // Status cell instantly locks BOTH the Status and Destination chips (a sibling
@@ -41144,7 +41251,7 @@ function JJOrderRow({
   }, {});
   // Destination stamp — translucent coloured row + a stamp overlay, same as the
   // restock sheet.
-  const destinationStamp = destinationStampStyle(destinationLocal, restockSettings.destinationOptions);
+  const destinationStamp = destinationStampStyle(destinationLocal, restockSettings.destinationOptions, (order as { departureDate?: string | Date | null }).departureDate ?? null);
   const destinationRowBg = destinationStamp ? { background: destinationStamp.rowBg } : undefined;
   // On-demand Shopify inventory dropdown — same as the Existing Products Restock
   // sheet. Admins/superadmins only (isAdmin), and only for rows linked to a Shopify
@@ -42607,7 +42714,7 @@ function FactoryOrderTable({
             // Destination stamp + tint, same as the Existing Products Restock
             // page: Picture, Fabric and Product cells take the colour and the
             // stamp sits centred across those three.
-            const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions);
+            const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions, o.departureDate ?? null);
             const tint = stamp ? { background: stamp.rowBg } : null;
             const isStockOpen = stockOpen.has(o.key);
             // "Stock lasts N days" badge + tonight's AI reason now live in the
