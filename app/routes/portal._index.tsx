@@ -2363,6 +2363,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const allTasksForMe = currentUser ? await readAllCollectionTasks().catch(() => []) : [];
   // Open items on the shared Collections to-do list (badge on the To-do button).
   const todoOpenCount = allTasksForMe.filter((t) => t.scopeType === "group" && t.scopeId === "__todo" && !t.done).length;
+  const samplesTodoOpenCount = allTasksForMe.filter((t) => t.scopeType === "group" && t.scopeId === "__samples_todo" && !t.done).length;
   const myOpenTasks = currentUser
     ? allTasksForMe
         .filter((t) => !t.done && taskAssignees(t).some((a) => a.id === currentUser.id))
@@ -2573,6 +2574,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const collectionGroupCoverIndex = isCollectionsPage ? normalizeGroupCoverIndex(wrap(GROUP_COVER_INDEX_KEY)?.value) : {};
   // Shared Collections to-do list: saved order + collection links.
   const collectionsTodoMeta = (page === "collections" || page === "collections-yearly") ? normalizeCollectionsTodoMeta(wrap(COLLECTIONS_TODO_META_KEY)?.value) : { order: [], links: {} };
+  // Samples to-do (order + sample links) and sample ideas, on the Samples page.
+  const samplesTodoMeta = page === "samples" ? normalizeCollectionsTodoMeta(wrap(SAMPLES_TODO_META_KEY)?.value) : { order: [], links: {} };
+  const sampleIdeas = page === "samples"
+    ? normalizeSampleIdeas((await prisma.portalSetting.findUnique({ where: { key: SAMPLE_IDEAS_KEY }, select: { value: true } }).catch(() => null))?.value)
+    : [];
   // Print sheets a to-do can link to (names only).
   const todoSheets: Array<{ id: number; name: string }> = (page === "collections" || page === "collections-yearly")
     ? await prisma.collection.findMany({ where: { kind: "collection" }, select: { id: true, name: true }, orderBy: { name: "asc" } }).catch(() => [])
@@ -2777,6 +2783,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     collectionsTodoMeta,
     todoSheets,
     todoOpenCount,
+    samplesTodoMeta,
+    samplesTodoOpenCount,
+    sampleIdeas,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -4926,16 +4935,24 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const body = intent === "collection_task_handoff"
         ? `Handed to you: ${what}${note ? `\n“${note}”` : ""}`
         : `Sent back to you: ${what}${note ? `\n“${note}”` : ""}`;
-      const meta = prev.scopeType === "group" && prev.scopeId === "__todo"
-        ? normalizeCollectionsTodoMeta((await prisma.portalSetting.findUnique({ where: { key: COLLECTIONS_TODO_META_KEY }, select: { value: true } }).catch(() => null))?.value)
+      const metaKey = prev.scopeType === "group" && prev.scopeId === "__todo" ? COLLECTIONS_TODO_META_KEY
+        : prev.scopeType === "group" && prev.scopeId === SAMPLES_TODO_SCOPE_ID ? SAMPLES_TODO_META_KEY : null;
+      const meta = metaKey
+        ? normalizeCollectionsTodoMeta((await prisma.portalSetting.findUnique({ where: { key: metaKey }, select: { value: true } }).catch(() => null))?.value)
         : null;
       const link = meta?.links[prev.id];
+      // A sample link: post it as a note on the sample's latest version (the bell opens that sample).
+      const sampleIter = link?.kind === "sample"
+        ? await prisma.sampleIteration.findFirst({ where: { sampleId: Number(link.id) || 0 }, orderBy: { version: "desc" }, select: { id: true } }).catch(() => null)
+        : null;
       const createdAt = new Date();
       const rows = [
         { userId: currentUser.id, userName: currentUser.name, readAt: createdAt as Date | null },
         { userId: to.id, userName: to.name, readAt: null as Date | null },
       ];
-      const where = link
+      const where = sampleIter && link
+        ? { orderId: sampleIter.id, entityType: "sample_iteration", entityKey: null, field: "todo", productTitle: link.name }
+        : link && link.kind !== "sample"
         ? (link.kind === "sheet"
           ? { orderId: Number(link.id) || 0, entityType: SHEET_NOTE_ENTITY, entityKey: null, field: COLLECTION_HUB_NOTE_FIELD, productTitle: link.name }
           : { orderId: 0, entityType: GROUP_NOTE_ENTITY, entityKey: link.id, field: COLLECTION_HUB_NOTE_FIELD, productTitle: link.name })
@@ -7008,6 +7025,76 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
   // "Pick image for cover" on a collection folder: model photos from its sheets.
   // Collections to-do list: order (drag) and collection links.
+  if (intent === "samples_todo_meta") {
+    let raw: unknown = null;
+    try { raw = JSON.parse(String(form.get("meta") ?? "null")); } catch { raw = null; }
+    const meta = normalizeCollectionsTodoMeta(raw);
+    await prisma.portalSetting.upsert({ where: { key: SAMPLES_TODO_META_KEY }, create: { key: SAMPLES_TODO_META_KEY, value: meta }, update: { value: meta } });
+    return jsonResponse({ ok: true });
+  }
+
+  // ─── Sample IDEAS: quick notes with photos and links ────────────────────────
+  if (intent === "sample_idea_add" || intent === "sample_idea_update" || intent === "sample_idea_delete" || intent === "sample_idea_to_todo") {
+    if (!currentUser) return null;
+    const ideas = normalizeSampleIdeas((await prisma.portalSetting.findUnique({ where: { key: SAMPLE_IDEAS_KEY }, select: { value: true } }).catch(() => null))?.value);
+    const save = (list: SampleIdea[]) => prisma.portalSetting.upsert({ where: { key: SAMPLE_IDEAS_KEY }, create: { key: SAMPLE_IDEAS_KEY, value: { ideas: list } }, update: { value: { ideas: list } } });
+    const images = (() => { try { const a = JSON.parse(String(form.get("images") ?? "[]")); return Array.isArray(a) ? a.filter((k): k is string => typeof k === "string" && /^[\w-]{8,80}$/.test(k)).slice(0, 12) : []; } catch { return []; } })();
+    // @tagged people get the idea in their notes (bell), which opens the Ideas tab.
+    const ping = async (idea: SampleIdea, onlyNew: string[]) => {
+      const people = users.filter((u) => onlyNew.includes(u.id) && u.id !== currentUser.id);
+      for (const u of people) {
+        await prisma.portalMessage.create({ data: {
+          userId: u.id, userName: u.name, orderId: 0, entityType: "sample_idea", entityKey: idea.id, field: "idea",
+          fromName: currentUser.name, productTitle: "Sample ideas", body: `Sample idea: ${idea.text || "(photo)"}`,
+        } }).catch(() => null);
+      }
+    };
+    if (intent === "sample_idea_add") {
+      const text = String(form.get("text") ?? "").trim().slice(0, 4000);
+      if (!text && !images.length) return jsonResponse({ ok: false, error: "Write the idea or add a photo." });
+      const want = String(form.get("id") ?? "").trim();
+      const tagged = taggedUsersFromText(text, users).map((u) => u.id);
+      const idea: SampleIdea = { id: /^i_[a-z0-9_]{6,40}$/.test(want) && !ideas.some((x) => x.id === want) ? want : `i_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        text, images, taggedIds: tagged, createdBy: currentUser.name, createdAt: new Date().toISOString() };
+      await save([idea, ...ideas]);
+      await ping(idea, tagged);
+      return jsonResponse({ ok: true, idea });
+    }
+    const ideaId = String(form.get("ideaId") ?? "").trim();
+    const i = ideas.findIndex((x) => x.id === ideaId);
+    if (i < 0) return jsonResponse({ ok: false, error: "That idea has gone. Refresh and try again." });
+    if (intent === "sample_idea_delete") {
+      ideas.splice(i, 1);
+      await save(ideas);
+      return jsonResponse({ ok: true });
+    }
+    if (intent === "sample_idea_update") {
+      const text = String(form.get("text") ?? "").trim().slice(0, 4000);
+      const nextImages = form.has("images") ? images : ideas[i].images;
+      if (!text && !nextImages.length) return jsonResponse({ ok: false, error: "An idea needs some words or a photo." });
+      const tagged = taggedUsersFromText(text, users).map((u) => u.id);
+      const fresh = tagged.filter((id) => !ideas[i].taggedIds.includes(id));
+      ideas[i] = { ...ideas[i], text, images: nextImages, taggedIds: [...new Set([...ideas[i].taggedIds, ...tagged])], editedAt: new Date().toISOString() };
+      await save(ideas);
+      await ping(ideas[i], fresh);
+      return jsonResponse({ ok: true, idea: ideas[i] });
+    }
+    // Make it a to-do on the Samples to-do list (photos go along as [img:key] lines).
+    const idea = ideas[i];
+    const tasks = await readAllCollectionTasks();
+    const firstLine = (idea.text.split("\n").find((l) => l.trim()) ?? "Sample idea").trim().slice(0, 300);
+    const want = String(form.get("taskId") ?? "").trim();
+    const task: CollectionTask = {
+      id: /^t_[a-z0-9_]{6,40}$/.test(want) && !tasks.some((t) => t.id === want) ? want : `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      scopeType: "group", scopeId: SAMPLES_TODO_SCOPE_ID, scopeName: "Samples to-do", text: firstLine,
+      assigneeId: currentUser.id, assigneeName: currentUser.name, assignees: [{ id: currentUser.id, name: currentUser.name }],
+      due: null, done: false, doneAt: null, imageKey: idea.images[0] ?? null, createdBy: currentUser.name, createdAt: new Date().toISOString(),
+    };
+    await writeAllCollectionTasks([...tasks, task]);
+    ideas[i] = { ...idea, todoId: task.id };
+    await save(ideas);
+    return jsonResponse({ ok: true, task });
+  }
   if (intent === "collections_todo_meta") {
     let raw: unknown = null;
     try { raw = JSON.parse(String(form.get("meta") ?? "null")); } catch { raw = null; }
@@ -9555,7 +9642,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (intent === "vb_get_item" || intent === "get_sample_full"
     || intent === "get_sample_iteration_thumbnails"
     || intent === "get_collection_full" || intent === "ps_get_shoot"
-    || intent === "get_collection_cover_candidates" || intent === "set_collection_group_cover_image" || intent === "collections_todo_meta"
+    || intent === "get_collection_cover_candidates" || intent === "set_collection_group_cover_image" || intent === "collections_todo_meta" || intent === "samples_todo_meta"
     || intent === "reorder_search" || intent === "reorder_plan" || intent === "reorder_overview"
     || intent === "product_sales") return false;
   return defaultShouldRevalidate;
@@ -9970,14 +10057,37 @@ const COLLECTION_GROUPS_KEY = "collections-groups-v1";
 // tile. Optional — falls back to the first member that has a thumbnail.
 // parentId: the group this group lives inside (undefined = top level).
 const COLLECTIONS_TODO_META_KEY = "collections-todo-meta-v1";
-function normalizeCollectionsTodoMeta(value: unknown): { order: string[]; links: Record<string, { id: string; name: string; kind: "collection" | "sheet" }> } {
+// The Samples to-do list works the same way: its own order + sample links.
+const SAMPLES_TODO_META_KEY = "samples-todo-meta-v1";
+const SAMPLES_TODO_SCOPE_ID = "__samples_todo";
+// Sample ideas: quick notes (text, photos, links) kept on the Samples page.
+const SAMPLE_IDEAS_KEY = "sample-ideas-v1";
+type SampleIdea = { id: string; text: string; images: string[]; taggedIds: string[]; createdBy: string | null; createdAt: string; editedAt?: string | null; todoId?: string | null };
+function normalizeSampleIdeas(value: unknown): SampleIdea[] {
+  const arr = value && typeof value === "object" && Array.isArray((value as { ideas?: unknown }).ideas) ? (value as { ideas: unknown[] }).ideas : [];
+  const out: SampleIdea[] = [];
+  for (const raw of arr) {
+    if (!raw || typeof raw !== "object") continue;
+    const x = raw as Record<string, unknown>;
+    const id = String(x.id ?? "").trim();
+    const text = String(x.text ?? "").slice(0, 4000);
+    const images = Array.isArray(x.images) ? x.images.filter((k): k is string => typeof k === "string").slice(0, 12) : [];
+    if (!id || (!text.trim() && !images.length)) continue;
+    out.push({ id, text, images, taggedIds: Array.isArray(x.taggedIds) ? x.taggedIds.filter((k): k is string => typeof k === "string") : [],
+      createdBy: x.createdBy ? String(x.createdBy) : null, createdAt: x.createdAt ? String(x.createdAt) : new Date().toISOString(),
+      editedAt: x.editedAt ? String(x.editedAt) : null, todoId: x.todoId ? String(x.todoId) : null });
+  }
+  return out;
+}
+function normalizeCollectionsTodoMeta(value: unknown): { order: string[]; links: Record<string, { id: string; name: string; kind: "collection" | "sheet" | "sample" }> } {
   const v = (value && typeof value === "object" ? value : {}) as { order?: unknown; links?: unknown };
   const order = Array.isArray(v.order) ? v.order.filter((x): x is string => typeof x === "string").slice(0, 2000) : [];
-  const links: Record<string, { id: string; name: string; kind: "collection" | "sheet" }> = {};
+  const links: Record<string, { id: string; name: string; kind: "collection" | "sheet" | "sample" }> = {};
   if (v.links && typeof v.links === "object") {
     for (const [k, l] of Object.entries(v.links as Record<string, unknown>)) {
       const o = l as { id?: unknown; name?: unknown };
-      const kind = (o as { kind?: unknown }).kind === "sheet" ? "sheet" as const : "collection" as const;
+      const rawKind = (o as { kind?: unknown }).kind;
+      const kind = rawKind === "sheet" ? "sheet" as const : rawKind === "sample" ? "sample" as const : "collection" as const;
       if (o && typeof o.id === "string" && typeof o.name === "string") links[k] = { id: o.id, name: o.name.slice(0, 200), kind };
     }
   }
@@ -16517,6 +16627,9 @@ export default function PortalDashboard() {
     collectionsTodoMeta,
     todoSheets,
     todoOpenCount,
+    samplesTodoMeta,
+    samplesTodoOpenCount,
+    sampleIdeas,
     collectionTileOrder,
     collectionTaskCounts,
     jjInboxCollectionId,
@@ -17453,6 +17566,13 @@ export default function PortalDashboard() {
                   ✅ To-do{(todoOpenCount ?? 0) > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{todoOpenCount}</span> : null}
                 </button>
               )}
+              {/* To-do — the Samples to-do list and sample ideas, as a pop-up on the Samples page. */}
+              {currentUser && page === "samples" && (
+                <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-samples-todo"))} title="Samples to-do list and ideas"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
+                  ✅ To-do{(samplesTodoOpenCount ?? 0) > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{samplesTodoOpenCount}</span> : null}
+                </button>
+              )}
               {(page === "restock" || page === "usa-stock" || page === "packing" || page === "fabric" || page === "productinfo" || page === "samples") && (
                 <label style={s.filterLabel}>
                   Search
@@ -17554,6 +17674,10 @@ export default function PortalDashboard() {
               >✨ AI</button>
               <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
               <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
+              {page === "samples" && (
+                <SamplesTodoPopup users={users} currentUser={currentUser} samples={(samples ?? []).map((sm: { id: number; name: string }) => ({ id: sm.id, name: sm.name }))}
+                  initialMeta={samplesTodoMeta ?? { order: [], links: {} }} ideas={(sampleIdeas ?? []) as SampleIdea[]} />
+              )}
               {(page === "collections" || page === "collections-yearly") && (
                 <CollectionsTodoPopup users={users} currentUser={currentUser} groups={collectionNavGroups ?? []} sheets={todoSheets ?? []} initialMeta={collectionsTodoMeta ?? { order: [], links: {} }} />
               )}
@@ -19101,16 +19225,20 @@ function CollectionChecklistPreview({ groupId }: { groupId: string }) {
 // The shared Collections to-do list uses the same checklist, with extras: drag
 // to reorder, a link to a collection on each line, overdue dates in red and a
 // "Just mine" filter. Order and links are kept in COLLECTIONS_TODO_META_KEY.
-type CollectionsTodoLink = { id: string; name: string; kind?: "collection" | "sheet" };
+type CollectionsTodoLink = { id: string; name: string; kind?: "collection" | "sheet" | "sample" };
 type CollectionsTodoMeta = { order: string[]; links: Record<string, CollectionsTodoLink> };
-const todoLinkHref = (l: CollectionsTodoLink) => l.kind === "sheet"
+const todoLinkHref = (l: CollectionsTodoLink) => l.kind === "sample"
+  ? `/portal?page=samples&sampleId=${encodeURIComponent(l.id)}`
+  : l.kind === "sheet"
   ? `/portal?page=collections&collectionId=${encodeURIComponent(l.id)}`
   : `/portal?page=collections&groupId=${encodeURIComponent(l.id)}`;
+const todoLinkIcon = (l: CollectionsTodoLink) => l.kind === "sample" ? "🧵" : l.kind === "sheet" ? "📄" : "📁";
 const COLLECTIONS_TODO_SCOPE = "__todo";
 function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, inline = false, todo, onMinimise, minimised = false }: {
   groupId: string; groupName: string; users: PortalUser[]; onClose?: () => void; onOpenHub?: () => void; inline?: boolean;
   onMinimise?: () => void; minimised?: boolean;
-  todo?: { collections: CollectionsTodoLink[]; meta: CollectionsTodoMeta; saveMeta: (m: CollectionsTodoMeta) => void; currentUserId: string | null; currentUserName: string | null };
+  todo?: { collections: CollectionsTodoLink[]; meta: CollectionsTodoMeta; saveMeta: (m: CollectionsTodoMeta) => void; currentUserId: string | null; currentUserName: string | null;
+    linkNoun?: string };   // what a to-do links to: "Collection" (default) or "Sample"
 }) {
   const { tasks, replies, chains, post } = useCollectionChecklist(groupId);
   const [justMine, setJustMine] = useState(true);   // the to-do list opens on Just mine
@@ -19262,7 +19390,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
               // Linked: the name goes straight there; ▾ changes or removes the link.
               return (
                 <span style={{ ...lineChip, background: "#f0fdfa", color: "#0f766e", padding: 0, gap: 0, cursor: "default" }}>
-                  <a href={todoLinkHref(link)} title={`Open ${link.name}`} style={{ color: "inherit", textDecoration: "none", padding: "4px 4px 4px 12px", maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{link.kind === "sheet" ? "📄" : "📁"} {link.name} →</a>
+                  <a href={todoLinkHref(link)} title={`Open ${link.name}`} style={{ color: "inherit", textDecoration: "none", padding: "4px 4px 4px 12px", maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{todoLinkIcon(link)} {link.name} →</a>
                   <button type="button" onClick={toggleMenu} title="Change link" style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", padding: "4px 10px 4px 4px", fontSize: 12 }}>▾</button>
                 </span>
               );
@@ -19377,13 +19505,13 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 {link && <a href={todoLinkHref(link)} style={{ ...chip, background: "#0f766e", color: "#fff", textDecoration: "none", padding: "4px 12px", fontSize: 13 }}>Open {link.name} →</a>}
                 {link && <button type="button" onClick={() => setLink(t.id, null)} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Unlink</button>}
-                <input autoFocus value={linkSearch} onChange={(e) => setLinkSearch(e.target.value)} placeholder="Find a collection or sheet…" style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
+                <input autoFocus value={linkSearch} onChange={(e) => setLinkSearch(e.target.value)} placeholder={todo.linkNoun === "Sample" ? "Find a sample…" : "Find a collection or sheet…"} style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end", maxWidth: 640 }}>
                 {options.map((c) => (
-                  <button key={`${c.kind ?? "collection"}:${c.id}`} type="button" onClick={() => setLink(t.id, c)} style={{ ...chip, background: link?.id === c.id && (link.kind ?? "collection") === (c.kind ?? "collection") ? "#0f766e" : c.kind === "sheet" ? "#f8fafc" : "#f0fdfa", color: link?.id === c.id && (link.kind ?? "collection") === (c.kind ?? "collection") ? "#fff" : "#0f766e" }}>{c.kind === "sheet" ? "📄 " : "📁 "}{c.name}</button>
+                  <button key={`${c.kind ?? "collection"}:${c.id}`} type="button" onClick={() => setLink(t.id, c)} style={{ ...chip, background: link?.id === c.id && (link.kind ?? "collection") === (c.kind ?? "collection") ? "#0f766e" : c.kind === "sheet" ? "#f8fafc" : "#f0fdfa", color: link?.id === c.id && (link.kind ?? "collection") === (c.kind ?? "collection") ? "#fff" : "#0f766e" }}>{todoLinkIcon(c)} {c.name}</button>
                 ))}
-                {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No collection matches</span>}
+                {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No {(todo.linkNoun ?? "collection").toLowerCase()} matches</span>}
               </div>
             </div>
           );
@@ -19464,7 +19592,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
             style={{ flex: "1 1 240px", border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
           {/* Tags picked before pressing Enter, same chips as on each to-do. */}
           <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
-            {todo && <button type="button" onClick={() => { setNewMenu(newMenu === "link" ? null : "link"); setNewSearch(""); }} style={{ ...lineChip, background: newLink ? "#f0fdfa" : "transparent", color: newLink ? "#0f766e" : "#a8a29e" }}>{newLink ? `${newLink.kind === "sheet" ? "📄" : "📁"} ${newLink.name}` : "🔗 Collection"}</button>}
+            {todo && <button type="button" onClick={() => { setNewMenu(newMenu === "link" ? null : "link"); setNewSearch(""); }} style={{ ...lineChip, background: newLink ? "#f0fdfa" : "transparent", color: newLink ? "#0f766e" : "#a8a29e" }}>{newLink ? `${todoLinkIcon(newLink)} ${newLink.name}` : `🔗 ${todo.linkNoun ?? "Collection"}`}</button>}
             <button type="button" onClick={() => setNewMenu(newMenu === "date" ? null : "date")} style={{ ...lineChip, background: newDue ? "#fdf0db" : "transparent", color: newDue ? "#b45309" : "#a8a29e" }}>📅 {newDue ? shortDate(newDue) : "Date"}</button>
             <button type="button" onClick={() => setNewMenu(newMenu === "person" ? null : "person")} style={{ ...lineChip, background: newIds.length ? "#e0f2fe" : "transparent", color: newIds.length ? "#075985" : "#a8a29e" }}>@ {newIds.length ? newIds.map((x) => active.find((u) => u.id === x)?.name.split(/\s+/)[0] ?? "").join(", ") : "Person"}</button>
           </div>
@@ -19476,14 +19604,14 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
             <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                 {newLink && <button type="button" onClick={() => { setNewLink(null); setNewMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
-                <input autoFocus value={newSearch} onChange={(e) => setNewSearch(e.target.value)} placeholder="Find a collection or sheet…" style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
+                <input autoFocus value={newSearch} onChange={(e) => setNewSearch(e.target.value)} placeholder={todo.linkNoun === "Sample" ? "Find a sample…" : "Find a collection or sheet…"} style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 200 }} />
               </div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end", maxWidth: 640 }}>
                 {options.map((c) => {
                   const on = newLink?.id === c.id && (newLink.kind ?? "collection") === (c.kind ?? "collection");
-                  return <button key={`${c.kind ?? "collection"}:${c.id}`} type="button" onClick={() => { setNewLink(c); setNewMenu(null); }} style={{ ...chip, background: on ? "#0f766e" : c.kind === "sheet" ? "#f8fafc" : "#f0fdfa", color: on ? "#fff" : "#0f766e" }}>{c.kind === "sheet" ? "📄 " : "📁 "}{c.name}</button>;
+                  return <button key={`${c.kind ?? "collection"}:${c.id}`} type="button" onClick={() => { setNewLink(c); setNewMenu(null); }} style={{ ...chip, background: on ? "#0f766e" : c.kind === "sheet" ? "#f8fafc" : "#f0fdfa", color: on ? "#fff" : "#0f766e" }}>{todoLinkIcon(c)} {c.name}</button>;
                 })}
-                {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No collection matches</span>}
+                {!options.length && <span style={{ fontSize: 12, color: "#a8a29e" }}>No {(todo.linkNoun ?? "collection").toLowerCase()} matches</span>}
               </div>
             </div>
           );
@@ -19693,6 +19821,191 @@ function CollectionsTodoList({ users, currentUser: currentUserProp, groups, init
   return (
     <CollectionChecklist groupId={COLLECTIONS_TODO_SCOPE} groupName="Collections to-do" users={users} inline={!onClose} onClose={onClose} onMinimise={onMinimise} minimised={minimised}
       todo={{ collections, meta, saveMeta, currentUserId: currentUser?.id ?? null, currentUserName: currentUser?.name ?? null }} />
+  );
+}
+
+// ─── Samples to-do + Ideas (pop-up on the Samples page) ──────────────────────
+// To keep samples on track and make sure we get them, plus one place for
+// sample ideas. The To-do tab is the same checklist as the Collections to-do
+// (its own list, links pick a sample); the Ideas tab is quick notes with
+// photos and links. Opens from the ✅ To-do button or ?todo=1 (&todotab=ideas).
+function SamplesTodoPopup({ users, currentUser, samples, initialMeta, ideas }: {
+  users: PortalUser[]; currentUser: PortalUser | null; samples: Array<{ id: number; name: string }>; initialMeta: CollectionsTodoMeta; ideas: SampleIdea[];
+}) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [open, setOpen] = useState(searchParams.get("todo") === "1");
+  const [mini, setMini] = useState(false);
+  const [tab, setTab] = useState<"todo" | "ideas">(searchParams.get("todotab") === "ideas" ? "ideas" : "todo");
+  const [meta, setMeta] = useState<CollectionsTodoMeta>(initialMeta);
+  const fetcher = useFetcher();
+  useEffect(() => {
+    const onOpen = () => { setOpen(true); setMini(false); };
+    window.addEventListener("ke-open-samples-todo", onOpen);
+    return () => window.removeEventListener("ke-open-samples-todo", onOpen);
+  }, []);
+  useEffect(() => {
+    if (searchParams.get("todo") === "1") { setOpen(true); setMini(false); setTab(searchParams.get("todotab") === "ideas" ? "ideas" : "todo"); }
+  }, [searchParams]);
+  const saveMeta = (m: CollectionsTodoMeta) => {
+    setMeta(m);
+    fetcher.submit({ intent: "samples_todo_meta", meta: JSON.stringify(m) }, { method: "post", action: "/portal" });
+  };
+  const close = () => {
+    setOpen(false); setMini(false);
+    if (searchParams.get("todo")) { const n = new URLSearchParams(searchParams); n.delete("todo"); n.delete("todotab"); setSearchParams(n, { replace: true }); }
+  };
+  if (!open || typeof document === "undefined") return null;
+  const links: CollectionsTodoLink[] = [...samples].sort((a, b) => a.name.localeCompare(b.name)).map((sm) => ({ id: String(sm.id), name: sm.name, kind: "sample" as const }));
+  const font = "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif";
+  if (mini) {
+    return createPortal(
+      <div style={{ position: "fixed", right: 20, bottom: 0, zIndex: 1300, display: "flex", alignItems: "center", gap: 4, background: "#fffdf7", border: "1px solid #eadfc2", borderBottom: "none", borderRadius: "12px 12px 0 0", boxShadow: "0 -4px 16px rgba(0,0,0,0.12)", padding: "6px 8px 6px 14px", fontFamily: font }}>
+        <button type="button" onClick={() => setMini(false)} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 14, fontWeight: 800, color: "#1c1917", padding: "4px 6px" }}>✅ Samples {tab === "ideas" ? "ideas" : "to-do"} ▴</button>
+        <button type="button" onClick={close} title="Close" aria-label="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 14, color: "#a8a29e", padding: "4px 6px" }}>✕</button>
+      </div>,
+      document.body,
+    );
+  }
+  const tabBtn = (on: boolean): React.CSSProperties => ({ border: "none", background: "transparent", padding: "8px 14px", fontSize: 15, fontWeight: 800, cursor: "pointer", color: on ? "#1c1917" : "#a8a29e", borderBottom: on ? "3px solid #e0a82e" : "3px solid transparent" });
+  const iconBtn: React.CSSProperties = { width: 34, height: 34, borderRadius: 8, border: "1px solid #eadfc2", background: "#fffdf7", color: "#78716c", fontSize: 16, cursor: "pointer" };
+  return createPortal(
+    <div onClick={() => setMini(true)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", display: "flex", flexDirection: "column", fontFamily: font }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "14px 24px 0", borderBottom: "1px solid #f0e6c8", position: "sticky", top: 0, background: "#fffdf7", zIndex: 2 }}>
+          <button type="button" onClick={() => setTab("todo")} style={tabBtn(tab === "todo")}>✅ To-do</button>
+          <button type="button" onClick={() => setTab("ideas")} style={tabBtn(tab === "ideas")}>💡 Ideas{ideas.length ? ` · ${ideas.length}` : ""}</button>
+          <span style={{ flex: 1 }} />
+          <button type="button" onClick={() => setMini(true)} title="Minimise" aria-label="Minimise" style={iconBtn}>–</button>
+          <button type="button" onClick={close} title="Close" aria-label="Close" style={iconBtn}>✕</button>
+        </div>
+        <div style={{ flex: 1 }}>
+          {tab === "todo" ? (
+            <CollectionChecklist groupId={SAMPLES_TODO_SCOPE} groupName="Samples to-do" users={users} inline
+              todo={{ collections: links, meta, saveMeta, currentUserId: currentUser?.id ?? null, currentUserName: currentUser?.name ?? null, linkNoun: "Sample" }} />
+          ) : (
+            <SampleIdeasList ideas={ideas} users={users} currentUser={currentUser} onToTodo={() => setTab("todo")} />
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+const SAMPLES_TODO_SCOPE = "__samples_todo";
+
+// Web addresses in an idea become links (open in a new tab).
+function IdeaText({ text }: { text: string }) {
+  const parts = text.split(/(https?:\/\/[^\s]+|www\.[^\s]+)/g);
+  return (
+    <>{parts.map((p, i) => i % 2 === 1
+      ? <a key={i} href={p.startsWith("www.") ? `https://${p}` : p} target="_blank" rel="noopener noreferrer" style={{ color: "#0f766e", wordBreak: "break-all" }}>{p}</a>
+      : <span key={i}>{p}</span>)}</>
+  );
+}
+
+// 💡 Sample ideas: jot an idea (text, @people, photos by upload or paste,
+// links in the text). Newest first; edit, delete, or make it a to-do.
+function SampleIdeasList({ ideas: initial, users, currentUser, onToTodo }: {
+  ideas: SampleIdea[]; users: PortalUser[]; currentUser: PortalUser | null; onToTodo: () => void;
+}) {
+  const [ideas, setIdeas] = useState<SampleIdea[]>(initial);
+  useEffect(() => { setIdeas(initial); }, [initial]);
+  const [draft, setDraft] = useState("");
+  const [imgs, setImgs] = useState<string[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [err, setErr] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+  const active = users.filter((u) => (u as { active?: boolean }).active !== false);
+  const send = async (data: Record<string, string>) => {
+    const fd = new FormData();
+    for (const [k, v] of Object.entries(data)) fd.set(k, v);
+    try {
+      const r = await fetch("/portal.data?index", { method: "POST", body: fd, credentials: "same-origin" });
+      if (!r.ok) setErr("Couldn't save that. Refresh and try again.");
+    } catch { setErr("Couldn't save that. Check the connection and try again."); }
+  };
+  const upload = async (files: FileList | File[]) => {
+    setUploading(true); setErr("");
+    for (const f of Array.from(files)) {
+      if (!f.type.startsWith("image/")) continue;
+      const fd = new FormData(); fd.append("file", f);
+      const j = await fetch("/api/hub-image-upload", { method: "POST", body: fd }).then((r) => r.json()).catch(() => null) as { ok?: boolean; key?: string; error?: string } | null;
+      if (j?.ok && j.key) setImgs((x) => [...x, j.key as string]); else setErr(j?.error ?? "Couldn't upload that photo.");
+    }
+    setUploading(false);
+  };
+  const add = () => {
+    const text = draft.trim();
+    if (!text && !imgs.length) return;
+    const id = `i_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    setIdeas((x) => [{ id, text, images: imgs, taggedIds: [], createdBy: currentUser?.name ?? null, createdAt: new Date().toISOString() }, ...x]);
+    send({ intent: "sample_idea_add", id, text, images: JSON.stringify(imgs) });
+    setDraft(""); setImgs([]);
+  };
+  const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "4px 12px", fontSize: 13, fontWeight: 600, cursor: "pointer", whiteSpace: "nowrap" };
+  const thumb = (k: string, size: number) => (
+    <a key={k} href={`/portal/collection-image/${k}`} target="_blank" rel="noopener noreferrer">
+      <img src={`/portal/collection-image/${k}`} alt="Idea photo" style={{ width: size, height: size, objectFit: "cover", borderRadius: 8, border: "1px solid #eee7d6", display: "block" }} />
+    </a>
+  );
+  return (
+    <div style={{ padding: "24px 40px 30px", display: "flex", flexDirection: "column" }}>
+      <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>Sample ideas</h2>
+      <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Jot an idea and press Enter · @name to show someone · 📷 or paste a photo · web links work</div>
+      <div onPaste={(e) => { const files = Array.from(e.clipboardData.files ?? []).filter((f) => f.type.startsWith("image/")); if (files.length) { e.preventDefault(); upload(files); } }}
+        style={{ padding: "8px 0", borderBottom: "1px solid #efe4c8", display: "flex", flexDirection: "column", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span aria-hidden style={{ fontSize: 16 }}>💡</span>
+          <MentionInput value={draft} onChange={setDraft} onEnter={add} users={active} placeholder="New idea…  e.g. Celeste in a linen blend, longer sleeve"
+            style={{ flex: 1, border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", color: "#1c1917" }} />
+          <input ref={fileRef} type="file" accept="image/*" multiple style={{ display: "none" }} onChange={(e) => { if (e.target.files?.length) upload(e.target.files); e.target.value = ""; }} />
+          <button type="button" onClick={() => fileRef.current?.click()} disabled={uploading} style={{ ...chip, background: "transparent", color: "#78716c" }}>{uploading ? "Uploading…" : "📷 Photo"}</button>
+          <button type="button" onClick={add} disabled={!draft.trim() && !imgs.length} style={{ ...chip, background: draft.trim() || imgs.length ? "#e0a82e" : "#f5f5f4", color: draft.trim() || imgs.length ? "#fff" : "#a8a29e" }}>Add</button>
+        </div>
+        {imgs.length > 0 && (
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingLeft: 26 }}>
+            {imgs.map((k) => (
+              <div key={k} style={{ position: "relative" }}>
+                {thumb(k, 64)}
+                <button type="button" aria-label="Remove photo" onClick={() => setImgs((x) => x.filter((y) => y !== k))} style={{ position: "absolute", top: -6, right: -6, width: 20, height: 20, borderRadius: 999, border: "none", background: "#57534e", color: "#fff", fontSize: 12, cursor: "pointer", lineHeight: "20px", padding: 0 }}>×</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {err && <div style={{ fontSize: 13, color: "#b91c1c", padding: "6px 0" }}>{err}</div>}
+      {!ideas.length && <div style={{ color: "#a8a29e", fontSize: 14, padding: "12px 0" }}>No ideas yet. Add the first one above.</div>}
+      {ideas.map((idea) => (
+        <div key={idea.id} style={{ padding: "10px 0", borderBottom: "1px solid #efe4c8", display: "flex", gap: 10, alignItems: "flex-start" }}>
+          <span aria-hidden style={{ fontSize: 16, marginTop: 1 }}>💡</span>
+          <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+            {editing === idea.id ? (
+              <MentionInput autoFocus value={editText} onChange={setEditText} users={active} onEscape={() => setEditing(null)}
+                onEnter={() => { const text = editText.trim(); setIdeas((x) => x.map((y) => y.id === idea.id ? { ...y, text } : y)); send({ intent: "sample_idea_update", ideaId: idea.id, text }); setEditing(null); }}
+                style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 15, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+            ) : (
+              idea.text && <div onClick={() => { setEditing(idea.id); setEditText(idea.text); }} title="Click to edit" style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word", cursor: "text" }}><IdeaText text={idea.text} /></div>
+            )}
+            {idea.images.length > 0 && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{idea.images.map((k) => thumb(k, 96))}</div>}
+            <div style={{ fontSize: 12, color: "#a8a29e" }}>{idea.createdBy ?? "Someone"} · {new Date(idea.createdAt).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" })}{idea.todoId ? " · added to the to-do" : ""}</div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {!idea.todoId && (
+              <button type="button" onClick={() => {
+                const taskId = `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+                setIdeas((x) => x.map((y) => y.id === idea.id ? { ...y, todoId: taskId } : y));
+                send({ intent: "sample_idea_to_todo", ideaId: idea.id, taskId }).then(onToTodo);
+              }} style={{ ...chip, background: "#0f766e", color: "#fff" }}>Make it a to-do</button>
+            )}
+            <button type="button" onClick={() => { setEditing(idea.id); setEditText(idea.text); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Edit</button>
+            <button type="button" onClick={() => { if (!window.confirm("Delete this idea?")) return; setIdeas((x) => x.filter((y) => y.id !== idea.id)); send({ intent: "sample_idea_delete", ideaId: idea.id }); }}
+              title="Delete" aria-label="Delete idea" style={{ ...chip, background: "transparent", color: "#a8a29e" }}>×</button>
+          </div>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -20071,6 +20384,8 @@ function portalMessageHref(m: PortalMessageItem): string {
   const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
   // A to-do on a collection's notes opens that collection with its notes up.
   if (entityKey === "group:__todo") return "/portal?page=collections-yearly&todo=1";
+  if (entityKey === "group:__samples_todo") return "/portal?page=samples&todo=1";
+  if (entityType === "sample_idea") return "/portal?page=samples&todo=1&todotab=ideas";
   if (entityType === "collection_task" && entityKey.startsWith("group:")) {
     const gid = entityKey.slice(6);
     return `/portal?${new URLSearchParams({ page: "collections", groupId: gid, notes: gid }).toString()}`;
@@ -20171,15 +20486,17 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
   };
   const hrefFor = (i: (typeof items)[number]) => i.kind === "task"
     ? (i.task.scopeType === "group" && i.task.scopeId === "__todo" ? "/portal?page=collections-yearly&todo=1"
+      : i.task.scopeType === "group" && i.task.scopeId === "__samples_todo" ? "/portal?page=samples&todo=1"
       : i.task.scopeType === "group"
       ? `/portal?page=collections&groupId=${encodeURIComponent(i.task.scopeId)}&notes=${encodeURIComponent(i.task.scopeId)}`
       : `/portal?page=collections&collectionId=${encodeURIComponent(i.task.scopeId)}&hub=collection:${encodeURIComponent(i.task.scopeId)}&hubtab=tasks`)
     : portalMessageHref(i.msg);
   // Which part of the portal a line lives in, e.g. "Collections · Deep Forest".
   const areaOf = (i: (typeof items)[number]): string => {
-    if (i.kind === "task") return ["Collections", i.task.scopeName].filter(Boolean).join(" · ");
+    if (i.kind === "task") return i.task.scopeId === "__samples_todo" ? "Samples · to-do" : ["Collections", i.task.scopeName].filter(Boolean).join(" · ");
     const et = i.msg.field === "sample_notes" ? "sample_iteration" : (i.msg.entityType || "supplier_order");
-    const area = et.startsWith("collection_") ? "Collections"
+    const area = (i.msg.entityKey ?? "") === "group:__samples_todo" || et === "sample_idea" ? "Samples"
+      : et.startsWith("collection_") ? "Collections"
       : et === "colour_print" ? "Colour prints"
       : et === "sample_iteration" ? "Samples"
       : et === "fabric_row" ? "Fabric"
@@ -21028,11 +21345,14 @@ function SamplesPanel({
   // Opened from a note (?sampleIteration=<id>): open that sample's drawer.
   const [sampleSearchParams] = useSearchParams();
   const sampleIterationParam = Number(sampleSearchParams.get("sampleIteration") ?? "") || null;
+  // Opened from a to-do link (?sampleId=<id>): open that sample.
+  const sampleIdParam = Number(sampleSearchParams.get("sampleId") ?? "") || null;
   useEffect(() => {
+    if (sampleIdParam && samples.some((sm) => sm.id === sampleIdParam)) { setSelectedSampleId(sampleIdParam); return; }
     if (!sampleIterationParam) return;
     const hit = samples.find((sm) => sm.iterations.some((it) => it.id === sampleIterationParam));
     if (hit) setSelectedSampleId(hit.id);
-  }, [sampleIterationParam, samples]);
+  }, [sampleIterationParam, sampleIdParam, samples]);
   const [gridColumns, setGridColumns] = useState<3 | 4 | 5 | 6>(6);
   const [dragSampleId, setDragSampleId] = useState<number | null>(null);
   const [dragOverSampleId, setDragOverSampleId] = useState<number | null>(null);
