@@ -39939,7 +39939,6 @@ function DestinationCell({
         onChange={onChange}
         controlled
       />
-      <ShipDatePick orderId={orderId} destination={value} departure={departure} />
     </div>
   );
 }
