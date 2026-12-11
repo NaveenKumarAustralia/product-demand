@@ -232,6 +232,20 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       c.inStock += Number(e.meters) || 0;
       if (e.styleMeters) for (const [sid, m] of Object.entries(e.styleMeters)) { c.styleIds.add(sid); if (c.styleMetersMap[sid] == null) c.styleMetersMap[sid] = Number(m) || 0; }
     }
+    // Typed key → the key a fabric pick is saved under. Pages save picks with
+    // that older key (pricing reads it), so everything we hand out uses it.
+    const mergeKeyOf = (k: string) => k.replace(/::\d+$/, "");
+    const typedToPick = new Map<string, string>();
+    for (const [pk, tk] of pickKeyToKey) if (!typedToPick.has(tk)) typedToPick.set(tk, pk);
+    const pickKeyOf = (typedKey: string) => typedToPick.get(typedKey) ?? typedKey;
+    // A saved pick → its fabric. Accepts the pick key (with or without the
+    // ::N repeat suffix) and, defensively, a typed key.
+    const fabricOfPin = (raw: string): string => {
+      const v = String(raw ?? "").trim().toLowerCase();
+      if (!v) return "";
+      if (merged.has(v)) return v;
+      return pickKeyToKey.get(v) ?? pickKeyToKey.get(mergeKeyOf(v)) ?? "";
+    };
     // On-order per entry, matched by name + fabric type (now that type is final).
     for (const c of merged.values()) c.onOrder = onOrderFor(c.name, c.fabricType);
 
@@ -255,7 +269,6 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const av = Number(st?.averageMeters);
       if (sid && Number.isFinite(av) && av > 0) styleAvg.set(sid, av);
     }
-    const mergeKeyOf = (k: string) => k.replace(/::\d+$/, "");
     const nameInTitle = (name: string, tl: string) => {
       const n = name.trim().toLowerCase();
       if (n.length < 3) return false;
@@ -266,43 +279,64 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // AND whose Products list has this product's style; then name-only; then
     // style-only. Within the best tier: the single match, or the single one
     // that has stock. Otherwise leave it for a manual pick.
-    const autoPick = (sid: string | null, tl: string): string => {
+    // "sure" = the portal KNOWS (the print exists in only one fabric, or the
+    // style is listed on exactly one of its rows). Anything else is a guess and
+    // goes on the Fabric-in-Stock "which fabric?" list for Koku to confirm.
+    const autoPick = (sid: string | null, tl: string): { key: string; sure: boolean } => {
       const all = [...merged.values()];
       const both = all.filter((c) => !!sid && c.styleIds.has(sid) && nameInTitle(c.name, tl));
       const nameOnly = all.filter((c) => nameInTitle(c.name, tl));
       const styleOnly = all.filter((c) => !!sid && c.styleIds.has(sid));
+      if (both.length === 1) return { key: both[0].key, sure: true };
+      if (!both.length && nameOnly.length === 1) return { key: nameOnly[0].key, sure: true };
       const tier = both.length ? both : nameOnly.length ? nameOnly : styleOnly;
-      if (tier.length === 1) return tier[0].key;
+      if (tier.length === 1) return { key: tier[0].key, sure: false };
       const withStock = tier.filter((c) => c.inStock > 0);
-      return withStock.length === 1 ? withStock[0].key : "";
+      return withStock.length === 1 ? { key: withStock[0].key, sure: false } : { key: "", sure: false };
     };
     // Resolve an arbitrary order title → { fabric mergeKey, meters per piece },
     // the same way pricing does: pinned fabric wins, else the sole name/style
     // match. null when ambiguous/unknown (can't attribute the reservation).
-    const resolveTitleFabric = (t: string): { key: string; metersPerPiece: number } | null => {
+    type TitleFabric = { key: string; metersPerPiece: number; sure: boolean; styleName: string; problem: "" | "unknown" | "guessed" | "no-meters" };
+    const resolveTitleFabricFull = (t: string): TitleFabric | null => {
       const tl = t.trim().toLowerCase();
       if (!tl) return null;
       const ovId = tso[tl];
       const st = (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? null;
       const sid = st?.id ?? null;
+      const styleName = st?.n ?? "";
       let key = "";
-      const pinRaw = String(tfo[tl] ?? "").trim().toLowerCase();
-      const pin = pickKeyToKey.get(pinRaw) ?? pickKeyToKey.get(mergeKeyOf(pinRaw)) ?? "";
-      if (pin && merged.has(pin)) key = pin;
-      else key = autoPick(sid, tl);
-      if (!key) return null;
+      let sure = false;
+      const pin = fabricOfPin(tfo[tl] ?? "");
+      if (pin && merged.has(pin)) { key = pin; sure = true; }
+      else ({ key, sure } = autoPick(sid, tl));
+      if (!key) return { key: "", metersPerPiece: 0, sure: false, styleName, problem: "unknown" };
       const fab = merged.get(key)!;
       const mpp = (sid && fab.styleMetersMap[sid] > 0) ? fab.styleMetersMap[sid] : (sid ? (styleAvg.get(sid) ?? 0) : 0);
-      if (!(mpp > 0)) return null;
-      return { key, metersPerPiece: mpp };
+      if (!(mpp > 0)) return { key, metersPerPiece: 0, sure, styleName, problem: "no-meters" };
+      return { key, metersPerPiece: mpp, sure, styleName, problem: sure ? "" : "guessed" };
+    };
+    const resolveTitleFabric = (t: string): { key: string; metersPerPiece: number } | null => {
+      const r = resolveTitleFabricFull(t);
+      return r && r.key && r.metersPerPiece > 0 ? { key: r.key, metersPerPiece: r.metersPerPiece } : null;
     };
     // Reserved meters per fabric = Σ over open on_order products of qty×meters.
     // Also keep the item list per fabric for the pending-items view.
     const itemsByKey = new Map<string, Array<{ title: string; qty: number; meters: number }>>();
+    // On-order products whose fabric the portal doesn't KNOW (no match, a guess,
+    // or no meters for the style) — listed on Fabric in Stock for Koku to answer.
+    const unresolved = new Map<string, { title: string; qty: number; styleName: string; problem: string; guessKey: string }>();
     for (const o of openOrders) {
+      const full = resolveTitleFabricFull(o.productTitle ?? "");
+      const qty = (Number(o.totalQty) || 0) > 0 ? Number(o.totalQty) : (o.lines ?? []).reduce((s, l) => s + (Number(l.qtyOrdered) || 0), 0);
+      if (full && full.problem && qty > 0) {
+        const tk = (o.productTitle ?? "").trim().toLowerCase();
+        const ex = unresolved.get(tk);
+        if (ex) ex.qty += qty;
+        else unresolved.set(tk, { title: (o.productTitle ?? "").trim(), qty, styleName: full.styleName, problem: full.problem, guessKey: full.key });
+      }
       const r = resolveTitleFabric(o.productTitle ?? "");
       if (!r) continue;
-      const qty = (Number(o.totalQty) || 0) > 0 ? Number(o.totalQty) : (o.lines ?? []).reduce((s, l) => s + (Number(l.qtyOrdered) || 0), 0);
       if (qty <= 0) continue;
       const fab = merged.get(r.key);
       if (fab) fab.reserved += qty * r.metersPerPiece;
@@ -325,7 +359,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         const list = [...merged2.values()].sort((a, b) => b.meters - a.meters);
         byKey[key] = { name: fab.name, fabricType: fab.fabricType, inStock: Math.round(fab.inStock), reserved: Math.round(fab.reserved), available: Math.round(fab.inStock - fab.reserved), items: list };
       }
-      return Response.json({ ok: true, byKey });
+      // Every fabric row, with the key a fabric pick is saved under, so the page
+      // can offer them as answers. Candidates = rows whose print is in the title.
+      const fabrics = [...merged.values()].map((c) => ({ key: c.key, pickKey: typedToPick.get(c.key) ?? "", name: c.name, fabricType: c.fabricType, inStock: Math.round(c.inStock) }))
+        .filter((f) => f.pickKey)
+        .sort((a, b) => a.name.localeCompare(b.name) || a.fabricType.localeCompare(b.fabricType));
+      const unknowns = [...unresolved.values()].map((u) => {
+        const tl = u.title.toLowerCase();
+        const candidates = fabrics.filter((f) => nameInTitle(f.name, tl)).map((f) => f.key);
+        return { ...u, candidates };
+      }).sort((a, b) => a.title.localeCompare(b.title));
+      return Response.json({ ok: true, byKey, unknowns, fabrics });
     }
 
     const nameMatched = new Set<string>();
@@ -336,7 +380,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
     // Available to commit = physical in stock − reserved (fabric already spoken
     // for by on-order products). Rounded to whole meters.
-    const shape = (c: Merged) => ({ key: c.key, name: c.name, fabricType: c.fabricType, inStock: c.inStock, onOrder: c.onOrder, reserved: Math.round(c.reserved), available: Math.round(c.inStock - c.reserved) });
+    const shape = (c: Merged) => ({ key: pickKeyOf(c.key), name: c.name, fabricType: c.fabricType, inStock: c.inStock, onOrder: c.onOrder, reserved: Math.round(c.reserved), available: Math.round(c.inStock - c.reserved) });
     const candidates = [...merged.values()]
       .map((c) => ({ ...shape(c), linked: !!(styleId && c.styleIds.has(styleId)) || nameMatched.has(c.name.trim().toLowerCase()) }))
       .filter((c) => c.linked)
@@ -351,10 +395,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       .map(shape)
       .sort((a, b) => a.name.localeCompare(b.name) || a.fabricType.localeCompare(b.fabricType));
 
-    const pinnedKey = (tfo[titleLower] ?? "").replace(/::\d+$/, "");
+    const pinnedKey = fabricOfPin(tfo[titleLower] ?? "");
     let chosenKey = "";
     if (pinnedKey && merged.has(pinnedKey)) chosenKey = pinnedKey;
-    else chosenKey = autoPick(styleId, titleLower);
+    else chosenKey = autoPick(styleId, titleLower).key;
 
     // Expose the same consumption used by the reservation calculation.
     // A selected fabric is not proof that every component fabric is recorded.
@@ -363,7 +407,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const averageMeters = styleId ? styleAvg.get(styleId) : undefined;
     const metersPerPiece = explicitMeters && explicitMeters > 0 ? explicitMeters : averageMeters ?? null;
     const availableExact = selected ? Math.max(0, selected.inStock - selected.reserved) : null;
-    return Response.json({ ok: true, candidates, all, chosenKey, pinned: Boolean(pinnedKey && merged.has(pinnedKey)),
+    return Response.json({ ok: true, candidates, all, chosenKey: chosenKey ? pickKeyOf(chosenKey) : "", pinned: Boolean(pinnedKey && merged.has(pinnedKey)),
       consumption: { styleId, styleName: style?.n ?? null, fabricKey: chosenKey || null,
         metersPerPiece: selected ? metersPerPiece : null,
         source: selected && metersPerPiece ? (explicitMeters ? "fabric_style" : "style_average") : null,
