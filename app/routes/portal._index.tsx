@@ -19568,7 +19568,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
           </div>
         </div>
         <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>{todo
-          ? "Type a to-do and press Enter · @name to give it to someone · 🔗 link a collection · drag ⋮⋮ to put the most important at the top"
+          ? `Type a to-do and press Enter · pick a ${(todo.linkNoun ?? "collection").toLowerCase()}, date or person on the right · drag ⋮⋮ to put the most important at the top`
           : "Type a note and press Enter · @name to assign · ▾ to reply · tick the circle when it's done"}</div>
         {offerChain && (
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, padding: "10px 12px", margin: "0 0 10px", background: "#f0fdfa", border: "1px dashed #5eb5aa", borderRadius: 10 }}>
