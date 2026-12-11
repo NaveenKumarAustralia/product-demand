@@ -1443,9 +1443,6 @@ function ensureFactoryPlanScheduler() {
   setInterval(tick, 15 * 60 * 1000);
 }
 
-// Start the morning jobs as soon as the server boots (not only on first page view).
-if (typeof window === "undefined") { try { ensureFactoryPlanScheduler(); } catch { /* ignore */ } }
-
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   ensureFactoryPlanScheduler();
   const url = new URL(request.url);
