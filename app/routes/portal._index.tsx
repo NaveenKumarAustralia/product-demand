@@ -1117,7 +1117,7 @@ const SEA_SHIPMENTS: Record<string, string[]> = {
   aus_sea_jan: ["2027-01-25"],
 };
 const SEA_LATER = ["2027-03-15", "2027-08-05"];
-const ETD_SCHEDULE_VERSION = "2026-12-11i";
+const ETD_SCHEDULE_VERSION = "2026-12-12a";
 const USA_AIR = "2027-01-20";
 const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
 // Rough days of work left from each stage to Ready.
@@ -1169,18 +1169,29 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
   });
   let updated = 0, skippedManual = 0;
   const next: Record<string, string> = {};
+  // A date counts as hand-set only if a PERSON set the ETD (activity log); dates
+  // copied by a split, or a sea order carrying a non-sea date, are fixed.
+  const etdPeople = await prisma.activityLog.findMany({
+    where: { entity: "Restock Order", field: "ETD", NOT: { userName: { in: ["ChatGPT", "Claude", "AI", "System", "Factory Operations", "Unknown"] } } },
+    select: { entityId: true }, take: 20000,
+  }).catch(() => [] as Array<{ entityId: string | null }>);
+  const etdByPerson = new Set(etdPeople.map((r) => String(r.entityId ?? "")));
+  const seaDates = new Set<string>([...Object.values(SEA_SHIPMENTS).flat(), ...SEA_LATER]);
+  const airDates = new Set<string>(airSlotsBetween(new Date(Date.UTC(2026, 11, 1)), 60).map(ymd));
   for (const o of orders) {
     if ((o.supplier ?? "").trim().toUpperCase() === "JJ") continue;
     if (ETD_SKIP_STATUSES.has(o.supplierStatus ?? "")) continue;
     const cur = o.departureDate ? ymd(o.departureDate) : null;
     const mine = auto[String(o.id)];
-    if (cur && cur !== mine) { skippedManual++; continue; } // a person typed this ETD
+    const isSea = /sea/.test(o.destination ?? "");
+    const wrongKind = cur ? (isSea ? !seaDates.has(cur) : seaDates.has(cur) && !airDates.has(cur)) : false;
+    if (cur && cur !== mine && etdByPerson.has(String(o.id)) && !wrongKind) { skippedManual++; continue; } // a person typed this ETD
     const days = o.productId ? (daysById.get(String(o.productId).replace(/\D/g, "")) ?? null) : null;
     let etd = autoEtdFor({ supplierStatus: o.supplierStatus ?? "", destination: o.destination }, days);
     // Koku 11 Dec 2026: only put the shipment date on 45 days before it leaves;
     // further out it stays blank and gets its date later.
     if (etd && new Date(`${etd}T00:00:00Z`).getTime() - Date.now() > 45 * 86400000) etd = null;
-    if (!etd) { if (cur && cur === mine) await prisma.supplierOrder.update({ where: { id: o.id }, data: { departureDate: null } }).catch(() => {}); continue; }
+    if (!etd) { if (cur && (cur === mine || !etdByPerson.has(String(o.id)))) await prisma.supplierOrder.update({ where: { id: o.id }, data: { departureDate: null } }).catch(() => {}); continue; }
     next[String(o.id)] = etd;
     if (cur !== etd) {
       await prisma.supplierOrder.update({ where: { id: o.id }, data: { departureDate: new Date(`${etd}T00:00:00Z`) } }).catch(() => {});
@@ -4675,7 +4686,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           priority: order.priority,
           productImageUrl: order.productImageUrl,
           eta: order.eta,
-          departureDate: order.departureDate,
+          // A split going to a different destination must not carry the old
+          // shipment date (e.g. an air date on a sea part) — Koku 12 Dec 2026.
+          departureDate: destination && destination !== order.destination ? null : order.departureDate,
           destination: destination || order.destination,
           // Reuse the source createdAt so the split sits next to the original.
           createdAt: order.createdAt,
