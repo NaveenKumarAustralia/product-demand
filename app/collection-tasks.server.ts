@@ -21,6 +21,9 @@ export type CollectionTask = {
   text: string;
   assigneeId: string | null;
   assigneeName: string | null;
+  // Everyone the to-do is for (the first is mirrored in assigneeId/Name for
+  // older code). Missing on older tasks → just assigneeId/Name.
+  assignees?: Array<{ id: string; name: string }>;
   due: string | null; // YYYY-MM-DD
   done: boolean;
   doneAt: string | null;
@@ -56,6 +59,7 @@ export function normalizeCollectionTasks(value: unknown): CollectionTask[] {
       text,
       assigneeId: t.assigneeId ? String(t.assigneeId) : null,
       assigneeName: t.assigneeName ? String(t.assigneeName) : null,
+      ...(Array.isArray(t.assignees) ? { assignees: (t.assignees as unknown[]).map((a) => a as { id?: unknown; name?: unknown }).filter((a) => typeof a?.id === "string" && typeof a?.name === "string").map((a) => ({ id: String(a.id), name: String(a.name) })) } : {}),
       due,
       done: t.done === true,
       doneAt: t.doneAt ? String(t.doneAt) : null,
@@ -93,4 +97,10 @@ export function openTaskCountsByScope(tasks: CollectionTask[]): Record<string, n
     m[k] = (m[k] ?? 0) + 1;
   }
   return m;
+}
+
+// Everyone a task is for (new multi-person list, or the single older assignee).
+export function taskAssignees(t: CollectionTask): Array<{ id: string; name: string }> {
+  if (t.assignees && t.assignees.length) return t.assignees;
+  return t.assigneeId ? [{ id: t.assigneeId, name: t.assigneeName ?? "" }] : [];
 }

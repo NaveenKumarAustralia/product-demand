@@ -11,8 +11,7 @@ import { syncOrderNoteMessages, syncEntityNoteMessages, syncSampleIterationMessa
 import {
   readAllCollectionTasks, writeAllCollectionTasks, openTaskCountsByScope,
   COLLECTION_HUB_NOTE_FIELD, GROUP_NOTE_ENTITY, SHEET_NOTE_ENTITY,
-  type CollectionTask, type CollectionScopeType,
-} from "../collection-tasks.server";
+  type CollectionTask, type CollectionScopeType, taskAssignees } from "../collection-tasks.server";
 import { randomUUID } from "node:crypto";
 import { VisionBoardV2Panel } from "../portal-vision-board";
 import { PreordersDashboard } from "../portal-preorders";
@@ -2365,7 +2364,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const todoOpenCount = allTasksForMe.filter((t) => t.scopeType === "group" && t.scopeId === "__todo" && !t.done).length;
   const myOpenTasks = currentUser
     ? allTasksForMe
-        .filter((t) => t.assigneeId === currentUser.id && !t.done)
+        .filter((t) => !t.done && taskAssignees(t).some((a) => a.id === currentUser.id))
         .map((t) => ({ id: t.id, text: t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
     : [];
   // Important coms: the message just before each tagged comment in its
@@ -4783,7 +4782,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const text = String(form.get("text") ?? "").trim();
       if (!text || !scopeId) return jsonResponse({ ok: false });
       const assigneeId = String(form.get("assigneeId") ?? "").trim() || null;
-      const assignee = assigneeId ? users.find((u) => u.id === assigneeId) : null;
+      // Several people: "assigneeIds" (comma-separated); else the single assigneeId.
+      const idsRaw = String(form.get("assigneeIds") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+      const people = (idsRaw.length ? idsRaw : assigneeId ? [assigneeId] : [])
+        .map((id) => users.find((u) => u.id === id)).filter((u): u is NonNullable<typeof u> => Boolean(u));
+      const assignee = people[0] ?? null;
       const dueRaw = String(form.get("due") ?? "").trim();
       const due = /^\d{4}-\d{2}-\d{2}$/.test(dueRaw) ? dueRaw : null;
       const imageKey = String(form.get("imageKey") ?? "").trim() || null;
@@ -4791,10 +4794,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         id: `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
         scopeType, scopeId, scopeName, text,
         assigneeId: assignee?.id ?? null, assigneeName: assignee?.name ?? null,
+        ...(people.length ? { assignees: people.map((u) => ({ id: u.id, name: u.name })) } : {}),
         due, done: false, doneAt: null, imageKey, createdBy: currentUser.name, createdAt: new Date().toISOString(),
       };
       await writeAllCollectionTasks([...tasks, task]);
-      if (assignee) await bellForAssignee(assignee.id, assignee.name, text);
+      for (const u of people) await bellForAssignee(u.id, u.name, text);
       return jsonResponse({ ok: true, task });
     }
 
@@ -4819,16 +4823,21 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (form.has("text")) { const v = String(form.get("text") ?? "").trim(); if (v) next.text = v; }
     if (form.has("due")) { const v = String(form.get("due") ?? "").trim(); next.due = /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null; }
     if (form.has("imageKey")) { const v = String(form.get("imageKey") ?? "").trim(); next.imageKey = v || null; }
-    let newlyAssigned: { id: string; name: string } | null = null;
-    if (form.has("assigneeId")) {
-      const aId = String(form.get("assigneeId") ?? "").trim() || null;
-      const a = aId ? users.find((u) => u.id === aId) : null;
-      next.assigneeId = a?.id ?? null; next.assigneeName = a?.name ?? null;
-      if (a && a.id !== prev.assigneeId) newlyAssigned = { id: a.id, name: a.name };
+    const newlyAssigned: Array<{ id: string; name: string }> = [];
+    const before = new Set(taskAssignees(prev).map((a) => a.id));
+    if (form.has("assigneeIds") || form.has("assigneeId")) {
+      // assigneeIds = the full list of people (comma-separated); assigneeId = one person (older callers).
+      const ids = form.has("assigneeIds")
+        ? String(form.get("assigneeIds") ?? "").split(",").map((x) => x.trim()).filter(Boolean)
+        : [String(form.get("assigneeId") ?? "").trim()].filter(Boolean);
+      const people = ids.map((id) => users.find((u) => u.id === id)).filter((u): u is NonNullable<typeof u> => Boolean(u)).map((u) => ({ id: u.id, name: u.name }));
+      next.assignees = people;
+      next.assigneeId = people[0]?.id ?? null; next.assigneeName = people[0]?.name ?? null;
+      for (const p of people) if (!before.has(p.id)) newlyAssigned.push(p);
     }
     tasks[idx] = next;
     await writeAllCollectionTasks(tasks);
-    if (newlyAssigned) await bellForAssignee(newlyAssigned.id, newlyAssigned.name, next.text);
+    for (const p of newlyAssigned) await bellForAssignee(p.id, p.name, next.text);
     return jsonResponse({ ok: true, task: next });
   }
 
@@ -18795,7 +18804,11 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
   const firstCounts = new Map<string, number>();
   for (const u of active) { const f = u.name.split(/\s+/)[0].toLowerCase(); firstCounts.set(f, (firstCounts.get(f) ?? 0) + 1); }
   const tagFor = (u: { name: string }) => { const f = u.name.split(/\s+/)[0]; return (firstCounts.get(f.toLowerCase()) ?? 0) > 1 ? u.name.replace(/\s+/g, "") : f; };
-  const matches = query === null ? [] : active.filter((u) => u.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(query)) || u.name.toLowerCase().replace(/\s+/g, "").startsWith(query)).slice(0, 8);
+  // The usual people come first; with just "@" typed, only they are listed.
+  const matches = query === null ? [] : active
+    .filter((u) => query === "" ? isCorePerson(u) : (u.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(query)) || u.name.toLowerCase().replace(/\s+/g, "").startsWith(query)))
+    .sort((a, b) => Number(isCorePerson(b)) - Number(isCorePerson(a)))
+    .slice(0, 8);
   const insert = (u: { name: string }) => {
     const start = caret - (m ? m[2].length + 1 : 0);
     const next = `${value.slice(0, start)}@${tagFor(u)} ${value.slice(caret)}`;
@@ -18836,7 +18849,13 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
 // Enter; tick it off; each line can have a date and someone assigned (type
 // "@Jani" in the line, or use the chips). Same tasks as the Tasks · Notes hub,
 // so assigning still pings the person's bell.
-type ChecklistTask = { id: string; text: string; done: boolean; due: string | null; assigneeId: string | null; assigneeName: string | null };
+type ChecklistTask = { id: string; text: string; done: boolean; due: string | null; assigneeId: string | null; assigneeName: string | null; assignees?: Array<{ id: string; name: string }>; createdBy?: string | null };
+// Everyone a to-do is for (several people, or the single older assignee).
+const peopleOf = (t: ChecklistTask): Array<{ id: string; name: string }> =>
+  t.assignees && t.assignees.length ? t.assignees : t.assigneeId ? [{ id: t.assigneeId, name: t.assigneeName ?? "" }] : [];
+// The usual people for to-dos; everyone else is under "+ Anyone else".
+const TODO_CORE_PEOPLE = ["jani", "koku", "kat", "girish", "manoj", "bablu"];
+const isCorePerson = (u: { name: string }) => TODO_CORE_PEOPLE.includes(u.name.trim().split(/\s+/)[0].toLowerCase());
 function useCollectionChecklist(scopeId: string | null) {
   const dataFetcher = useFetcher<{ tasks?: ChecklistTask[]; taskComments?: Record<string, Array<{ id: number; body: string; fromName: string | null; createdAt: string }>> }>();
   const postFetcher = useFetcher<{ ok?: boolean }>();
@@ -18904,18 +18923,24 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
   const active = users.filter((u) => (u as { active?: boolean }).active !== false);
   const scope = { scopeType: "group", scopeId: groupId, scopeName: groupName };
   // "@Jani" anywhere in the line assigns Jani (matched on first name or username).
-  const parseAssignee = (text: string): { text: string; assigneeId: string } => {
-    const m = text.match(/(^|\s)@([A-Za-z][\w.-]*)/);
-    if (!m) return { text, assigneeId: "" };
-    const want = m[2].toLowerCase();
-    const u = active.find((x) => x.name.split(/\s+/)[0].toLowerCase() === want || x.username?.toLowerCase() === want || x.name.toLowerCase().replace(/\s+/g, "") === want);
-    if (!u) return { text, assigneeId: "" };
-    return { text: text.replace(m[0], m[1]).replace(/\s{2,}/g, " ").trim(), assigneeId: u.id };
+  // Every "@Name" in the line assigns that person (several allowed).
+  const parseAssignee = (text: string): { text: string; ids: string[] } => {
+    const ids: string[] = [];
+    let out = text;
+    for (const m of text.matchAll(/(^|\s)@([A-Za-z][\w.-]*)/g)) {
+      const want = m[2].toLowerCase();
+      const u = active.find((x) => x.name.split(/\s+/)[0].toLowerCase() === want || x.username?.toLowerCase() === want || x.name.toLowerCase().replace(/\s+/g, "") === want);
+      if (!u) continue;
+      if (!ids.includes(u.id)) ids.push(u.id);
+      out = out.replace(m[0], m[1]);
+    }
+    return { text: out.replace(/\s{2,}/g, " ").trim(), ids };
   };
+  const [showEveryone, setShowEveryone] = useState(false);
   const add = () => {
     const raw = draft.trim(); if (!raw) return;
-    const { text, assigneeId } = parseAssignee(raw);
-    post({ ...scope, intent: "collection_task_add", text: text || raw, assigneeId, due: "" });
+    const { text, ids } = parseAssignee(raw);
+    post({ ...scope, intent: "collection_task_add", text: text || raw, assigneeIds: ids.join(","), due: "" });
     setDraft("");
   };
   const update = (id: string, fields: Record<string, string>) => post({ ...scope, intent: "collection_task_update", taskId: id, ...fields });
@@ -18924,8 +18949,9 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
   const saveEdit = (t: ChecklistTask) => {
     const raw = editText.trim(); setEditing(null);
     if (!raw) { remove(t.id); return; }
-    const { text, assigneeId } = parseAssignee(raw);
-    if (text !== t.text || assigneeId) update(t.id, { text: text || raw, ...(assigneeId ? { assigneeId } : {}) });
+    const { text, ids } = parseAssignee(raw);
+    const merged = [...new Set([...peopleOf(t).map((p) => p.id), ...ids])];
+    if (text !== t.text || ids.length) update(t.id, { text: text || raw, ...(ids.length ? { assigneeIds: merged.join(",") } : {}) });
   };
   const list = tasks ?? [];
   let open = list.filter((t) => !t.done);
@@ -18936,7 +18962,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
     open = [...open].sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9));
     if (justMine) {
       const me = (todo.currentUserName ?? "").trim().toLowerCase();
-      open = open.filter((t) => t.assigneeId === todo.currentUserId || (!t.assigneeId && (t as { createdBy?: string | null }).createdBy?.trim().toLowerCase() === me));
+      open = open.filter((t) => peopleOf(t).some((p) => p.id === todo.currentUserId) || (!peopleOf(t).length && (t.createdBy ?? "").trim().toLowerCase() === me));
     }
   }
   const dropOn = (targetId: string) => {
@@ -18997,7 +19023,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
               const overdue = Boolean(t.due && t.due < todayIso);
               return <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} title={overdue ? "Overdue" : undefined} style={{ ...lineChip, background: overdue ? "#fee2e2" : t.due ? "#fdf0db" : "transparent", color: overdue ? "#b91c1c" : t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}{overdue ? " · overdue" : ""}</button>;
             })()}
-            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: t.assigneeName ? "#e0f2fe" : "transparent", color: t.assigneeName ? "#075985" : "#a8a29e" }}>@ {t.assigneeName ?? "Assign"}</button>
+            <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: peopleOf(t).length ? "#e0f2fe" : "transparent", color: peopleOf(t).length ? "#075985" : "#a8a29e" }}>@ {peopleOf(t).length ? peopleOf(t).map((p) => p.name.split(/\s+/)[0]).join(", ") : "Assign"}</button>
             <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...lineChip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
           </div>
         )}
@@ -19044,10 +19070,29 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
         })()}
         {menu?.id === t.id && menu.kind === "person" && (
           <div style={{ marginTop: 6, display: "flex", gap: 5, flexWrap: "wrap", justifyContent: "flex-end" }}>
-            {active.map((u) => (
-              <button key={u.id} type="button" onClick={() => { update(t.id, { assigneeId: u.id }); setMenu(null); }} style={{ ...chip, background: t.assigneeId === u.id ? "#0369a1" : "#f0f9ff", color: t.assigneeId === u.id ? "#fff" : "#075985" }}>{u.name}</button>
-            ))}
-            {t.assigneeId && <button type="button" onClick={() => { update(t.id, { assigneeId: "" }); setMenu(null); }} style={{ ...chip, background: "#f5f5f4", color: "#57534e" }}>Unassign</button>}
+            {/* Tap names to add/remove — a to-do can be for several people. */}
+            {(() => {
+              const chosen = new Set(peopleOf(t).map((p) => p.id));
+              const flip = (id: string) => {
+                const next = new Set(chosen);
+                if (next.has(id)) next.delete(id); else next.add(id);
+                update(t.id, { assigneeIds: [...next].join(",") });
+              };
+              const list = active.filter((u) => isCorePerson(u) || chosen.has(u.id) || showEveryone)
+                .sort((a, b) => Number(isCorePerson(b)) - Number(isCorePerson(a)) || a.name.localeCompare(b.name));
+              return (
+                <>
+                  {list.map((u) => (
+                    <button key={u.id} type="button" onClick={() => flip(u.id)} style={{ ...chip, padding: "3px 10px", fontSize: 13, background: chosen.has(u.id) ? "#0369a1" : "#f0f9ff", color: chosen.has(u.id) ? "#fff" : "#075985" }}>{chosen.has(u.id) ? "✓ " : ""}{u.name}</button>
+                  ))}
+                  {!showEveryone && active.some((u) => !isCorePerson(u) && !chosen.has(u.id)) && (
+                    <button type="button" onClick={() => setShowEveryone(true)} style={{ ...chip, padding: "3px 10px", fontSize: 13, background: "#f5f5f4", color: "#57534e" }}>+ Anyone else</button>
+                  )}
+                  {chosen.size > 0 && <button type="button" onClick={() => update(t.id, { assigneeIds: "" })} style={{ ...chip, padding: "3px 10px", fontSize: 13, background: "#f5f5f4", color: "#57534e" }}>Clear</button>}
+                  <button type="button" onClick={() => { setMenu(null); setShowEveryone(false); }} style={{ ...chip, padding: "3px 12px", fontSize: 13, background: "#e0a82e", color: "#fff", fontWeight: 700 }}>Done</button>
+                </>
+              );
+            })()}
           </div>
         )}
       </div>
