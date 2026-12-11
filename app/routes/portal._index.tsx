@@ -1117,7 +1117,7 @@ const SEA_SHIPMENTS: Record<string, string[]> = {
   aus_sea_jan: ["2027-01-25"],
 };
 const SEA_LATER = ["2027-03-15", "2027-08-05"];
-const ETD_SCHEDULE_VERSION = "2026-12-11f";
+const ETD_SCHEDULE_VERSION = "2026-12-11g";
 const USA_AIR = "2027-01-20";
 const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
 // Rough days of work left from each stage to Ready.
@@ -1176,7 +1176,10 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
     const mine = auto[String(o.id)];
     if (cur && cur !== mine) { skippedManual++; continue; } // a person typed this ETD
     const days = o.productId ? (daysById.get(String(o.productId).replace(/\D/g, "")) ?? null) : null;
-    const etd = autoEtdFor({ supplierStatus: o.supplierStatus ?? "", destination: o.destination }, days);
+    let etd = autoEtdFor({ supplierStatus: o.supplierStatus ?? "", destination: o.destination }, days);
+    // Koku 11 Dec 2026: only put the shipment date on 30 days before it leaves;
+    // further out it stays blank and gets its date later.
+    if (etd && new Date(`${etd}T00:00:00Z`).getTime() - Date.now() > 30 * 86400000) etd = null;
     if (!etd) { if (cur && cur === mine) await prisma.supplierOrder.update({ where: { id: o.id }, data: { departureDate: null } }).catch(() => {}); continue; }
     next[String(o.id)] = etd;
     if (cur !== etd) {
