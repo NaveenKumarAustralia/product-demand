@@ -39979,7 +39979,7 @@ function RestockOptionChipDropdown({
     const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const fromIso = from.toISOString().slice(0, 10);
     let list = method === "Sea"
-      ? [...(SEA_SHIPMENTS[dest] ?? Object.values(SEA_SHIPMENTS).flat()), ...SEA_LATER].filter((d) => d >= fromIso)
+      ? (SEA_SHIPMENTS[dest] ?? []).filter((d) => d >= fromIso) // each sea chip shows only its own sailing (no 15 Mar / 5 Aug repeats) — Koku 12 Dec
       : airSlotsBetween(from, 4).map((d) => d.toISOString().slice(0, 10));
     if (/us/i.test(dest) && !/aus/i.test(dest) && USA_AIR >= fromIso) list = [USA_AIR, ...list];
     return Array.from(new Set(list)).sort().slice(0, 5);
