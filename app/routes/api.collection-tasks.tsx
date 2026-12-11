@@ -2,7 +2,7 @@ import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 import {
-  readAllCollectionTasks, tasksForScope,
+  readAllCollectionTasks, tasksForScope, readTodoChains,
   COLLECTION_HUB_NOTE_FIELD, GROUP_NOTE_ENTITY, SHEET_NOTE_ENTITY,
   type CollectionScopeType,
 } from "../collection-tasks.server";
@@ -92,5 +92,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   }
 
-  return Response.json({ tasks, comments, taskComments });
+  // Saved hand-off chains (shared by every to-do list).
+  const chains = await readTodoChains().catch(() => []);
+  return Response.json({ tasks, comments, taskComments, chains });
 };
