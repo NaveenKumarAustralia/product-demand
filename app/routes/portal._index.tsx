@@ -1117,12 +1117,13 @@ const SEA_SHIPMENTS: Record<string, string[]> = {
   aus_sea_jan: ["2027-01-25"],
 };
 const SEA_LATER = ["2027-03-15", "2027-08-05"];
-const ETD_SCHEDULE_VERSION = "2026-12-11d";
+const ETD_SCHEDULE_VERSION = "2026-12-11e";
 const USA_AIR = "2027-01-20";
 const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
 // Rough days of work left from each stage to Ready.
 const ETD_DAYS_LEFT: Record<string, number> = {
-  on_production: 25, cutting_done: 25, on_stitching: 20, stitching_done: 15, on_finishing: 12, finishing_done: 10,
+  // Koku 11 Dec 2026: from cutting 30 days, from reaching stitching 15 days.
+  on_production: 30, cutting_done: 30, on_stitching: 15, stitching_done: 13, on_finishing: 12, finishing_done: 10,
   on_checking: 8, checking_done: 7, on_ironing: 6, ironing_done: 5, on_labelling: 4, labelling_done: 3, on_packing: 2, ready: 0,
 };
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
