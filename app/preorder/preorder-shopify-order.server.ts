@@ -11,7 +11,8 @@ import {
   preorderText,
   type ShopifyOrderPayload,
 } from "./preorder-shopify-order-normalize";
-import { getOfflineToken, addOrderTags, holdAllReservedPreorderLines } from "./preorder-fulfillment.server";
+import { getOfflineToken, addOrderTags, holdAllReservedPreorderLines, holdOrderOpenFulfillmentOrders } from "./preorder-fulfillment.server";
+import { marketFromDestination } from "./preorder-rules.server";
 import { captureNoPlanLinesForOrder, type PreorderPlacedItem } from "./preorder-missed-capture.server";
 import { reconcilePreorderInventoryPolicyForVariants } from "./preorder-inventory-policy.server";
 import { sendPreorderPlacedEvent } from "./preorder-klaviyo.server";
@@ -228,6 +229,12 @@ export async function processShopifyOrderCreated(shop: string, payload: unknown)
           `Shopify preorder line ${line.shopifyLineItemId} is missing its production batch reference. The order has not been allocated automatically.`,
         );
       }
+      // The pool is the BATCH's market (where its stock lands), not the
+      // customer's country: a US customer pre-ordering from an AU batch is still
+      // an AU-batch booking (ships from AU). Using the customer's country made
+      // those bookings fail and left the order un-held.
+      const batchDest = (await prisma.supplierOrder.findUnique({ where: { id: line.preferredSupplierOrderId }, select: { destination: true } }).catch(() => null))?.destination ?? null;
+      const batchMarket = marketFromDestination(batchDest) ?? normalized.market;
       const rows = await reservePreorderLine({
         shop,
         shopifyOrderId: normalized.shopifyOrderId,
@@ -237,7 +244,7 @@ export async function processShopifyOrderCreated(shop: string, payload: unknown)
         variantId: line.variantId,
         variantTitle: line.variantTitle,
         sku: line.sku,
-        market: normalized.market,
+        market: batchMarket,
         quantity: line.quantity,
         customerEmail: normalized.customerEmail,
         preferredSupplierOrderId: line.preferredSupplierOrderId,
@@ -267,6 +274,10 @@ export async function processShopifyOrderCreated(shop: string, payload: unknown)
       console.warn("[preorder] unified hold failed:", error instanceof Error ? error.message : error);
     }
 
+    // If a piece is actually on the shelf for this customer (stock came back
+    // while the page still showed Pre-order), release it now instead of waiting.
+    requestShelfSync(normalized.lines.map((line) => line.variantId), "new button pre-order");
+
     // Keep each variant's inventory policy in step with remaining capacity, so a
     // batch that just filled up blocks express/Shop Pay/PayPal checkouts too —
     // they can no longer oversell past the batch and create un-holdable ghosts.
@@ -278,6 +289,18 @@ export async function processShopifyOrderCreated(shop: string, payload: unknown)
     return { preorder: true, reservations, market: normalized.market };
   } catch (error) {
     await releasePreorderOrder(shop, normalized.shopifyOrderId).catch(() => undefined);
+    // The customer bought with the Pre-order button, so there is no piece for
+    // them yet. Never let it reach the picking app as a normal order: hold the
+    // pre-order lines and tag it for staff (more pieces on the batch, or refund).
+    try {
+      const token = await getOfflineToken(shop);
+      if (token) {
+        await holdOrderOpenFulfillmentOrders(shop, token, orderIdNumeric, "Pre-order could not be booked to a batch — needs staff check");
+        await addOrderTags(shop, token, orderIdNumeric, ["pre-order", "pre-order-hold", "pre-order-overbooked"]);
+      }
+    } catch (e) {
+      console.warn("[preorder] overbooked hold failed:", e instanceof Error ? e.message : e);
+    }
     await prisma.activityLog.create({
       data: {
         userName: "Shopify webhook",
