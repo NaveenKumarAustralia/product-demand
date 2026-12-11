@@ -9865,11 +9865,16 @@ const DEFAULT_DESTINATION_OPTIONS = [
 // be any colour the user picked, while the row stamp needs to convey
 // urgency / destination). Falls back to the chip's own colours for any
 // custom destination the user adds via the chip editor.
-const DESTINATION_STAMP_PALETTE: Record<string, { rowBg: string; stampColor: string }> = {
-  keep_at_factory: { rowBg: "#fef2f2", stampColor: "#b91c1c" },
-  send_to_au:      { rowBg: "#fefce8", stampColor: "#a16207" },
-  send_to_aus:     { rowBg: "#fefce8", stampColor: "#a16207" },
-  send_to_usa:     { rowBg: "#ecfeff", stampColor: "#0e7490" },
+// Darker stamp ink so it reads on every row colour (Koku, 11 Dec 2026).
+// rowBg null = keep the chip's own row tint.
+const DESTINATION_STAMP_PALETTE: Record<string, { rowBg: string | null; stampColor: string }> = {
+  keep_at_factory: { rowBg: "#fef2f2", stampColor: "#7f1d1d" },
+  send_to_au:      { rowBg: "#fefce8", stampColor: "#7c2d12" },
+  send_to_aus:     { rowBg: "#fefce8", stampColor: "#7c2d12" },
+  send_to_usa:     { rowBg: "#ecfeff", stampColor: "#064e3b" },
+  send_to_us:      { rowBg: null, stampColor: "#064e3b" },
+  send_to_aus_sea: { rowBg: null, stampColor: "#172554" },
+  aus_sea_jan:     { rowBg: null, stampColor: "#172554" },
 };
 // How a destination travels: Sea for the sea-shipment chips, Air otherwise
 // (Send to AU is air; Send to USA is the air shipment to the USA).
@@ -9887,7 +9892,8 @@ function destinationStampStyle(
   if (!value) return null;
   const option = options.find((item) => item.value === value);
   if (!option) return null;
-  const palette = DESTINATION_STAMP_PALETTE[value] ?? { rowBg: option.bg, stampColor: option.color };
+  const pal = DESTINATION_STAMP_PALETTE[value];
+  const palette = { rowBg: pal?.rowBg ?? option.bg, stampColor: pal?.stampColor ?? option.color };
   let label = option.label;
   const method = destinationShipMethod(value);
   const d = departure ? new Date(departure) : null;
@@ -38941,18 +38947,18 @@ function OrderRow({
                 transform: "translateX(-50%)",
                 pointerEvents: "none",
                 color: destinationStamp.stampColor,
-                border: `3px solid ${destinationStamp.stampColor}`,
+                border: `4px solid ${destinationStamp.stampColor}`,
                 borderRadius: 6,
                 padding: "4px 12px",
                 fontSize: 16,
                 fontWeight: 900,
                 letterSpacing: "0.06em",
                 textTransform: "uppercase",
-                opacity: 0.7,
+                opacity: 0.95,
                 fontFamily: "Georgia, 'Times New Roman', serif",
                 whiteSpace: "nowrap",
                 zIndex: 50,
-                textShadow: "0 0 2px #fff",
+                textShadow: "0 0 3px #fff, 0 0 3px #fff, 0 0 4px #fff",
                 background: "transparent",
               }}
             >
@@ -39026,7 +39032,7 @@ function OrderRow({
 
         {/* Destination — keep at factory in India vs send to AU */}
         <Td rowIndex={rowIndex} colIndex={destinationCol} center historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Destination" historyEntityName={order.productTitle}>
-          <DestinationCell orderId={order.id} value={destinationLocal} restockSettings={restockSettings} onChange={setDestinationLocal} />
+          <DestinationCell orderId={order.id} value={destinationLocal} restockSettings={restockSettings} onChange={setDestinationLocal} departure={(order as { departureDate?: string | Date | null }).departureDate ?? null} />
         </Td>
 
         {/* Cost in rupees — derived from the matching Product Info style.
@@ -39867,33 +39873,73 @@ function RestockOptionChipDropdown({
   );
 }
 
+// Under the destination chip: the shipment date (ETD) as a pickable list of the
+// coming shipments for that way of shipping, so staff see which shipment it goes
+// in and Koku can move it by hand (a hand-picked date is never auto-changed).
+function ShipDatePick({ orderId, destination, departure }: { orderId: number; destination: string; departure?: string | Date | null }) {
+  const fetcher = useFetcher();
+  const method = destinationShipMethod(destination);
+  const curIso = (() => { const d = departure ? new Date(departure) : null; return d && Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : ""; })();
+  const [val, setVal] = useState(curIso);
+  useEffect(() => { setVal(curIso); }, [curIso]);
+  if (!method) return null;
+  const today = new Date(); const from = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  let opts: string[] = method === "Sea"
+    ? [...(SEA_SHIPMENTS[destination] ?? []), ...SEA_LATER, ...Object.values(SEA_SHIPMENTS).flat()].filter((d) => d >= iso(from))
+    : airSlotsBetween(from, 8).map(iso);
+  if (destination === "send_to_us") opts = [USA_AIR, ...opts];
+  opts = Array.from(new Set(opts)).sort();
+  if (val && !opts.includes(val)) opts = [val, ...opts];
+  const label = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" });
+  return (
+    <select
+      value={val}
+      onChange={(e) => {
+        const v = e.target.value; setVal(v);
+        submitPortalCell(fetcher, { intent: "update_departure", orderId, value: v }, { label: "Undo shipment date", fields: { intent: "update_departure", orderId, value: curIso } });
+      }}
+      title="Which shipment this goes in (date it leaves the factory). Pick to move it; a hand-picked date is kept."
+      style={{ marginTop: 4, fontSize: 11, fontWeight: 800, padding: "2px 6px", borderRadius: 999, border: "1px solid #cbd5e1", background: val ? "#0f172a" : "#fff", color: val ? "#fff" : "#64748b", cursor: "pointer", fontFamily: "inherit" }}
+    >
+      <option value="">{method === "Sea" ? "🚢 Pick sea date" : "✈️ Pick air date"}</option>
+      {opts.map((d) => <option key={d} value={d}>{(method === "Sea" ? "🚢 Sea · " : "✈️ Air · ") + label(d)}</option>)}
+    </select>
+  );
+}
+
 function DestinationCell({
   orderId,
   value,
   restockSettings,
   onChange,
+  departure,
 }: {
   orderId: number;
   value: string;
   restockSettings: RestockSettings;
   onChange?: (next: string) => void;
+  departure?: string | Date | null;
 }) {
   // Always editable. If the row has a live preorder, changing the destination
   // is allowed but the server posts an alert to admins (a preorder product's
   // market moved), handled in the update_destination action.
   return (
-    <RestockOptionChipDropdown
-      orderId={orderId}
-      value={value}
-      options={restockSettings.destinationOptions}
-      optionKind="destinationOptions"
-      restockSettings={restockSettings}
-      updateIntent="update_destination"
-      undoLabel="Undo destination"
-      emptyLabel="— Destination —"
-      onChange={onChange}
-      controlled
-    />
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+      <RestockOptionChipDropdown
+        orderId={orderId}
+        value={value}
+        options={restockSettings.destinationOptions}
+        optionKind="destinationOptions"
+        restockSettings={restockSettings}
+        updateIntent="update_destination"
+        undoLabel="Undo destination"
+        emptyLabel="— Destination —"
+        onChange={onChange}
+        controlled
+      />
+      <ShipDatePick orderId={orderId} destination={value} departure={departure} />
+    </div>
   );
 }
 
@@ -41354,18 +41400,18 @@ function JJOrderRow({
               transform: "translateX(-50%)",
               pointerEvents: "none",
               color: destinationStamp.stampColor,
-              border: `3px solid ${destinationStamp.stampColor}`,
+              border: `4px solid ${destinationStamp.stampColor}`,
               borderRadius: 6,
               padding: "4px 12px",
               fontSize: 16,
               fontWeight: 900,
               letterSpacing: "0.06em",
               textTransform: "uppercase",
-              opacity: 0.7,
+              opacity: 0.95,
               fontFamily: "Georgia, 'Times New Roman', serif",
               whiteSpace: "nowrap",
               zIndex: 50,
-              textShadow: "0 0 2px #fff",
+              textShadow: "0 0 3px #fff, 0 0 3px #fff, 0 0 4px #fff",
               background: "transparent",
             }}
           >
@@ -42784,18 +42830,18 @@ function FactoryOrderTable({
                         transform: "translateX(-50%)",
                         pointerEvents: "none",
                         color: stamp.stampColor,
-                        border: `3px solid ${stamp.stampColor}`,
+                        border: `4px solid ${stamp.stampColor}`,
                         borderRadius: 6,
                         padding: "4px 12px",
                         fontSize: 16,
                         fontWeight: 900,
                         letterSpacing: "0.06em",
                         textTransform: "uppercase",
-                        opacity: 0.7,
+                        opacity: 0.95,
                         fontFamily: "Georgia, 'Times New Roman', serif",
                         whiteSpace: "nowrap",
                         zIndex: 3,
-                        textShadow: "0 0 2px #fff",
+                        textShadow: "0 0 3px #fff, 0 0 3px #fff, 0 0 4px #fff",
                       }}
                     >
                       {stamp.label}
