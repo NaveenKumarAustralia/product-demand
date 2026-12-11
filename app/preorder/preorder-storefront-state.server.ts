@@ -11,6 +11,19 @@ import {
   type StorefrontVariantState,
 } from "./preorder-storefront-state";
 
+// The product page asks this for every size; once in a while the connection to
+// Shopify drops ("TypeError: fetch failed", seen a few times an hour) and the
+// size's Pre-order / Notify box failed to load. One quick retry on a network
+// error (not on an HTTP error) covers those blips.
+async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    await new Promise((r) => setTimeout(r, 250));
+    return fetch(url, init);
+  }
+}
+
 const API_VERSION = "2025-10";
 
 function variantGid(value: string) {
@@ -27,7 +40,7 @@ function variantGid(value: string) {
 export type VariantStorefrontInfo = { productUrl: string | null; imageUrl: string | null };
 async function getVariantStorefrontInfo(shop: string, accessToken: string, variantId: string): Promise<VariantStorefrontInfo> {
   try {
-    const response = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
+    const response = await fetchWithRetry(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": accessToken },
       body: JSON.stringify({
@@ -187,7 +200,7 @@ async function isGiftCardVariant(shop: string, variantId: string): Promise<boole
   if (cached && Date.now() - cached.at < GIFT_CACHE_MS) return cached.value;
   try {
     const accessToken = await getOfflineSession(shop);
-    const response = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
+    const response = await fetchWithRetry(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": accessToken },
       body: JSON.stringify({
