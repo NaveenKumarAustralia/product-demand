@@ -32805,6 +32805,91 @@ function parseFabricNumberCell(value: string | undefined) {
 }
 
 type FabricPendingInfo = { name: string; fabricType: string; inStock: number; reserved: number; available: number; items: Array<{ title: string; qty: number; meters: number }> };
+type FabricUnknown = { title: string; qty: number; styleName: string; problem: "unknown" | "guessed" | "no-meters"; guessKey: string; candidates: string[] };
+type FabricChoice = { key: string; pickKey: string; name: string; fabricType: string; inStock: number };
+
+// On-order products whose fabric the portal can't be sure of. For each one Koku
+// picks the fabric once; that saves a fabric pick (same as the cost-cell
+// picker), which fixes the reservation AND adds the style to that fabric's
+// Products list automatically.
+function FabricUnknownsModal({ unknowns, fabrics, onClose, onSaved }: {
+  unknowns: FabricUnknown[];
+  fabrics: FabricChoice[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const byKey = useMemo(() => new Map(fabrics.map((f) => [f.key, f])), [fabrics]);
+  const [choice, setChoice] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState<string>("");
+  const [done, setDone] = useState<Set<string>>(new Set());
+  const label = (f: FabricChoice) => `${f.name} · ${f.fabricType || "no type"} · ${Math.round(f.inStock)}m`;
+  const problemText = (u: FabricUnknown) => {
+    if (u.problem === "no-meters") return "Fabric found, but no meters per garment for this style — set the meters on that fabric's Products list.";
+    if (u.problem === "guessed") return u.candidates.length > 1 ? "This print is in more than one fabric and the style isn't listed on any of them — the portal guessed." : "The portal guessed this fabric — please confirm.";
+    return u.candidates.length > 1 ? "This print is in more than one fabric — which one?" : "The portal couldn't find this product's fabric.";
+  };
+  const save = async (u: FabricUnknown) => {
+    const key = choice[u.title] ?? u.guessKey ?? "";
+    const f = byKey.get(key);
+    if (!f) return;
+    setSaving(u.title);
+    try {
+      await fetch("/portal", { method: "POST", body: new URLSearchParams({ intent: "set_title_fabric_override", title: u.title, fabricKey: f.pickKey }) });
+      setDone((cur) => new Set(cur).add(u.title));
+      onSaved();
+    } finally { setSaving(""); }
+  };
+  const left = unknowns.filter((u) => !done.has(u.title));
+  return createPortal(
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 4000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, width: 720, maxWidth: "100%", maxHeight: "85vh", overflow: "auto", boxShadow: "0 24px 60px rgba(15,23,42,0.3)", padding: 18 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 12, marginBottom: 10 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 18, fontWeight: 800, color: "#111827" }}>Which fabric is this made in?</div>
+            <div style={{ fontSize: 13, color: "#6b7280", marginTop: 2 }}>On-order products the portal isn't sure about. Pick the fabric once — it's remembered, the fabric is reserved from that row, and the style is added to that fabric's Products list.</div>
+          </div>
+          <button type="button" onClick={onClose} style={s.secondaryButton}>Close</button>
+        </div>
+        {left.length === 0 && <div style={{ padding: "16px 4px", fontSize: 14, color: "#047857", fontWeight: 700 }}>All done ✓</div>}
+        {left.map((u) => {
+          const cands = u.candidates.map((k) => byKey.get(k)).filter(Boolean) as FabricChoice[];
+          const candSet = new Set(cands.map((f) => f.key));
+          const value = choice[u.title] ?? (u.guessKey && byKey.has(u.guessKey) ? u.guessKey : "");
+          return (
+            <div key={u.title} style={{ borderTop: "1px solid #f1f5f9", padding: "12px 2px", display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+              <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 800, color: "#111827" }}>{u.title} <span style={{ fontWeight: 600, color: "#6b7280" }}>· {u.qty} pcs</span></div>
+                <div style={{ fontSize: 12, color: "#b45309", marginTop: 2 }}>{problemText(u)}</div>
+              </div>
+              <select
+                value={value}
+                onChange={(e) => setChoice((cur) => ({ ...cur, [u.title]: e.target.value }))}
+                style={{ flex: "1 1 220px", minWidth: 0, padding: "7px 8px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 13 }}
+              >
+                <option value="">Choose fabric…</option>
+                {cands.length > 0 && (
+                  <optgroup label="Same print">
+                    {cands.map((f) => <option key={f.key} value={f.key}>{label(f)}</option>)}
+                  </optgroup>
+                )}
+                <optgroup label="All fabrics">
+                  {fabrics.filter((f) => !candSet.has(f.key)).map((f) => <option key={f.key} value={f.key}>{label(f)}</option>)}
+                </optgroup>
+              </select>
+              <button
+                type="button"
+                disabled={!value || saving === u.title}
+                onClick={() => save(u)}
+                style={{ fontSize: 13, fontWeight: 800, padding: "7px 14px", borderRadius: 8, border: "1px solid #0d9488", background: !value ? "#f1f5f9" : "#0d9488", color: !value ? "#94a3b8" : "#fff", cursor: !value ? "default" : "pointer" }}
+              >{saving === u.title ? "Saving…" : u.problem === "guessed" && !choice[u.title] ? "Confirm" : "Save"}</button>
+            </div>
+          );
+        })}
+      </div>
+    </div>,
+    document.body,
+  );
+}
 
 function CombinedFabricStockPanel({
   sheets,
@@ -33039,9 +33124,11 @@ function CombinedFabricStockPanel({
   const pinAssignments = useMemo(() => computeFabricPinAssignments(productInfo), [productInfo]);
   // Pending on-order products per fabric (reserved meters + item list), fetched
   // once — powers the "N on order" click-through badge on each row.
-  const pendingFetcher = useFetcher<{ ok?: boolean; byKey?: Record<string, FabricPendingInfo> }>();
+  const pendingFetcher = useFetcher<{ ok?: boolean; byKey?: Record<string, FabricPendingInfo>; unknowns?: FabricUnknown[]; fabrics?: FabricChoice[] }>();
   useEffect(() => { pendingFetcher.load("/api/reorder-fabric?pending=1"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
   const pendingByKey = pendingFetcher.data?.byKey ?? {};
+  const fabricUnknowns = pendingFetcher.data?.unknowns ?? [];
+  const [showUnknowns, setShowUnknowns] = useState(false);
 
   const totalInStock = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.inStock?.value), 0);
   const totalOnOrder = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.onOrder?.value), 0);
@@ -33129,7 +33216,23 @@ function CombinedFabricStockPanel({
               </>
             )}
           </div>
+          {fabricUnknowns.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowUnknowns(true)}
+              title="On-order products whose fabric the portal isn't sure about. Tell it once and it remembers."
+              style={{ ...s.secondaryButton, borderColor: "#f59e0b", background: "#fffbeb", color: "#b45309", fontWeight: 800 }}
+            >❓ Which fabric? {fabricUnknowns.length}</button>
+          )}
         </div>
+        {showUnknowns && (
+          <FabricUnknownsModal
+            unknowns={fabricUnknowns}
+            fabrics={pendingFetcher.data?.fabrics ?? []}
+            onClose={() => setShowUnknowns(false)}
+            onSaved={() => pendingFetcher.load("/api/reorder-fabric?pending=1")}
+          />
+        )}
         <div style={s.fabricToolbarMeta}>
           <span><strong>{filteredRows.length}</strong> rows</span>
           <span><strong>{formatFabricNumber(totalInStock)}</strong> in stock</span>
@@ -33312,8 +33415,7 @@ function CombinedFabricRow({
   const fabricImageUrl = entry.cells.fabricImage?.value ?? "";
   const fabricName = entry.cells.name?.value ?? "";
   // Styles the fabric picks have assigned to THIS row (for the Products popup).
-  const rowFabricKey = `${(entry.primarySheet.name ?? "").trim().toLowerCase()}::${fabricName.trim().toLowerCase()}`;
-  const autoStyles = pinAssignments.get(rowFabricKey) ?? [];
+  const autoStyles = pinAssignments.get(fabricPickKeyForEntry(entry)) ?? [];
   const rowPending = pendingByKey[fabricTypedKey(entry.primarySheet.name ?? "", fabricName, entry.cells.fabricType?.value ?? "")];
   const moveTargets = sheets.filter((item) => item.gid !== primaryGid && !isHiddenFabricSheet(item.name));
   return (
@@ -34521,12 +34623,6 @@ function compareFabricStyleUsage(a: FabricStyleUsage, b: FabricStyleUsage) {
   return a.styleName.localeCompare(b.styleName, undefined, { sensitivity: "base" });
 }
 
-// ─── Auto-fill the fabric "Products" column from fabric picks ─────────────────
-// A fabric pick (titleFabricOverrides: product title → fabric row key, chosen to
-// set the correct price) is the same thing as "this style is made in this
-// fabric". So we can fill each fabric row's Products column automatically from
-// the picks instead of by hand. Assignments are keyed by the fabric row key
-// (sheetName::fabricName, occurrence suffix stripped).
 // Same key as fabricTypedKey in api.reorder-fabric (kept as a copy so this
 // browser code doesn't pull in that server route): one print stocked in two
 // base fabrics on one sheet (Verdant 60x60 + Verdant Rayon) is two fabrics.
@@ -34534,6 +34630,31 @@ function fabricTypedKey(sheetName: string, name: string, fabricType: string): st
   const t = fabricType.trim().toLowerCase().replace(/\s+/g, " ");
   return `${sheetName.trim().toLowerCase()}::${name.trim().toLowerCase()}##${t}`;
 }
+
+// The key a fabric pick is saved under for this row: sheet::name for the first
+// row of that name on the sheet, then sheet::name::1, ::2 … (same numbering as
+// the pricing picker).
+function fabricPickKeyForEntry(entry: { primarySheet: FabricSheetData; primaryRowIndex: number }): string {
+  const sheet = entry.primarySheet;
+  const rows = sheet.originalRows ?? sheet.rows;
+  const nameIdx = sheet.headers.findIndex((h) => /^name$/i.test(h.trim()));
+  const nameOf = (r: string[] | undefined) => (nameIdx >= 0 ? (r?.[nameIdx] ?? "") : "").trim().toLowerCase();
+  const target = nameOf(rows[entry.primaryRowIndex]);
+  const base = `${(sheet.name ?? "").trim().toLowerCase()}::${target}`;
+  let occ = 0;
+  for (let j = 0; j < entry.primaryRowIndex && j < rows.length; j++) {
+    const n = nameOf(rows[j]);
+    if (n.length >= 2 && n === target) occ++;
+  }
+  return occ === 0 ? base : `${base}::${occ}`;
+}
+
+// ─── Auto-fill the fabric "Products" column from fabric picks ─────────────────
+// A fabric pick (titleFabricOverrides: product title → fabric row key, chosen to
+// set the correct price) is the same thing as "this style is made in this
+// fabric". So we can fill each fabric row's Products column automatically from
+// the picks instead of by hand. Assignments are keyed by the fabric row key
+// (sheetName::fabricName, occurrence suffix stripped).
 function computeFabricPinAssignments(productInfo: ProductInfo): Map<string, Array<{ styleId: string; styleName: string; meters: string }>> {
   const pins = productInfo.titleFabricOverrides ?? {};
   const styleOv = productInfo.titleStyleOverrides ?? {};
@@ -34543,12 +34664,14 @@ function computeFabricPinAssignments(productInfo: ProductInfo): Map<string, Arra
     if (n) styles.push({ n, id: st.id, name: st.name, avg: Number(st.averageMeters) || 0 });
   }
   styles.sort((a, b) => b.n.length - a.n.length);
-  const mergeKeyOf = (k: string) => k.replace(/::\d+$/, "");
   const out = new Map<string, Array<{ styleId: string; styleName: string; meters: string }>>();
   const seenPerKey = new Map<string, Set<string>>();
   for (const [titleRaw, fabricKeyRaw] of Object.entries(pins)) {
     const title = String(titleRaw).trim().toLowerCase();
-    const fabricKey = mergeKeyOf(String(fabricKeyRaw).trim().toLowerCase());
+    // Exact pick key, repeat suffix kept: "voil::verdant" is the FIRST Verdant
+    // row on Voil, "voil::verdant::1" the second. Stripping the suffix put a
+    // style picked for one row onto every same-name row (60x60 AND Rayon).
+    const fabricKey = String(fabricKeyRaw).trim().toLowerCase();
     if (!title || !fabricKey) continue;
     const ovId = styleOv[title];
     const st = (ovId ? styles.find((s) => s.id === ovId) : null)
@@ -34783,10 +34906,14 @@ function applyFabricProductAutofill(fabricSheets: FabricStockSheet[], productInf
     const nameIdx = sheet.headers.findIndex((h) => /^name$/i.test(h));
     const prodIdx = sheet.headers.findIndex((h) => /^products?$/i.test(h));
     if (nameIdx < 0 || prodIdx < 0) continue;
+    const occurrences = new Map<string, number>();
     for (const row of sheet.rows) {
       const name = (row[nameIdx] ?? "").trim();
       if (!name) continue;
-      const assigned = assignments.get(keyFor(sheet.name, name)) ?? [];
+      const baseKey = keyFor(sheet.name, name);
+      const occ = occurrences.get(baseKey) ?? 0;
+      if (name.length >= 2) occurrences.set(baseKey, occ + 1);
+      const assigned = assignments.get(occ === 0 ? baseKey : `${baseKey}::${occ}`) ?? [];
       const existing = parseFabricStyleUsage(row[prodIdx] ?? "");
       const manual = existing.filter((e) => e.auto !== true);
       const manualIds = new Set(manual.map((e) => e.styleId));
