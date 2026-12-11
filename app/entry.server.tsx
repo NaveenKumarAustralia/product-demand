@@ -8,6 +8,7 @@ import { addDocumentResponseHeaders } from "./shopify.server";
 import { startPreorderReleaseScheduler } from "./preorder/preorder-release.server";
 import { startPreorderPlanReconcileScheduler } from "./preorder/preorder-selling-plan.service.server";
 import { startMissedPreorderCaptureScheduler } from "./preorder/preorder-missed-capture.server";
+import { startStrayContinueSweepScheduler } from "./preorder/preorder-inventory-policy.server";
 import { startPreorderReconcileSweepScheduler } from "./preorder/preorder-reconcile.server";
 import { startPreorderReholdScheduler } from "./preorder/preorder-fulfillment.server";
 import { backgroundJobsEnabled } from "./background-jobs.server";
@@ -39,6 +40,9 @@ if (backgroundJobsEnabled()) {
   // Every 30 min: re-check products with waiting Back in Stock signups so a
   // missed/failed webhook never leaves a customer un-notified.
   startBackInStockSweepScheduler();
+  // Daily: switch "continue selling when out of stock" off on any product that
+  // isn't on a live pre-order (gift vouchers excepted).
+  startStrayContinueSweepScheduler();
 } else {
   console.warn(`[portal] background jobs NOT started (environment: ${process.env.RAILWAY_ENVIRONMENT_NAME ?? "unknown"}, PORTAL_BACKGROUND_JOBS=${process.env.PORTAL_BACKGROUND_JOBS ?? "unset"})`);
 }
