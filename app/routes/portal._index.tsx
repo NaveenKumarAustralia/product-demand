@@ -1158,7 +1158,7 @@ function autoEtdFor(o: { supplierStatus: string; destination: string | null }, d
   }
   return null;
 }
-async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ updated: number; skippedManual: number }> {
+async function runAutoEtd(prio?: Record<string, FactoryPrio> | null, force = false): Promise<{ updated: number; skippedManual: number }> {
   const p = prio ?? (await computeFactoryPriority().catch(() => null))?.byProduct ?? {};
   const daysById = new Map<string, number | null>();
   for (const [id, v] of Object.entries(p)) daysById.set(String(id).replace(/\D/g, ""), v.sale ? null : v.days);
@@ -1175,7 +1175,7 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null): Promise<{ 
     where: { entity: "Restock Order", field: "ETD", NOT: { userName: { in: ["ChatGPT", "Claude", "AI", "System", "Factory Operations", "Unknown"] } } },
     select: { entityId: true }, take: 20000,
   }).catch(() => [] as Array<{ entityId: string | null }>);
-  const etdByPerson = new Set(etdPeople.map((r) => String(r.entityId ?? "")));
+  const etdByPerson = new Set(force ? [] : etdPeople.map((r) => String(r.entityId ?? "")));
   const seaDates = new Set<string>([...Object.values(SEA_SHIPMENTS).flat(), ...SEA_LATER]);
   const airDates = new Set<string>(airSlotsBetween(new Date(Date.UTC(2026, 11, 1)), 60).map(ymd));
   for (const o of orders) {
@@ -1223,7 +1223,7 @@ const AM_READY_DAYS: Record<string, number> = { ...ETD_DAYS_LEFT, on_cutting: 30
 const AM_SEA_TRANSIT = 75;
 const AM_DEST_OK = new Set(["", "send_to_au", "aus_sea_jan", "send_to_aus_sea", "keep_at_factory"]);
 type AmBucket = "send_to_au" | "send_to_aus_sea" | "aus_sea_jan" | "keep_at_factory";
-async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> {
+async function runAutoMarking(force = false): Promise<{ changed: number; skipped?: string }> {
   if ((process.env.AUTO_MARKING ?? "").toLowerCase() === "off") return { changed: 0, skipped: "switched off" };
   const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
   if (!session?.shop || !session.accessToken) return { changed: 0, skipped: "no Shopify session" };
@@ -1279,8 +1279,9 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
     where: { entity: "Restock Order", field: { in: ["Destination", "ETD"] }, NOT: { userName: { in: ["ChatGPT", "Claude", "AI", "System", "Factory Operations", "Unknown"] } } },
     select: { entityId: true }, take: 20000,
   }).catch(() => [] as Array<{ entityId: string | null }>);
-  const personTouched = new Set(personRows.map((r) => String(r.entityId ?? "")));
-  const managed = (o: (typeof cand)[number]) => !personTouched.has(String(o.id)) && (!o.destination || jobMap[String(o.id)] === o.destination || aiLast.get(String(o.id)) === o.destination);
+  const personTouched = new Set(force ? [] : personRows.map((r) => String(r.entityId ?? "")));
+  // force (Koku 12 Dec 2026, one run only): every cut order may be combined, split and re-marked.
+  const managed = (o: (typeof cand)[number]) => force || !personTouched.has(String(o.id)) && (!o.destination || jobMap[String(o.id)] === o.destination || aiLast.get(String(o.id)) === o.destination);
 
   // AU location stock per size for the candidate products.
   const locId = await getPrimaryShopifyLocationId(shop, token);
@@ -3200,9 +3201,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // order by his rules now, then put the shipment dates on.
   if (form.get("intent") === "run_auto_marking") {
     if (currentUser?.role !== "superadmin") return jsonResponse({ ok: false, error: "Only the Super Admin can run this." });
-    const r = await runAutoMarking().catch((e) => ({ changed: 0, skipped: e instanceof Error ? e.message : String(e) }));
-    const etd = await runAutoEtd().catch(() => ({ updated: 0, skippedManual: 0 }));
-    console.log("[auto-mark] manual run", JSON.stringify(r), JSON.stringify(etd));
+    // Koku 12 Dec 2026: the FIRST press after this deploy ignores the
+    // "a person set it" rule once (combine, split, destination, date for all
+    // cut orders). Every later press respects it again.
+    const FORCE_ONCE_KEY = "auto-mark-force-once-20261212";
+    const forceDone = await prisma.portalSetting.findUnique({ where: { key: FORCE_ONCE_KEY } }).catch(() => null);
+    const force = !forceDone;
+    if (force) await prisma.portalSetting.upsert({ where: { key: FORCE_ONCE_KEY }, create: { key: FORCE_ONCE_KEY, value: { ranAt: new Date().toISOString() } }, update: { value: { ranAt: new Date().toISOString() } } });
+    const r = await runAutoMarking(force).catch((e) => ({ changed: 0, skipped: e instanceof Error ? e.message : String(e) }));
+    const etd = await runAutoEtd(null, force).catch(() => ({ updated: 0, skippedManual: 0 }));
+    console.log("[auto-mark] manual run", force ? "(force once)" : "", JSON.stringify(r), JSON.stringify(etd));
     return jsonResponse({ ok: true, markingChanged: r.changed, skipped: r.skipped ?? null, datesUpdated: etd.updated });
   }
 
