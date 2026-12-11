@@ -1,7 +1,7 @@
 import prisma from "./../db.server";
 import { KARMA_EAST_PREORDER_PLAN_PREFIX } from "./preorder-shopify-order-normalize";
 import { reservePreorderLine, PreorderCapacityError } from "./preorder-allocation.server";
-import { getOfflineToken, getAvailableAtLocation, addOrderTags, holdAllReservedPreorderLines } from "./preorder-fulfillment.server";
+import { getOfflineToken, getAvailableAtLocation, addOrderTags, holdAllReservedPreorderLines, holdOrderOpenFulfillmentOrders } from "./preorder-fulfillment.server";
 import { type OversellLine, allocateShelfFifo } from "./preorder-oversell";
 import { readVariantShelf } from "./preorder-shelf.server";
 import { reconcilePreorderInventoryPolicyForVariants, reconcileAllLivePreorderInventoryPolicies } from "./preorder-inventory-policy.server";
@@ -358,6 +358,15 @@ export async function captureNoPlanLinesForOrder(
           entityId: orderIdNumeric, entityName: orderName, field: "reservation (no-plan capture)", toValue: reason,
         },
       }).catch(() => undefined);
+      // There is NO shelf piece for this line (the FIFO rule said "waits"), so it
+      // must not reach the picking app as a normal order. Hold it and tag it so
+      // staff see it needs a decision (more pieces on the batch, or refund).
+      try {
+        await holdOrderOpenFulfillmentOrders(shop, token, orderIdNumeric, "Pre-order batch was full — needs staff check (more pieces or refund)");
+        await addOrderTags(shop, token, orderIdNumeric, ["pre-order", "pre-order-hold", "pre-order-overbooked"]);
+      } catch (e) {
+        console.warn(`[preorder realtime capture] ${orderName} overbooked hold failed:`, e instanceof Error ? e.message : e);
+      }
       continue;
     }
   }

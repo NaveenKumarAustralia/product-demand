@@ -409,6 +409,11 @@ export async function deactivatePreorderSellingPlan(input: {
   }
 
   await removePreorderSellingPlanRegistryEntry(order.shop, order.id);
+  // The DENY above covered every size of THIS batch. If another live batch on
+  // the same product still sells some of those sizes, put them back to
+  // CONTINUE (only where that batch has room) — otherwise turning one batch off
+  // would silently stop pre-orders that should still be on.
+  await reconcilePreorderInventoryPolicyForVariants(order.shop, variantIds).catch(() => undefined);
   await prisma.activityLog.create({
     data: {
       userName: input.actor.name,

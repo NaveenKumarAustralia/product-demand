@@ -421,3 +421,31 @@ export async function removeClosedPreorderSellingPlans(orderIds: number[]): Prom
     }
   }
 }
+
+
+// Koku's standing rule: "continue selling when out of stock" must never stay on
+// for a product that isn't on a live pre-order (e.g. a product duplicated from a
+// pre-order product inherits CONTINUE and then sells into minus). Runs the sweep
+// above for real once a day (and ~10 min after boot); gift vouchers and live
+// pre-order products are left alone. Every product it switches off is written
+// to the portal activity log so it's visible.
+export function startStrayContinueSweepScheduler() {
+  const g = globalThis as unknown as { __keStrayContinueStarted?: boolean };
+  if (g.__keStrayContinueStarted) return;
+  g.__keStrayContinueStarted = true;
+  const run = () => {
+    sweepStrayContinueInventoryPolicies({ apply: true })
+      .then(async (r) => {
+        if (r.changedVariants || r.errors.length) console.log("[stray continue] daily sweep:", { products: r.changedProducts, variants: r.changedVariants, errors: r.errors.length });
+        for (const a of r.affected) {
+          await prisma.activityLog.create({
+            data: { userName: "System (daily check)", action: "continue_selling_turned_off", entity: "shopify_product", entityId: a.productId, entityName: a.title, field: "continue selling when out of stock", toValue: `off (${a.variants.join(", ")}) — not on a live pre-order` },
+          }).catch(() => undefined);
+        }
+      })
+      .catch((e) => console.warn("[stray continue] daily sweep failed:", e instanceof Error ? e.message : e));
+  };
+  setTimeout(run, 10 * 60_000);
+  setInterval(run, 24 * 60 * 60 * 1000);
+  console.log("[stray continue] daily sweep scheduler started");
+}
