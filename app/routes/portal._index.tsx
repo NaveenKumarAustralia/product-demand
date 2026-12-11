@@ -9879,8 +9879,12 @@ const DESTINATION_STAMP_PALETTE: Record<string, { rowBg: string | null; stampCol
 };
 // How a destination travels: Sea for the sea-shipment chips, Air otherwise
 // (Send to AU is air; Send to USA is the air shipment to the USA).
+// Only the built-in shipping chips get a date added. A chip Koku makes himself
+// (e.g. "Send to AUS 10 Feb") is shown exactly as he named it, on the chip and
+// the stamp alike.
+const DATED_DESTINATIONS = new Set(["send_to_au", "send_to_aus", "send_to_us", "send_to_usa", "send_to_aus_sea", "aus_sea_jan"]);
 function destinationShipMethod(value: string): "Air" | "Sea" | null {
-  if (!value || value === "keep_at_factory") return null;
+  if (!value || !DATED_DESTINATIONS.has(value)) return null;
   return /sea/i.test(value) ? "Sea" : "Air";
 }
 // The stamp matches the destination chip exactly, e.g. "Send to AUS · Air · 15 Dec"
