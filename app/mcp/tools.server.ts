@@ -1251,7 +1251,7 @@ const AUTO_DEST_BLOCKED_STATUSES = new Set(["on_order", "in_shipment", "arrived_
 
 async function lastAiDestination(orderId: number): Promise<string | null | undefined> {
   const rows = await prisma.mcpAuditLog.findMany({
-    where: { entityId: String(orderId), outcome: "applied", tool: { in: ["confirm_change", "auto_set_destination", "auto_split_order"] } },
+    where: { entityId: String(orderId), outcome: "applied", tool: { in: ["confirm_change", "auto_set_destination", "auto_split_order", "auto_undo_split"] } },
     orderBy: { createdAt: "desc" },
     take: 10,
   });
@@ -1293,7 +1293,7 @@ const autoTools: ToolDef[] = [
       const d = String(args.destination ?? "").trim().slice(0, 64);
       if (d && opts.destinations.length && !opts.destinations.includes(d)) throw new ToolInputError(`destination must be one of ${opts.destinations.join(", ")}`);
       const current = order.destination ?? null;
-      if (current === "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
+      if (current === "send_to_us" && (await lastAiDestination(id)) !== "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
       if (current) {
         const ai = await lastAiDestination(id);
         // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
@@ -1366,6 +1366,63 @@ const autoTools: ToolDef[] = [
     },
   },
 
+  {
+    name: "auto_undo_split",
+    title: "Undo a split the AI made (standing approval)",
+    description: "Reverses ONE split that auto_split_order made: deletes the split-off order, adds its quantities back onto the original order and, once all AI splits of that order are undone, puts the original order's destination back to what it was before. Only works on splits recorded in the AI audit log, and only while the split-off order is untouched (same destination and quantities, not in a shipment).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        new_order_id: { type: "integer", description: "The order the split created" },
+        reason: { type: "string", maxLength: 500 },
+      },
+      required: ["new_order_id"],
+      additionalProperties: false,
+    },
+    scope: "portal:write",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    handler: async (args, ctx) => {
+      if ((process.env.MCP_AUTO_DESTINATION ?? "").toLowerCase() !== "on") throw new ToolInputError("Auto destination marking is switched off in the portal (MCP_AUTO_DESTINATION).");
+      const newId = int(args.new_order_id, "new_order_id", { required: true, min: 1 })!;
+      const created = await prisma.mcpAuditLog.findFirst({ where: { tool: "auto_split_order", kind: "create_order", outcome: "applied", entityId: String(newId) }, orderBy: { createdAt: "desc" } });
+      if (!created) throw new ToolInputError(`Order #${newId} was not created by an AI split; left alone`);
+      const input = (created.input ?? {}) as { split_from?: number; factory_qtys?: Record<string, number> };
+      const srcId = Number(input.split_from);
+      const qtys = input.factory_qtys ?? {};
+      if (!srcId || !Object.keys(qtys).length) throw new ToolInputError(`Audit for #${newId} is incomplete; left alone`);
+      const newOrder = await loadOrder(newId);
+      if (!newOrder) throw new ToolInputError(`Order #${newId} no longer exists`);
+      if (newOrder.packingListId) throw new ToolInputError(`Order #${newId} is already in a shipment; left alone`);
+      if (AUTO_DEST_BLOCKED_STATUSES.has(newOrder.supplierStatus)) throw new ToolInputError(`Order #${newId} is ${newOrder.supplierStatus}; left alone`);
+      const ai = await lastAiDestination(newId);
+      if ((newOrder.destination ?? null) !== (ai ?? null)) throw new ToolInputError(`Order #${newId} destination was changed by a person since the split; left alone`);
+      const moved = Object.values(qtys).reduce((a, b) => a + (Number(b) || 0), 0);
+      if (newOrder.totalQty !== moved) throw new ToolInputError(`Order #${newId} quantities changed since the split (${newOrder.totalQty} vs ${moved}); left alone`);
+      // The original order's destination before its FIRST AI split.
+      const srcAudit = await prisma.mcpAuditLog.findFirst({ where: { tool: "auto_split_order", kind: "update_order", outcome: "applied", entityId: String(srcId) }, orderBy: { createdAt: "asc" } });
+      const firstBefore = ((srcAudit?.before ?? {}) as { destination?: string | null }).destination ?? null;
+      const res = (await callPortalIntent("undo_split_order", { orderId: srcId, newOrderId: newId, restoreQtys: JSON.stringify(qtys) })) as { ok?: boolean; error?: string } | null;
+      if (!res?.ok) throw new Error(res?.error ?? "Portal did not undo the split");
+      // Put the destination back only when no other AI split-off of this order is still there.
+      const others = await prisma.mcpAuditLog.findMany({ where: { tool: "auto_split_order", kind: "create_order", outcome: "applied", NOT: { entityId: String(newId) } }, select: { entityId: true, input: true } });
+      let remaining = 0;
+      for (const r of others) {
+        const from = Number(((r.input ?? {}) as { split_from?: number }).split_from);
+        if (from === srcId && r.entityId && (await loadOrder(Number(r.entityId)))) remaining++;
+      }
+      let src = await loadOrder(srcId);
+      let destAfter = src?.destination ?? null;
+      if (!remaining && src && (src.destination ?? null) !== firstBefore) {
+        await callPortalIntent("update_destination", { orderId: srcId, value: firstBefore ?? "" });
+        src = await loadOrder(srcId);
+        destAfter = src?.destination ?? null;
+      }
+      const reason = typeof args.reason === "string" ? args.reason.slice(0, 500) : undefined;
+      await audit({ ctx, tool: "auto_undo_split", outcome: "applied", kind: "update_order", entityType: "SupplierOrder", entityId: String(srcId), input: { undo_of: newId, restore_qtys: qtys, reason }, after: { destination: destAfter, order: src ? presentOrder(src) : null } });
+      await audit({ ctx, tool: "auto_undo_split", outcome: "applied", kind: "delete_order", entityType: "SupplierOrder", entityId: String(newId), input: { merged_back_into: srcId, reason } });
+      return { structured: { status: "applied", order_id: srcId, removed_order_id: newId, restored_qty: moved, total_now: src?.totalQty ?? null, destination: destAfter }, text: `Done: #${newId} merged back into #${srcId} ${newOrder.productTitle} (+${moved} pcs → ${src?.totalQty ?? "?"} pcs), destination ${destAfter ?? "(none)"}` };
+    },
+  },
 ];
 
 const confirmTools: ToolDef[] = [
