@@ -742,7 +742,24 @@ const readTools: ToolDef[] = [
     handler: async () => {
       const rows = await prisma.$queryRaw<Array<{ id: number; name: string; kind: string; rows: number; updatedAt: Date }>>`
         SELECT "id", "name", "kind", COALESCE(jsonb_array_length("rows"), 0)::int AS "rows", "updatedAt" FROM "Collection" ORDER BY "sortOrder" ASC, "updatedAt" DESC LIMIT 200`;
-      return { structured: { collections: rows.map((r) => ({ collection_id: r.id, name: r.name, kind: r.kind, rows: r.rows, updated_at: r.updatedAt.toISOString() })) } };
+      // Release month (set on the tile, or on the folder it sits in) and Air/Sea
+      // choice — the split and ETD planning need them (Koku, 11 Dec 2026).
+      const [relRow, groupsRow, modeRow] = await Promise.all([
+        prisma.portalSetting.findUnique({ where: { key: "collections-release-date-v1" }, select: { value: true } }).catch(() => null),
+        prisma.portalSetting.findUnique({ where: { key: "collections-groups-v1" }, select: { value: true } }).catch(() => null),
+        prisma.portalSetting.findUnique({ where: { key: "collections-ship-mode-v1" }, select: { value: true } }).catch(() => null),
+      ]);
+      const relMap = (relRow?.value && typeof relRow.value === "object" && !Array.isArray(relRow.value)) ? (relRow.value as Record<string, string>) : {};
+      const modeMap = (modeRow?.value && typeof modeRow.value === "object" && !Array.isArray(modeRow.value)) ? (modeRow.value as Record<string, string>) : {};
+      const gv = groupsRow?.value as { groups?: Array<{ name?: string; collectionIds?: number[]; releaseDate?: string }> } | Array<{ name?: string; collectionIds?: number[]; releaseDate?: string }> | null;
+      const groups = Array.isArray(gv) ? gv : Array.isArray(gv?.groups) ? gv!.groups! : [];
+      const folderOf = new Map<number, { name: string; release: string | null }>();
+      for (const g of groups) for (const cid of g.collectionIds ?? []) folderOf.set(Number(cid), { name: String(g.name ?? ""), release: g.releaseDate ? String(g.releaseDate).slice(0, 7) : null });
+      return { structured: { collections: rows.map((r) => {
+        const own = relMap[String(r.id)] ? String(relMap[String(r.id)]).slice(0, 7) : null;
+        const folder = folderOf.get(r.id) ?? null;
+        return { collection_id: r.id, name: r.name, kind: r.kind, rows: r.rows, updated_at: r.updatedAt.toISOString(), release_month: own ?? folder?.release ?? null, folder: folder?.name ?? null, ship_mode: modeMap[String(r.id)] ?? "auto" };
+      }) } };
     },
   },
   {
@@ -1273,6 +1290,7 @@ const autoTools: ToolDef[] = [
         order_id: { type: "integer" },
         destination: { type: "string", description: "send_to_au, send_to_us, keep_at_factory, send_to_aus_sea or aus_sea_jan; empty string clears an AI-set destination" },
         reason: { type: "string", maxLength: 500 },
+        allow_person: { type: "boolean", description: "true = also act on an order whose destination a person set (AU / Keep at factory / USA). Koku allowed this on 11 Dec 2026." },
         allow_person_au: { type: "boolean", description: "true = also act on an order a person marked send_to_au (Koku allowed this on 11 Dec 2026 for the AU / USA / sea split)" },
       },
       required: ["order_id", "destination"],
@@ -1299,12 +1317,17 @@ const autoTools: ToolDef[] = [
       const d = String(args.destination ?? "").trim().slice(0, 64);
       if (d && opts.destinations.length && !opts.destinations.includes(d)) throw new ToolInputError(`destination must be one of ${opts.destinations.join(", ")}`);
       const current = order.destination ?? null;
-      if (current === "send_to_us" && (await lastAiDestination(id)) !== "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
+      if (current === "send_to_us" && (await lastAiDestination(id)) !== "send_to_us" && !(args.allow_person === true || String(args.allow_person).toLowerCase() === "true")) throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
       if (current) {
         const ai = await lastAiDestination(id);
         // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
         // too (USA / sea part out of them) — only when the caller says so.
-        const personAuOk = current === "send_to_au" && (args.allow_person_au === true || String(args.allow_person_au).toLowerCase() === "true");
+        const flagOn = (v: unknown) => v === true || String(v).toLowerCase() === "true";
+        // allow_person_au: Koku's own Send to AU orders. allow_person: any
+        // destination he set (AU / Keep at factory / USA) — Koku asked on
+        // 11 Dec 2026 for his Keep-at-factory orders to be split by his rules
+        // too; he checks the result and every split can be undone.
+        const personAuOk = (current === "send_to_au" && flagOn(args.allow_person_au)) || flagOn(args.allow_person);
         if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
       if ((d || null) === current) return { structured: { status: "unchanged", order_id: id, destination: current }, text: `Order #${id} already ${current ?? "(none)"}` };
@@ -1326,6 +1349,7 @@ const autoTools: ToolDef[] = [
         destination: { type: "string", description: "Destination of the split-off part: keep_at_factory (default), send_to_us, aus_sea_jan or send_to_aus_sea" },
         remaining_destination: { type: "string", description: "Destination of what stays on the original order: send_to_au (default), send_to_us, keep_at_factory, aus_sea_jan or send_to_aus_sea" },
         reason: { type: "string", maxLength: 500 },
+        allow_person: { type: "boolean", description: "true = also act on an order whose destination a person set (AU / Keep at factory / USA). Koku allowed this on 11 Dec 2026." },
         allow_person_au: { type: "boolean", description: "true = also act on an order a person marked send_to_au (Koku allowed this on 11 Dec 2026 for the AU / USA / sea split)" },
       },
       required: ["order_id", "factory_qtys"],
@@ -1341,12 +1365,17 @@ const autoTools: ToolDef[] = [
       if (AUTO_DEST_BLOCKED_STATUSES.has(order.supplierStatus)) throw new ToolInputError(`Order #${id} is ${order.supplierStatus}; auto split skips it`);
       if (isJJ(order.supplier)) throw new ToolInputError(`Order #${id} is a JJ order; auto split skips JJ orders`);
       const current = order.destination ?? null;
-      if (current === "send_to_us") throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
+      if (current === "send_to_us" && !(args.allow_person === true || String(args.allow_person).toLowerCase() === "true")) throw new ToolInputError(`Order #${id} is marked send_to_us; left alone`);
       if (current) {
         const ai = await lastAiDestination(id);
         // 11 Dec 2026: Koku allowed orders HE marked send_to_au to be split
         // too (USA / sea part out of them) — only when the caller says so.
-        const personAuOk = current === "send_to_au" && (args.allow_person_au === true || String(args.allow_person_au).toLowerCase() === "true");
+        const flagOn = (v: unknown) => v === true || String(v).toLowerCase() === "true";
+        // allow_person_au: Koku's own Send to AU orders. allow_person: any
+        // destination he set (AU / Keep at factory / USA) — Koku asked on
+        // 11 Dec 2026 for his Keep-at-factory orders to be split by his rules
+        // too; he checks the result and every split can be undone.
+        const personAuOk = (current === "send_to_au" && flagOn(args.allow_person_au)) || flagOn(args.allow_person);
         if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
       const SPLIT_DESTS = ["keep_at_factory", "send_to_us", "aus_sea_jan", "send_to_aus_sea", "send_to_au"];
