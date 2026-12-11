@@ -103,7 +103,21 @@ async function getOfflineSession(shop: string) {
   return session.accessToken;
 }
 
+// Every product page asks for every size's stock. A 20-second cache per
+// (variant, location) keeps that from turning into one Shopify call per page view
+// when 50-200 products are on pre-order (busy sale days would hit the API limit).
+const physicalCache = new Map<string, { value: number; at: number }>();
+const PHYSICAL_CACHE_MS = 20_000;
 async function getPhysicalAvailable(shop: string, accessToken: string, variantId: string, locationId: string | null) {
+  const cacheKey = `${shop}|${variantId}|${locationId ?? "all"}`;
+  const hit = physicalCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < PHYSICAL_CACHE_MS) return hit.value;
+  const value = await getPhysicalAvailableUncached(shop, accessToken, variantId, locationId);
+  physicalCache.set(cacheKey, { value, at: Date.now() });
+  if (physicalCache.size > 20_000) physicalCache.clear();
+  return value;
+}
+async function getPhysicalAvailableUncached(shop: string, accessToken: string, variantId: string, locationId: string | null) {
   const response = await fetch(`https://${shop}/admin/api/${API_VERSION}/graphql.json`, {
     method: "POST",
     headers: {
