@@ -1381,7 +1381,11 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
       const rows = groups.get(st)!.slice().sort((x, y) => Object.values(lineQty(y)).reduce((a, b) => a + b, 0) - Object.values(lineQty(x)).reduce((a, b) => a + b, 0));
       const airQ: Record<string, number> = { ...(air[st] ?? {}) };
       const facQ: Record<string, number> = {};
-      for (const [sz, q] of Object.entries(rest[st] ?? {})) { if (toFactory) facQ[sz] = q; else airQ[sz] = (airQ[sz] ?? 0) + q; }
+      // Koku 12 Dec 2026 (Pippa Dress Clematis, 1 S kept at factory): a factory
+      // part is only worth it when THIS row's leftover is ≥20 pcs; smaller
+      // leftovers simply go to Australia with the rest.
+      const stageRest = Object.values(rest[st] ?? {}).reduce((x, y) => x + y, 0);
+      for (const [sz, q] of Object.entries(rest[st] ?? {})) { if (toFactory && stageRest >= 20) facQ[sz] = q; else airQ[sz] = (airQ[sz] ?? 0) + q; }
       const airTot = Object.values(airQ).reduce((a, b) => a + b, 0), facTot = Object.values(facQ).reduce((a, b) => a + b, 0);
       // Combine: rows that FO tracks or that sit in a packing list stay as they are.
       const mergeable = rows.filter((o) => !foTracked.has(String(o.id)));
