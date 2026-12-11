@@ -68,7 +68,9 @@ export async function reservePreorderLine(input: ReservePreorderLineInput) {
           where: {
             shop: input.shop,
             shopifyLineItemId: input.shopifyLineItemId,
-            status: "reserved",
+            // "stock" = already released from the shelf; a repeat webhook must
+            // not book the same line to the batch a second time.
+            status: { in: ["reserved", "stock"] },
           },
           orderBy: { id: "asc" },
         });
@@ -253,7 +255,7 @@ export async function reservePreorderLine(input: ReservePreorderLineInput) {
 export async function releasePreorderOrder(shop: string, shopifyOrderId: string) {
   const now = new Date();
   return prisma.preorderReservation.updateMany({
-    where: { shop, shopifyOrderId, status: "reserved" },
+    where: { shop, shopifyOrderId, status: { in: ["reserved", "stock"] } },
     data: { status: "released", releasedAt: now },
   });
 }
@@ -261,7 +263,7 @@ export async function releasePreorderOrder(shop: string, shopifyOrderId: string)
 export async function releasePreorderLine(shop: string, shopifyLineItemId: string) {
   const now = new Date();
   return prisma.preorderReservation.updateMany({
-    where: { shop, shopifyLineItemId, status: "reserved" },
+    where: { shop, shopifyLineItemId, status: { in: ["reserved", "stock"] } },
     data: { status: "released", releasedAt: now },
   });
 }
@@ -269,7 +271,7 @@ export async function releasePreorderLine(shop: string, shopifyLineItemId: strin
 export async function fulfillPreorderOrder(shop: string, shopifyOrderId: string) {
   const now = new Date();
   return prisma.preorderReservation.updateMany({
-    where: { shop, shopifyOrderId, status: "reserved" },
+    where: { shop, shopifyOrderId, status: { in: ["reserved", "stock"] } },
     data: { status: "fulfilled", fulfilledAt: now },
   });
 }
