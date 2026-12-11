@@ -1260,7 +1260,14 @@ async function runAutoMarking(): Promise<{ changed: number; skipped?: string }> 
     return true;
   });
   if (!cand.length) return { changed: 0 };
-  const managed = (o: (typeof cand)[number]) => !o.destination || jobMap[String(o.id)] === o.destination || aiLast.get(String(o.id)) === o.destination;
+  // Koku 11 Dec 2026: once a PERSON has set (or cleared) an order's destination
+  // or its date (ETD), the AI never changes that order again.
+  const personRows = await prisma.activityLog.findMany({
+    where: { entity: "Restock Order", field: { in: ["Destination", "ETD"] }, NOT: { userName: { in: ["ChatGPT", "Claude", "AI", "System", "Factory Operations", "Unknown"] } } },
+    select: { entityId: true }, take: 20000,
+  }).catch(() => [] as Array<{ entityId: string | null }>);
+  const personTouched = new Set(personRows.map((r) => String(r.entityId ?? "")));
+  const managed = (o: (typeof cand)[number]) => !personTouched.has(String(o.id)) && (!o.destination || jobMap[String(o.id)] === o.destination || aiLast.get(String(o.id)) === o.destination);
 
   // AU location stock per size for the candidate products.
   const locId = await getPrimaryShopifyLocationId(shop, token);
