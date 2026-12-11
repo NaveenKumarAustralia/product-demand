@@ -145,6 +145,8 @@ export async function syncPreorderHoldsWithShelf(opts: { orderId?: string; varia
   // lineId → "ships" | "waits" | "gone"
   const verdict = new Map<string, "ships" | "waits" | "gone">();
   for (const rows of groups.values()) {
+    // Gentle on Shopify's API limit when many products are on pre-order.
+    if (verdict.size) await new Promise((r) => setTimeout(r, 250));
     const { shop, variantId, market } = rows[0];
     if (!tokenByShop.has(shop)) tokenByShop.set(shop, await getOfflineToken(shop));
     const token = tokenByShop.get(shop);
