@@ -10153,6 +10153,13 @@ const DESTINATION_STAMP_PALETTE: Record<string, { rowBg: string | null; stampCol
 // (e.g. "Send to AUS 10 Feb") is shown exactly as he named it, on the chip and
 // the stamp alike.
 const DATED_DESTINATIONS = new Set(["send_to_au", "send_to_aus", "send_to_us", "send_to_usa", "send_to_aus_sea", "aus_sea_jan"]);
+// Wording on chips + stamps (Koku 12 Dec 2026): sea reads "AUS SEA 25 Jan",
+// air reads "Send to AUS · Air · 10 Jan".
+function shipChipLabel(optionLabel: string, value: string, dateLabel: string): string {
+  const m = destinationShipMethod(value);
+  if (!m) return optionLabel;
+  return m === "Sea" ? `AUS SEA ${dateLabel}` : `${optionLabel} · Air · ${dateLabel}`;
+}
 function destinationShipMethod(value: string): "Air" | "Sea" | null {
   if (!value || !DATED_DESTINATIONS.has(value)) return null;
   return /sea/i.test(value) ? "Sea" : "Air";
@@ -10173,7 +10180,7 @@ function destinationStampStyle(
   const method = destinationShipMethod(value);
   const d = departure ? new Date(departure) : null;
   if (method && d && Number.isFinite(d.getTime())) {
-    label = `${label} · ${method} · ${d.toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" })}`;
+    label = shipChipLabel(label, value, d.toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" }));
   }
   return { rowBg: palette.rowBg, stampColor: palette.stampColor, label };
 }
@@ -40141,7 +40148,7 @@ function RestockOptionChipDropdown({
                       onClick={() => { pickShipment(item.value, iso); setOpen(false); }}
                       style={{ border: on ? `2px solid ${item.color}` : "1px solid #cbd5e1", background: item.bg, color: item.color, borderRadius: 999, padding: "2px 8px", fontSize: 11, fontWeight: 800, cursor: "pointer" }}
                     >
-                      {on ? "✓ " : ""}{item.label} · {destinationShipMethod(item.value)} · {shortDate(iso)}
+                      {on ? "✓ " : ""}{shipChipLabel(item.label, item.value, shortDate(iso))}
                     </button>
                   );
                 })}
@@ -40196,7 +40203,7 @@ function RestockOptionChipDropdown({
           setOpen((currentOpen) => !currentOpen);
         }}
       >
-        <span style={s.fabricChipButtonText}>{option?.label ?? emptyLabel ?? "—"}{withDates && option && depIso && destinationShipMethod(option.value) ? ` · ${destinationShipMethod(option.value)} · ${shortDate(depIso)}` : ""}</span>
+        <span style={s.fabricChipButtonText}>{withDates && option && depIso && destinationShipMethod(option.value) ? shipChipLabel(option.label, option.value, shortDate(depIso)) : (option?.label ?? emptyLabel ?? "—")}</span>
         <span style={compact ? { ...s.fabricChipChevron, fontSize: 11, minWidth: 11, marginLeft: 2 } : s.fabricChipChevron}>⌄</span>
       </button>
       {dropdown}
