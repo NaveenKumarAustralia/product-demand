@@ -2365,6 +2365,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const myOpenTasks = currentUser
     ? allTasksForMe
         .filter((t) => !t.done && taskAssignees(t).some((a) => a.id === currentUser.id))
+        // A task the user created for themselves (creator = the only assignee)
+        // lives only in their To Do list, not in Important coms.
+        .filter((t) => {
+          const selfCreated = (t.createdBy ?? "").trim().toLowerCase() === currentUser.name.trim().toLowerCase();
+          const onlyMe = taskAssignees(t).every((a) => a.id === currentUser.id);
+          return !(selfCreated && onlyMe);
+        })
         .map((t) => ({ id: t.id, text: t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
     : [];
   // Important coms: the message just before each tagged comment in its
