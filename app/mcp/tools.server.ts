@@ -1285,6 +1285,12 @@ const autoTools: ToolDef[] = [
         throw new ToolInputError("Auto destination marking is switched off in the portal (MCP_AUTO_DESTINATION). Use preview_update_order + confirm_change instead.");
       }
       const id = int(args.order_id, "order_id", { required: true, min: 1 })!;
+      // Some MCP clients cache the tool list, so the undo is also reachable here:
+      // destination "undo_ai_split" on the split-off order = auto_undo_split.
+      if (String(args.destination ?? "").trim() === "undo_ai_split") {
+        const undo = autoTools.find((t) => t.name === "auto_undo_split")!;
+        return undo.handler({ new_order_id: id, reason: args.reason }, ctx);
+      }
       const order = await loadOrder(id);
       if (!order) throw new ToolInputError(`Order ${id} not found`);
       if (AUTO_DEST_BLOCKED_STATUSES.has(order.supplierStatus)) throw new ToolInputError(`Order #${id} is ${order.supplierStatus}; auto marking skips it`);
