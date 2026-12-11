@@ -9883,9 +9883,8 @@ function destinationShipMethod(value: string): "Air" | "Sea" | null {
   if (!value || value === "keep_at_factory") return null;
   return /sea/i.test(value) ? "Sea" : "Air";
 }
-// The stamp is simply the destination chip that's picked (its own name), on the
-// restock page and the same in FO. Dates come from chips Koku makes himself;
-// no date is added automatically (Koku, 11 Dec 2026).
+// The stamp matches the destination chip exactly, e.g. "Send to AUS · Air · 15 Dec"
+// (date = ETD); the same stamp shows in FO (Koku, 11 Dec 2026).
 function destinationStampStyle(
   value: string,
   options: RestockOption[],
@@ -9899,7 +9898,7 @@ function destinationStampStyle(
   let label = option.label;
   const method = destinationShipMethod(value);
   const d = departure ? new Date(departure) : null;
-  if (false && method && d && Number.isFinite(d!.getTime())) {
+  if (method && d && Number.isFinite(d.getTime())) {
     label = `${label} · ${method} · ${d.toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" })}`;
   }
   return { rowBg: palette.rowBg, stampColor: palette.stampColor, label };
@@ -38836,11 +38835,16 @@ function OrderRow({
   // need to re-run the heavy restock loader (Shopify enrichment) — which was a
   // source of intermittent "Load failed" errors.
   const [priorityLocal, setPriorityLocal] = useState(order.priority ?? "");
+  // Shipment date (ETD) kept locally too, so picking "Send to AUS · Air · 15 Dec"
+  // in the destination chip updates the chip and the stamp at once.
+  const departureProp = (order as { departureDate?: string | Date | null }).departureDate ?? null;
+  const [departureLocal, setDepartureLocal] = useState<string | Date | null>(departureProp);
+  useEffect(() => { setDepartureLocal(departureProp); }, [String(departureProp ?? "")]);
   // Whenever a destination is set, tint the whole row and overlay a
   // translucent stamp across the first frozen cells (order date /
   // picture / name) using the per-destination palette. Hard to miss
   // when scanning the table.
-  const destinationStamp = destinationStampStyle(destinationLocal, restockSettings.destinationOptions, (order as { departureDate?: string | Date | null }).departureDate ?? null);
+  const destinationStamp = destinationStampStyle(destinationLocal, restockSettings.destinationOptions, departureLocal);
   const destinationRowBg = destinationStamp ? { background: destinationStamp.rowBg } : undefined;
   // Preorder enabled state is lifted to the row so turning it on/off in the
   // Status cell instantly locks BOTH the Status and Destination chips (a sibling
@@ -39034,7 +39038,7 @@ function OrderRow({
 
         {/* Destination — keep at factory in India vs send to AU */}
         <Td rowIndex={rowIndex} colIndex={destinationCol} center historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Destination" historyEntityName={order.productTitle}>
-          <DestinationCell orderId={order.id} value={destinationLocal} restockSettings={restockSettings} onChange={setDestinationLocal} departure={(order as { departureDate?: string | Date | null }).departureDate ?? null} />
+          <DestinationCell orderId={order.id} value={destinationLocal} restockSettings={restockSettings} onChange={setDestinationLocal} departure={departureLocal} onDepartureChange={setDepartureLocal} />
         </Td>
 
         {/* Cost in rupees — derived from the matching Product Info style.
@@ -39655,6 +39659,8 @@ function RestockOptionChipDropdown({
   controlled,
   blockedValues,
   compact,
+  departure,
+  onDepartureChange,
 }: {
   orderId: number;
   value: string;
@@ -39679,9 +39685,30 @@ function RestockOptionChipDropdown({
   // Compact renders a roughly half-size chip (smaller padding + font), for the
   // Reorder Planner's dense on-order rows. Default (restock table) stays full size.
   compact?: boolean;
+  // Destination chips only: the shipment date. The chip then reads
+  // "Send to AUS · Air · 15 Dec" (same as the stamp) and the menu lists the
+  // coming shipments under each chip so one can be picked (Koku, 11 Dec 2026).
+  departure?: string | Date | null;
+  onDepartureChange?: (next: string | null) => void;
 }) {
   const cellFetcher = useFetcher();
   const settingsFetcher = useFetcher();
+  const departureFetcher = useFetcher();
+  const withDates = optionKind === "destinationOptions" && !!onDepartureChange;
+  const depIso = (() => { const d = departure ? new Date(departure) : null; return d && Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : ""; })();
+  const shortDate = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" });
+  const shipDatesFor = (dest: string): string[] => {
+    const method = destinationShipMethod(dest);
+    if (!method) return [];
+    const now = new Date();
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const fromIso = from.toISOString().slice(0, 10);
+    let list = method === "Sea"
+      ? [...(SEA_SHIPMENTS[dest] ?? Object.values(SEA_SHIPMENTS).flat()), ...SEA_LATER].filter((d) => d >= fromIso)
+      : airSlotsBetween(from, 4).map((d) => d.toISOString().slice(0, 10));
+    if (/us/i.test(dest) && !/aus/i.test(dest) && USA_AIR >= fromIso) list = [USA_AIR, ...list];
+    return Array.from(new Set(list)).sort().slice(0, 5);
+  };
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const [open, setOpen] = useState(false);
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -39742,6 +39769,16 @@ function RestockOptionChipDropdown({
       { label: undoLabel, fields: { intent: updateIntent, orderId, value } },
     );
     onChange?.(nextValue);
+  };
+
+  const pickShipment = (dest: string, iso: string) => {
+    if (dest !== current) selectValue(dest);
+    submitPortalCell(
+      departureFetcher,
+      { intent: "update_departure", orderId, value: iso },
+      { label: "Undo shipment date", fields: { intent: "update_departure", orderId, value: depIso } },
+    );
+    onDepartureChange?.(iso);
   };
 
   const saveSettingsOptions = (nextOptions: RestockOption[]) => {
@@ -39818,6 +39855,23 @@ function RestockOptionChipDropdown({
               <span style={s.fabricChipCheck}>{selected ? "✓" : ""}</span>
               <span style={{ ...s.fabricChipMenuPill, background: item.bg, color: item.color }}>{item.label}</span>
             </button>
+            {withDates && !blocked && shipDatesFor(item.value).length > 0 && (
+              <div style={{ gridColumn: "1 / -1", display: "flex", flexWrap: "wrap", gap: 4, padding: "0 0 6px 50px" }}>
+                {shipDatesFor(item.value).map((iso) => {
+                  const on = selected && depIso === iso;
+                  return (
+                    <button
+                      key={iso}
+                      type="button"
+                      onClick={() => { pickShipment(item.value, iso); setOpen(false); }}
+                      style={{ border: on ? `2px solid ${item.color}` : "1px solid #cbd5e1", background: item.bg, color: item.color, borderRadius: 999, padding: "2px 8px", fontSize: 11, fontWeight: 800, cursor: "pointer" }}
+                    >
+                      {on ? "✓ " : ""}{item.label} · {destinationShipMethod(item.value)} · {shortDate(iso)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         );
       })}
@@ -39867,46 +39921,11 @@ function RestockOptionChipDropdown({
           setOpen((currentOpen) => !currentOpen);
         }}
       >
-        <span style={s.fabricChipButtonText}>{option?.label ?? emptyLabel ?? "—"}</span>
+        <span style={s.fabricChipButtonText}>{option?.label ?? emptyLabel ?? "—"}{withDates && option && depIso && destinationShipMethod(option.value) ? ` · ${destinationShipMethod(option.value)} · ${shortDate(depIso)}` : ""}</span>
         <span style={compact ? { ...s.fabricChipChevron, fontSize: 11, minWidth: 11, marginLeft: 2 } : s.fabricChipChevron}>⌄</span>
       </button>
       {dropdown}
     </div>
-  );
-}
-
-// Under the destination chip: the shipment date (ETD) as a pickable list of the
-// coming shipments for that way of shipping, so staff see which shipment it goes
-// in and Koku can move it by hand (a hand-picked date is never auto-changed).
-function ShipDatePick({ orderId, destination, departure }: { orderId: number; destination: string; departure?: string | Date | null }) {
-  const fetcher = useFetcher();
-  const method = destinationShipMethod(destination);
-  const curIso = (() => { const d = departure ? new Date(departure) : null; return d && Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : ""; })();
-  const [val, setVal] = useState(curIso);
-  useEffect(() => { setVal(curIso); }, [curIso]);
-  if (!method) return null;
-  const today = new Date(); const from = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
-  let opts: string[] = method === "Sea"
-    ? [...(SEA_SHIPMENTS[destination] ?? []), ...SEA_LATER, ...Object.values(SEA_SHIPMENTS).flat()].filter((d) => d >= iso(from))
-    : airSlotsBetween(from, 8).map(iso);
-  if (destination === "send_to_us") opts = [USA_AIR, ...opts];
-  opts = Array.from(new Set(opts)).sort();
-  if (val && !opts.includes(val)) opts = [val, ...opts];
-  const label = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" });
-  return (
-    <select
-      value={val}
-      onChange={(e) => {
-        const v = e.target.value; setVal(v);
-        submitPortalCell(fetcher, { intent: "update_departure", orderId, value: v }, { label: "Undo shipment date", fields: { intent: "update_departure", orderId, value: curIso } });
-      }}
-      title="Which shipment this goes in (date it leaves the factory). Pick to move it; a hand-picked date is kept."
-      style={{ marginTop: 4, fontSize: 11, fontWeight: 800, padding: "2px 6px", borderRadius: 999, border: "1px solid #cbd5e1", background: val ? "#0f172a" : "#fff", color: val ? "#fff" : "#64748b", cursor: "pointer", fontFamily: "inherit" }}
-    >
-      <option value="">{method === "Sea" ? "🚢 Pick sea date" : "✈️ Pick air date"}</option>
-      {opts.map((d) => <option key={d} value={d}>{(method === "Sea" ? "🚢 Sea · " : "✈️ Air · ") + label(d)}</option>)}
-    </select>
   );
 }
 
@@ -39916,12 +39935,14 @@ function DestinationCell({
   restockSettings,
   onChange,
   departure,
+  onDepartureChange,
 }: {
   orderId: number;
   value: string;
   restockSettings: RestockSettings;
   onChange?: (next: string) => void;
   departure?: string | Date | null;
+  onDepartureChange?: (next: string | null) => void;
 }) {
   // Always editable. If the row has a live preorder, changing the destination
   // is allowed but the server posts an alert to admins (a preorder product's
@@ -39939,6 +39960,8 @@ function DestinationCell({
         emptyLabel="— Destination —"
         onChange={onChange}
         controlled
+        departure={departure}
+        onDepartureChange={onDepartureChange}
       />
     </div>
   );
