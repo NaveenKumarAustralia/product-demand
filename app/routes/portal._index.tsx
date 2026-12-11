@@ -26,6 +26,7 @@ import { getPreorderSellingPlanRegistryEntries } from "../preorder/preorder-sell
 import { marketFromDestination, calculatePreorderCapacity } from "../preorder/preorder-rules.server";
 import { releaseArrivedPreorders } from "../preorder/preorder-release.server";
 import { deactivatePreorderForDeletedBatch, reconcilePreorderForProduct } from "../preorder/preorder-reconcile.server";
+import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorder-inventory-policy.server";
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions } from "../variant-group";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
@@ -4352,6 +4353,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const srcLines = await tx.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
       await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: srcLines.reduce((s, l) => s + l.qtyOrdered, 0) } });
     });
+    // A split changes how many pieces this batch can still pre-order: re-apply
+    // "continue selling" for its sizes NOW (DENY if the batch is now full), so
+    // express / Shop Pay checkouts can't oversell in the gap. Fire-and-forget.
+    void reconcilePreorderInventoryPolicyForVariants(order.shop, order.lines.map((l) => String(l.variantId ?? "")).filter(Boolean))
+      .catch((e) => console.warn("[preorder] policy refresh after split failed:", e instanceof Error ? e.message : e));
     return jsonResponse({ ok: true, newOrderId: createdSplitId });
   }
 
@@ -4381,6 +4387,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         const srcLines = await tx.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
         await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: srcLines.reduce((s, l) => s + l.qtyOrdered, 0) } });
       });
+    }
+    {
+      const undone = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { shop: true, lines: { select: { variantId: true } } } }).catch(() => null);
+      if (undone) void reconcilePreorderInventoryPolicyForVariants(undone.shop, undone.lines.map((l) => String(l.variantId ?? "")).filter(Boolean))
+        .catch((e) => console.warn("[preorder] policy refresh after undo-split failed:", e instanceof Error ? e.message : e));
     }
     return jsonResponse({ ok: true });
   }
