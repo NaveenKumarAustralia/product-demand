@@ -1431,8 +1431,9 @@ function ensureFactoryPlanScheduler() {
       const amRan = (amRow?.value as { __ranAt?: string } | null)?.__ranAt;
       const amVer = (amRow?.value as { __version?: string } | null)?.__version;
       const amDue = !amRan || adelaideDateOf(amRan) !== now.date || amVer !== AUTO_MARK_VERSION;
-      if (amDue) await runAutoMarking().then((r) => console.log("[auto-mark] done", JSON.stringify(r))).catch((e) => console.warn("[auto-mark] failed", e));
-      if (amDue || !etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
+      // Koku 11 Dec 2026: no automatic morning run — he presses "Run marking" himself.
+      void amDue;
+      if (!etdRan || adelaideDateOf(etdRan) !== now.date || etdVer !== ETD_SCHEDULE_VERSION) await runAutoEtd().catch((e) => console.warn("[auto-etd] failed", e));
       if (builtAt && adelaideDateOf(builtAt) === now.date) return; // already built today (6 am or by hand)
       await buildFactoryPlan();
     } catch (e) {
@@ -3156,6 +3157,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const currentUser = getCurrentPortalUser(request, users);
   const canManageUsers = currentUser?.role === "superadmin" || currentUser?.role === "admin";
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
+
+  // Koku's manual "Run marking" button (Super Admin only): re-check every cut
+  // order by his rules now, then put the shipment dates on.
+  if (form.get("intent") === "run_auto_marking") {
+    if (currentUser?.role !== "superadmin") return jsonResponse({ ok: false, error: "Only the Super Admin can run this." });
+    const r = await runAutoMarking().catch((e) => ({ changed: 0, skipped: e instanceof Error ? e.message : String(e) }));
+    const etd = await runAutoEtd().catch(() => ({ updated: 0, skippedManual: 0 }));
+    console.log("[auto-mark] manual run", JSON.stringify(r), JSON.stringify(etd));
+    return jsonResponse({ ok: true, markingChanged: r.changed, skipped: r.skipped ?? null, datesUpdated: etd.updated });
+  }
 
   const updates: Record<string, unknown> = {};
 
@@ -18142,6 +18153,7 @@ export default function PortalDashboard() {
               style={{ ...s.usaStockNavButton, marginLeft: "auto" }}
               title="View products marked Send to USA as a picture grid"
             >🇺🇸 USA Stock</button>
+            {currentUser?.role === "superadmin" && <RunMarkingButton />}
           </div>
         )}
 
@@ -40153,6 +40165,29 @@ function RestockOptionChipDropdown({
       </button>
       {dropdown}
     </div>
+  );
+}
+
+// Super Admin only: run the destination marking + dates now (Koku, 11 Dec 2026).
+function RunMarkingButton() {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; markingChanged?: number; skipped?: string | null; datesUpdated?: number }>();
+  const busy = fetcher.state !== "idle";
+  const d = fetcher.data;
+  const msg = d ? (d.ok ? (d.skipped ? `Not run: ${d.skipped}` : `Done · ${d.markingChanged ?? 0} orders marked · ${d.datesUpdated ?? 0} dates`) : d.error ?? "Failed") : "";
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => {
+          if (!window.confirm("Re-check every cut order and mark Air / Sea / Keep at factory by your rules now? (Orders a person set or cleared are left alone.)")) return;
+          fetcher.submit({ intent: "run_auto_marking" }, { method: "post" });
+        }}
+        style={{ ...s.usaStockNavButton, background: busy ? "#e2e8f0" : "#0f172a", color: busy ? "#475569" : "#fff", cursor: busy ? "wait" : "pointer" }}
+        title="Re-check every cut order now and mark destinations + shipment dates by Koku's rules"
+      >{busy ? "⏳ Marking…" : "🚚 Run marking"}</button>
+      {msg && !busy && <span style={{ fontSize: 12, fontWeight: 700, color: d?.ok ? "#166534" : "#b91c1c" }}>{msg}</span>}
+    </span>
   );
 }
 
