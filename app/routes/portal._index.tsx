@@ -1104,7 +1104,7 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
 // Every cut order with a destination gets the day it must leave the factory,
 // so the stamp reads e.g. "Send to AU · Air · 25 Jan" and the factory knows what
 // to send when. Air shipments leave on the 10th and 25th of every month; sea
-// shipments on the fixed dates below. Australia (air): the last air shipment
+// shipments on the fixed dates below. (Air: every 15 days from 15 Dec.) Australia (air): the last air shipment
 // that still lands before the store runs out (stock ÷ daily sales, minus 5 days
 // flight and ~7 days to unload/load); if it's already short, the first air
 // shipment after it's ready. ETDs a person typed are never changed — only the
@@ -1117,7 +1117,7 @@ const SEA_SHIPMENTS: Record<string, string[]> = {
   aus_sea_jan: ["2027-01-25"],
 };
 const SEA_LATER = ["2027-03-15", "2027-08-05"];
-const ETD_SCHEDULE_VERSION = "2026-12-11b";
+const ETD_SCHEDULE_VERSION = "2026-12-11c";
 const USA_AIR = "2027-01-20";
 const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arrived_in_au", "cancelled"]);
 // Rough days of work left from each stage to Ready.
@@ -1126,16 +1126,14 @@ const ETD_DAYS_LEFT: Record<string, number> = {
   on_checking: 8, checking_done: 7, on_ironing: 6, ironing_done: 5, on_labelling: 4, labelling_done: 3, on_packing: 2, ready: 0,
 };
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
+// Air shipments every 15 days, counted from 15 Dec 2026 (15 Dec, 30 Dec,
+// 14 Jan, 29 Jan …) — Koku, 11 Dec 2026.
+const AIR_ANCHOR = Date.UTC(2026, 11, 15);
 function airSlotsBetween(from: Date, count = 30): Date[] {
   const out: Date[] = [];
-  let y = from.getUTCFullYear(), m = from.getUTCMonth();
-  while (out.length < count) {
-    for (const day of [10, 25]) {
-      const d = new Date(Date.UTC(y, m, day));
-      if (d.getTime() >= from.getTime()) out.push(d);
-    }
-    m++; if (m > 11) { m = 0; y++; }
-  }
+  const step = 15 * 86400000;
+  let t = AIR_ANCHOR + Math.max(0, Math.ceil((from.getTime() - AIR_ANCHOR) / step)) * step;
+  while (out.length < count) { out.push(new Date(t)); t += step; }
   return out;
 }
 function autoEtdFor(o: { supplierStatus: string; destination: string | null }, daysOfStock: number | null, now = new Date()): string | null {

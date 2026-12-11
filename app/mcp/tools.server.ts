@@ -98,7 +98,7 @@ const orderSelect = {
   id: true, shop: true, poNumber: true, supplier: true, productId: true, productTitle: true, productType: true,
   status: true, supplierStatus: true, priority: true, destination: true, eta: true, notes: true, factoryNotes: true,
   supplierNotes: true, totalQty: true, fabricName: true, metersPerPiece: true, fabricConsumed: true, fabricConsumedMeters: true,
-  productionDate: true, packingListId: true, createdAt: true, updatedAt: true,
+  productionDate: true, departureDate: true, packingListId: true, createdAt: true, updatedAt: true,
   lines: { select: { variantTitle: true, sku: true, qtyOrdered: true, qtyReceived: true, costPrice: true }, orderBy: { id: "asc" as const } },
 } as const;
 
@@ -127,6 +127,7 @@ function presentOrder(o: NonNullable<OrderRow>) {
     destination: o.destination,
     eta: o.eta?.toISOString().slice(0, 10) ?? null,
     production_date: o.productionDate?.toISOString().slice(0, 10) ?? null,
+    etd: o.departureDate?.toISOString().slice(0, 10) ?? null,
     total_qty: o.totalQty,
     sizes: o.lines.map((l) => ({ size: l.variantTitle, ordered: l.qtyOrdered, received: l.qtyReceived, cost_price: l.costPrice, sku: l.sku })),
     fabric: o.fabricName ? { name: o.fabricName, meters_per_piece: o.metersPerPiece, consumed: o.fabricConsumed, consumed_meters: o.fabricConsumedMeters } : null,
