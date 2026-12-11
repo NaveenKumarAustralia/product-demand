@@ -22,6 +22,13 @@ type FabricEntry = { name: string; meters: number; sheetName: string; fabricType
 
 // Verbatim port of buildFabricStockIndex(portal._index) — one entry per fabric
 // row in any stock / on-order sheet.
+/** Key for one fabric on the Fabric-in-Stock page: sheet + name + fabric type.
+ *  The page builds the same key per row to find its "N on order" chip. */
+export function fabricTypedKey(sheetName: string, name: string, fabricType: string): string {
+  const t = fabricType.trim().toLowerCase().replace(/\s+/g, " ");
+  return `${sheetName.trim().toLowerCase()}::${name.trim().toLowerCase()}##${t}`;
+}
+
 function buildFabricStockIndex(sheets: Array<{ gid: string; kind: string; name: string; headers: string[]; rows: string[][] }>): FabricEntry[] {
   const out: FabricEntry[] = [];
   for (const sheet of sheets) {
@@ -202,11 +209,23 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
 
     type Merged = { key: string; name: string; fabricType: string; inStock: number; onOrder: number; reserved: number; styleIds: Set<string>; styleMetersMap: Record<string, number> };
     const merged = new Map<string, Merged>();
+    // One print can be stocked in several base fabrics on the same sheet (Verdant
+    // in 60x60 AND in Rayon). Those are different fabrics: a style made in Rayon
+    // must not reserve, or show against, the 60x60 row. So the fabric TYPE is
+    // part of the key. Rows of the same name AND type still add together.
+    // Saved fabric picks use the pricing key (sheet::name, then ::1, ::2 for
+    // repeats), so remember which typed key each of those points at.
+    const pickKeyToKey = new Map<string, string>();
+    const pickOccurrences = new Map<string, number>();
     for (const e of stockIndex) {
       if (e.kind !== "stock") continue;
       const nameLower = e.name.trim().toLowerCase();
       if (!nameLower) continue;
-      const key = keyFor(e.sheetName, e.name);
+      const baseKey = keyFor(e.sheetName, e.name);
+      const key = fabricTypedKey(e.sheetName, e.name, e.fabricType ?? "");
+      const occ = pickOccurrences.get(baseKey) ?? 0;
+      pickOccurrences.set(baseKey, occ + 1);
+      pickKeyToKey.set(occ === 0 ? baseKey : `${baseKey}::${occ}`, key);
       let c = merged.get(key);
       if (!c) { c = { key, name: e.name, fabricType: e.fabricType ?? "", inStock: 0, onOrder: 0, reserved: 0, styleIds: new Set(), styleMetersMap: {} }; merged.set(key, c); }
       if (!c.fabricType && e.fabricType) c.fabricType = e.fabricType;
@@ -267,7 +286,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const st = (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? null;
       const sid = st?.id ?? null;
       let key = "";
-      const pin = mergeKeyOf(tfo[tl] ?? "");
+      const pinRaw = String(tfo[tl] ?? "").trim().toLowerCase();
+      const pin = pickKeyToKey.get(pinRaw) ?? pickKeyToKey.get(mergeKeyOf(pinRaw)) ?? "";
       if (pin && merged.has(pin)) key = pin;
       else key = autoPick(sid, tl);
       if (!key) return null;

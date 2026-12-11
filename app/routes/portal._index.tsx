@@ -33314,7 +33314,7 @@ function CombinedFabricRow({
   // Styles the fabric picks have assigned to THIS row (for the Products popup).
   const rowFabricKey = `${(entry.primarySheet.name ?? "").trim().toLowerCase()}::${fabricName.trim().toLowerCase()}`;
   const autoStyles = pinAssignments.get(rowFabricKey) ?? [];
-  const rowPending = pendingByKey[rowFabricKey];
+  const rowPending = pendingByKey[fabricTypedKey(entry.primarySheet.name ?? "", fabricName, entry.cells.fabricType?.value ?? "")];
   const moveTargets = sheets.filter((item) => item.gid !== primaryGid && !isHiddenFabricSheet(item.name));
   return (
     <tr style={{ ...s.row, ...(rowHeights[rowHeightKey] ? { height: rowHeights[rowHeightKey] } : {}) }}>
@@ -34527,6 +34527,13 @@ function compareFabricStyleUsage(a: FabricStyleUsage, b: FabricStyleUsage) {
 // fabric". So we can fill each fabric row's Products column automatically from
 // the picks instead of by hand. Assignments are keyed by the fabric row key
 // (sheetName::fabricName, occurrence suffix stripped).
+// Same key as fabricTypedKey in api.reorder-fabric (kept as a copy so this
+// browser code doesn't pull in that server route): one print stocked in two
+// base fabrics on one sheet (Verdant 60x60 + Verdant Rayon) is two fabrics.
+function fabricTypedKey(sheetName: string, name: string, fabricType: string): string {
+  const t = fabricType.trim().toLowerCase().replace(/\s+/g, " ");
+  return `${sheetName.trim().toLowerCase()}::${name.trim().toLowerCase()}##${t}`;
+}
 function computeFabricPinAssignments(productInfo: ProductInfo): Map<string, Array<{ styleId: string; styleName: string; meters: string }>> {
   const pins = productInfo.titleFabricOverrides ?? {};
   const styleOv = productInfo.titleStyleOverrides ?? {};
