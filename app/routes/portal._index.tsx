@@ -19236,18 +19236,6 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
         ) : (
           <div onClick={() => { setEditing(t.id); setEditText(t.text); }} style={{ fontSize: 15, color: t.done ? "#a8a29e" : "#1c1917", textDecoration: t.done ? "line-through" : "none", cursor: "text", wordBreak: "break-word" }}>{t.text}</div>
         )}
-        {(() => {
-          // Hand-off status: which step, who handed it over, what's next in its chain.
-          if (!t.history?.length || t.done) return null;
-          const chain = t.chainId ? chains.find((c) => c.id === t.chainId) : undefined;
-          const last = liveHandoffs(t).slice(-1)[0];
-          const nextStep = chain && t.step ? chain.steps[t.step] : undefined;
-          const bits = [
-            last && !t.done ? `handed over by ${last.by?.split(/\s+/)[0] ?? "someone"}` : null,
-            nextStep && !t.done ? `then: ${nextStep.text}${nextStep.personName ? ` (${nextStep.personName.split(/\s+/)[0]})` : ""}` : null,
-          ].filter(Boolean);
-          return bits.length ? <div style={{ fontSize: 12, color: "#0f766e", marginTop: 2 }}>{bits.join(" · ")}</div> : null;
-        })()}
         </div>
         {!t.done && (
           <div style={{ display: "flex", gap: 6, flexShrink: 0, justifyContent: "flex-end", alignItems: "center", marginTop: 1 }}>
@@ -19268,25 +19256,10 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
               return <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "date" ? null : { id: t.id, kind: "date" })} title={overdue ? "Overdue" : undefined} style={{ ...lineChip, background: overdue ? "#fee2e2" : t.due ? "#fdf0db" : "transparent", color: overdue ? "#b91c1c" : t.due ? "#b45309" : "#a8a29e" }}>📅 {t.due ? shortDate(t.due) : "Date"}{overdue ? " · overdue" : ""}</button>;
             })()}
             <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: peopleOf(t).length ? "#e0f2fe" : "transparent", color: peopleOf(t).length ? "#075985" : "#a8a29e" }}>@ {peopleOf(t).length ? peopleOf(t).map((p) => p.name.split(/\s+/)[0]).join(", ") : "Assign"}</button>
-            <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...lineChip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
-            {(() => {
-              // Undo my latest hand-off (while nobody has moved it on since).
-              const h = [...(t.history ?? [])].reverse().find((x) => x.kind !== "created");
-              if (!me || !h || h.kind !== "handoff" || h.byId !== me.id) return null;
-              return <button type="button" onClick={() => {
-                if (!window.confirm(`Undo handing this to ${h.to ?? "them"}? It comes back to you as “${h.step}”.`)) return;
-                post({ ...scope, intent: "collection_task_undo_handoff", taskId: t.id }, (ts) => ts.map((x) => {
-                  if (x.id !== t.id) return x;
-                  const back = h.prevAssignees?.length ? h.prevAssignees : [{ id: me.id, name: me.name }];
-                  const hist = (x.history ?? []).filter((y) => y !== h);
-                  return { ...x, text: h.step ?? x.text, due: h.prevDue ?? null, assignees: back, assigneeId: back[0]?.id ?? null, assigneeName: back[0]?.name ?? null, history: hist.length > 1 ? hist : [] };
-                }));
-              }} style={{ ...lineChip, background: "#fff", color: "#0f766e", border: "1px solid #99d5cd" }}>↶ Undo hand off</button>;
-            })()}
-            {me && liveHandoffs(t).length > 0 && peopleOf(t).some((p) => p.id === me.id) && (
-              <button type="button" onClick={() => { setSendBackFor(sendBackFor === t.id ? null : t.id); setSendBackNote(""); setHandoffFor(null); }} style={{ ...lineChip, background: "#fff", color: "#0f766e", border: "1px solid #99d5cd" }}>↩ Send back</button>
-            )}
-            <button type="button" onClick={() => { setHandoffFor(handoffFor === t.id ? null : t.id); setSendBackFor(null); setMenu(null); }} style={{ ...lineChip, background: "#0f766e", color: "#fff" }}>↪ Hand off</button>
+            {/* ▾ opens the to-do's drop-down: its history, replies, and Hand off / Send back / Undo. */}
+            <button type="button" aria-label={openReplies === t.id ? "Close" : "Open history, replies and hand off"} title="History, replies and hand off"
+              onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); if (openReplies === t.id) { setHandoffFor(null); setSendBackFor(null); } }}
+              style={{ ...lineChip, padding: "4px 10px", background: openReplies === t.id ? "#f5f5f4" : "transparent", color: "#78716c" }}>{(replies[t.id]?.length ?? 0) > 0 ? `💬 ${replies[t.id].length} ` : ""}{openReplies === t.id ? "▴" : "▾"}</button>
           </div>
         )}
         </div>
@@ -19315,8 +19288,30 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
                 <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{r.body}</div>
               </div>
             ))}
-            <MentionInput autoFocus value={replyDraft} onChange={setReplyDraft} onEnter={() => sendReply(t)} onEscape={() => setOpenReplies(null)} users={active}
+            <MentionInput value={replyDraft} onChange={setReplyDraft} onEnter={() => sendReply(t)} onEscape={() => setOpenReplies(null)} users={active}
               placeholder="Reply…  type @ to tag someone else" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 9px", fontSize: 13, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+            {!t.done && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {(() => {
+              // Undo my latest hand-off (while nobody has moved it on since).
+              const h = [...(t.history ?? [])].reverse().find((x) => x.kind !== "created");
+              if (!me || !h || h.kind !== "handoff" || h.byId !== me.id) return null;
+              return <button type="button" onClick={() => {
+                if (!window.confirm(`Undo handing this to ${h.to ?? "them"}? It comes back to you as “${h.step}”.`)) return;
+                post({ ...scope, intent: "collection_task_undo_handoff", taskId: t.id }, (ts) => ts.map((x) => {
+                  if (x.id !== t.id) return x;
+                  const back = h.prevAssignees?.length ? h.prevAssignees : [{ id: me.id, name: me.name }];
+                  const hist = (x.history ?? []).filter((y) => y !== h);
+                  return { ...x, text: h.step ?? x.text, due: h.prevDue ?? null, assignees: back, assigneeId: back[0]?.id ?? null, assigneeName: back[0]?.name ?? null, history: hist.length > 1 ? hist : [] };
+                }));
+              }} style={{ ...lineChip, fontSize: 13, minHeight: 26, background: "#fff", color: "#0f766e", border: "1px solid #99d5cd" }}>↶ Undo hand off</button>;
+            })()}
+            {me && liveHandoffs(t).length > 0 && peopleOf(t).some((p) => p.id === me.id) && (
+              <button type="button" onClick={() => { setSendBackFor(sendBackFor === t.id ? null : t.id); setSendBackNote(""); setHandoffFor(null); }} style={{ ...lineChip, fontSize: 13, minHeight: 26, background: "#fff", color: "#0f766e", border: "1px solid #99d5cd" }}>↩ Send back</button>
+            )}
+            <button type="button" onClick={() => { setHandoffFor(handoffFor === t.id ? null : t.id); setSendBackFor(null); setMenu(null); }} style={{ ...lineChip, fontSize: 13, minHeight: 26, background: "#0f766e", color: "#fff" }}>↪ Hand off</button>
+              </div>
+            )}
           </div>
         )}
         {handoffFor === t.id && !t.done && (
