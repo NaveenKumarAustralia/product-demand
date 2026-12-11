@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { VisionBoardV2Panel } from "../portal-vision-board";
 import { PreordersDashboard } from "../portal-preorders";
 import { CollectionCalendarPanel } from "../portal-collection-calendar";
-import { collectionCalendarPageData, saveCollectionRelease, deleteCollectionRelease } from "../collection-calendar.server";
+import { collectionCalendarPageData, saveCollectionRelease, deleteCollectionRelease, syncTileRelease, readCollectionCalendar } from "../collection-calendar.server";
 import { ProductionCutsPanel } from "../portal-production-cuts";
 import { pullShopifyProductFields } from "../collections-sync.server";
 import AiChat from "../ai/AiChat";
@@ -1884,6 +1884,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const factoryOps = page === "factory-ops" && canViewFactoryOps ? await buildFactoryOpsData() : null;
   // Collections → Yearly overview: same access as the Collections page.
   const canViewCollectionCalendar = Boolean(currentUser && (currentUser.role === "superadmin" || currentUser.pageAccess?.collections));
+  if (page === "collections-yearly" && canViewCollectionCalendar) await backfillTileReleases().catch((e) => console.warn("[release calendar backfill]", e));
   const collectionCalendar = page === "collections-yearly" && canViewCollectionCalendar ? await collectionCalendarPageData() : null;
   // JJ-only supplier lockdown: a non-admin user whose ONLY granted page is
   // "jj-restock" can never leave that page (nav already hides everything
@@ -7021,6 +7022,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       create: { key: COLLECTION_RELEASE_DATE_KEY, value: map },
       update: { value: map },
     });
+    // Same month shows up in Collections → Yearly overview automatically.
+    try {
+      const sheet = await prisma.collection.findUnique({ where: { id }, select: { name: true } });
+      await syncTileRelease({ source: `sheet:${id}`, month: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date.slice(0, 7) : null, name: sheet?.name ?? null, collectionId: id, by: currentUser?.name ?? null });
+    } catch (e) { console.warn("[release calendar sync]", e); }
     return null;
   }
   // "Pick image for cover" on a collection folder: model photos from its sheets.
@@ -7132,6 +7138,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       create: { key: COLLECTION_GROUPS_KEY, value: { groups } },
       update: { value: { groups } },
     });
+    // A folder's Release month also shows in Collections → Yearly overview.
+    try {
+      for (const g of groups) {
+        await syncTileRelease({ source: `group:${g.id}`, month: g.releaseDate ? g.releaseDate.slice(0, 7) : null, name: g.name || null, collectionId: g.collectionIds?.[0] ?? null, by: currentUser?.name ?? null });
+      }
+    } catch (e) { console.warn("[release calendar sync]", e); }
     return jsonResponse({ ok: true });
   }
   if (intent === "set_collection_tile_order") {
@@ -10023,6 +10035,24 @@ const COLLECTION_FABRIC_STATUS_KEY = "collections-fabric-status-v1";
 const COLLECTION_ORDER_STATUS_KEY = "collections-order-status-v1";
 // Per-collection expected release date (YYYY-MM-DD), keyed by collection id.
 const COLLECTION_RELEASE_DATE_KEY = "collections-release-date-v1";
+// Release months already set on tiles / folders before the yearly overview
+// synced with them: add any that are missing (only ones not there yet).
+async function backfillTileReleases(): Promise<void> {
+  const have = new Set((await readCollectionCalendar()).map((r) => r.source).filter(Boolean));
+  const dates = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_RELEASE_DATE_KEY }, select: { value: true } });
+  const map = (dates?.value && typeof dates.value === "object" && !Array.isArray(dates.value)) ? (dates.value as Record<string, string>) : {};
+  for (const [id, d] of Object.entries(map)) {
+    if (have.has(`sheet:${id}`) || !/^\d{4}-\d{2}/.test(d)) continue;
+    const sheet = await prisma.collection.findUnique({ where: { id: Number(id) }, select: { name: true } });
+    if (!sheet) continue;
+    await syncTileRelease({ source: `sheet:${id}`, month: d.slice(0, 7), name: sheet.name ?? null, collectionId: Number(id), by: null });
+  }
+  const groupsRow = await prisma.portalSetting.findUnique({ where: { key: COLLECTION_GROUPS_KEY }, select: { value: true } });
+  for (const g of normalizeCollectionGroups(groupsRow?.value)) {
+    if (!g.releaseDate || have.has(`group:${g.id}`)) continue;
+    await syncTileRelease({ source: `group:${g.id}`, month: g.releaseDate.slice(0, 7), name: g.name || null, collectionId: g.collectionIds?.[0] ?? null, by: null });
+  }
+}
 // How a collection travels to Australia: "auto" (default), "air" (5 days) or
 // "sea" (75 days). With the release month it gives every row's ETD (Koku,
 // 10 Dec 2026). Auto = try sea first: if the order can still be made (~30 days)

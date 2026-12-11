@@ -27,6 +27,10 @@ export type CollectionRelease = {
   createdBy: string | null;
   updatedAt: string;
   updatedBy: string | null;
+  // Set when the release came from a collection tile's / folder's Release
+  // month ("sheet:<id>" or "group:<id>"), so the tile and this calendar stay
+  // in step without typing it twice (Koku, 11 Dec 2026).
+  source?: string | null;
 };
 
 export async function readCollectionCalendar(): Promise<CollectionRelease[]> {
@@ -128,4 +132,32 @@ export async function collectionCalendarData() {
 export async function collectionCalendarPageData() {
   const [base, releaseProducts] = await Promise.all([collectionCalendarData(), productsByRelease().catch(() => ({}))]);
   return { ...base, releaseProducts };
+}
+
+
+// Release month picked on a collection tile (sheet) or folder (group): keep ONE
+// matching release line in the yearly overview. Setting a month adds or moves
+// it; clearing the month removes the line it added. Lines people typed in the
+// overview themselves are never touched.
+export async function syncTileRelease(opts: { source: string; month: string | null; name: string | null; collectionId: number | null; by: string | null }): Promise<void> {
+  const releases = await readCollectionCalendar();
+  const idx = releases.findIndex((r) => r.source === opts.source);
+  const month = opts.month && /^\d{4}-(0[1-9]|1[0-2])$/.test(opts.month) ? opts.month : null;
+  const now = new Date().toISOString();
+  if (!month) {
+    if (idx >= 0) await write(releases.filter((_, i) => i !== idx));
+    return;
+  }
+  if (idx >= 0) {
+    const cur = releases[idx];
+    const keepDate = cur.date && cur.date.slice(0, 7) === month ? cur.date : null;
+    const next = { ...cur, month, date: keepDate, name: opts.name ?? cur.name, collectionId: opts.collectionId ?? cur.collectionId, updatedAt: now, updatedBy: opts.by };
+    await write(releases.map((r, i) => (i === idx ? next : r)));
+    return;
+  }
+  await write([...releases, {
+    id: `rel-${randomUUID().slice(0, 8)}`, month, date: null, name: opts.name, release: null,
+    collectionId: opts.collectionId, products: [], notes: "", createdAt: now, createdBy: opts.by, updatedAt: now, updatedBy: opts.by,
+    source: opts.source,
+  }]);
 }
