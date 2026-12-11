@@ -41567,6 +41567,9 @@ function FactoryOrderTable({
     const rest = keysNow.filter((k) => !selectedKeys.has(k));
     const at = target === "top" ? 0 : target === "bottom" ? rest.length : Math.max(0, Math.min(rest.length, Math.round(target) - 1));
     reorder.save([...rest.slice(0, at), ...picked, ...rest.slice(at)], picked);
+    // Clear the ticks once the rows have moved, so they don't have to be
+    // unticked by hand every time.
+    setSelectedKeys(new Set());
   };
   const commitMovePos = () => {
     const pos = Number(movePos.trim());
