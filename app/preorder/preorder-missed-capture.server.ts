@@ -97,7 +97,7 @@ export async function captureMissedPreorders(opts: { days?: number; apply?: bool
   }
   if (!variantToBatches.size) return { scannedOrders: 0, candidates: [], converted: 0, errors: [], applied: apply, skippedNoScope: false };
 
-  const reserved = await prisma.preorderReservation.findMany({ where: { status: "reserved" }, select: { shopifyLineItemId: true } });
+  const reserved = await prisma.preorderReservation.findMany({ where: { status: { in: ["reserved", "stock"] } }, select: { shopifyLineItemId: true } });
   const reservedLineIds = new Set(reserved.map((r) => r.shopifyLineItemId));
 
   const sinceIso = new Date(Date.now() - days * 86400000).toISOString();

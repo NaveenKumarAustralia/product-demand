@@ -118,9 +118,13 @@ export async function resplitHeldPreorderOrders(opts: { apply?: boolean } = {}):
 // Any Shopify read error for a size → that size is skipped (change nothing).
 export async function syncPreorderHoldsWithShelf(opts: { orderId?: string; variantNums?: string[] } = {}): Promise<{ releasedOrders: number; reheldOrders: number; closedStale: number; errors: number; skippedNoScope: boolean }> {
   const result = { releasedOrders: 0, reheldOrders: 0, closedStale: 0, errors: 0, skippedNoScope: false };
+  // "reserved" = waiting on its batch (counts against batch room).
+  // "stock"    = released because a SHELF piece covers it (no longer uses the
+  //              batch's room) but not shipped yet — still watched, so it can be
+  //              re-held (and re-booked to the batch) if the shelf comes up short.
   const all = await prisma.preorderReservation.findMany({
-    where: { status: "reserved", releasedAt: null, fulfilledAt: null },
-    select: { id: true, shop: true, shopifyOrderId: true, shopifyLineItemId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, readyAt: true },
+    where: { status: { in: ["reserved", "stock"] }, releasedAt: null, fulfilledAt: null },
+    select: { id: true, shop: true, shopifyOrderId: true, shopifyLineItemId: true, supplierOrderId: true, variantId: true, market: true, quantity: true, readyAt: true, status: true },
   });
   // Event-driven run (one size changed): only that size, plus every other size
   // of the orders it touches, so a multi-size order is still judged whole.
@@ -205,15 +209,22 @@ export async function syncPreorderHoldsWithShelf(opts: { orderId?: string; varia
     const allShip = live.every((r) => verdict.get(String(r.shopifyLineItemId).replace(/[^0-9]/g, "")) === "ships");
     const readyTags = Array.from(new Set(live.map((r) => `pre-order-ready-batch-${r.supplierOrderId}`)));
     try {
+      // Older releases (before this change) kept status "reserved" and kept
+      // using batch room. If their piece is on the shelf, move them to "stock".
+      const legacy = released.filter((r) => r.status === "reserved" && verdict.get(String(r.shopifyLineItemId).replace(/[^0-9]/g, "")) === "ships");
+      if (legacy.length && !held.length) {
+        await prisma.preorderReservation.updateMany({ where: { id: { in: legacy.map((r) => r.id) } }, data: { status: "stock" } });
+      }
       if (held.length && allShip && !anyUnknown) {
         await releaseOrderPreorderHolds(shop, token, orderId);
         await addOrderTags(shop, token, orderId, readyTags);
         await removeOrderTags(shop, token, orderId, ["pre-order-hold"]);
-        await prisma.preorderReservation.updateMany({ where: { id: { in: held.map((r) => r.id) } }, data: { readyAt: new Date() } });
+        // The piece comes off the shelf, not out of the batch → free the batch room.
+        await prisma.preorderReservation.updateMany({ where: { id: { in: held.map((r) => r.id) } }, data: { readyAt: new Date(), status: "stock" } });
         result.releasedOrders += 1;
         console.log(`[preorder shelf] ${shop} order ${orderId}: RELEASED — shelf covers it (FIFO).`);
       } else if (released.length && !allShip) {
-        await prisma.preorderReservation.updateMany({ where: { id: { in: live.map((r) => r.id) } }, data: { readyAt: null } });
+        await prisma.preorderReservation.updateMany({ where: { id: { in: live.map((r) => r.id) } }, data: { readyAt: null, status: "reserved" } });
         const { wholeOrderHeld } = await holdAllReservedPreorderLines(shop, token, orderId);
         await removeOrderTags(shop, token, orderId, readyTags).catch(() => undefined);
         if (wholeOrderHeld) await addOrderTags(shop, token, orderId, ["pre-order-hold"]);
