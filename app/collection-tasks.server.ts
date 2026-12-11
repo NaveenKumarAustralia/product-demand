@@ -51,6 +51,9 @@ export type TaskHistoryEntry = {
   to?: string | null;
   next?: string | null;       // the step handed on
   note?: string | null;
+  // On a hand-off: who had it and its due date before, so it can be undone.
+  prevAssignees?: Array<{ id: string; name: string }>;
+  prevDue?: string | null;
 };
 
 // A saved chain of steps that hand on from person to person

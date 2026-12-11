@@ -4854,7 +4854,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // links to a collection or print sheet, the ping is posted as a note there
   // (so it shows in that place's notes and the bell opens it); otherwise it's
   // the usual to-do ping, which opens the to-do list.
-  if (intent === "collection_task_handoff" || intent === "collection_task_sendback") {
+  if (intent === "collection_task_handoff" || intent === "collection_task_sendback" || intent === "collection_task_undo_handoff") {
     if (!currentUser) return null;
     const taskId = String(form.get("taskId") ?? "").trim();
     const tasks = await readAllCollectionTasks();
@@ -4866,18 +4866,42 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const history: TaskHistoryEntry[] = [...(prev.history ?? [])];
     if (!history.length) history.push({ at: prev.createdAt, kind: "created", byId: null, by: prev.createdBy, step: prev.text });
     let to: { id: string; name: string } | null = null;
-    const next: CollectionTask = { ...prev };
+    // The name now lives in the text itself (an earlier version kept it apart).
+    const next: CollectionTask = { ...prev, text: prev.title && prev.title !== prev.text ? `${prev.title}: ${prev.text}` : prev.text };
+    delete next.title;
+    if (intent === "collection_task_undo_handoff") {
+      // Undo my last hand-off: back to how it was before, as if never handed off.
+      let k = history.length - 1;
+      while (k >= 0 && history[k].kind !== "handoff") k--;
+      const h = history[k];
+      if (!h || h.byId !== currentUser.id || history.slice(k + 1).some((x) => x.kind !== "created")) {
+        return jsonResponse({ ok: false, error: "Only your latest hand-off can be undone, before anyone else moves it on." });
+      }
+      const prevPeople = h.prevAssignees?.length ? h.prevAssignees : [{ id: currentUser.id, name: currentUser.name }];
+      Object.assign(next, { text: h.step ?? next.text, due: h.prevDue ?? null, step: Math.max(1, (prev.step ?? 2) - 1),
+        assignees: prevPeople, assigneeId: prevPeople[0]?.id ?? null, assigneeName: prevPeople[0]?.name ?? null, done: false, doneAt: null });
+      history.splice(k, 1);
+      next.history = history.length > 1 ? history : [];
+      tasks[idx] = next;
+      await writeAllCollectionTasks(tasks);
+      // Take back the unread ping it sent.
+      if (h.toId && h.toId !== currentUser.id) {
+        await prisma.portalMessage.deleteMany({ where: { userId: h.toId, readAt: null, fromName: currentUser.name,
+          body: { startsWith: "Handed to you:" }, createdAt: { gte: new Date(Date.parse(h.at) - 60_000) } } }).catch(() => null);
+      }
+      return jsonResponse({ ok: true, task: next });
+    }
     if (intent === "collection_task_handoff") {
       const toId = String(form.get("toId") ?? "").trim();
       const u = users.find((x) => x.id === toId && (x as { active?: boolean }).active !== false);
       if (!u) return jsonResponse({ ok: false, error: "Pick who it goes to." });
       const nextStep = String(form.get("nextStep") ?? "").trim().slice(0, 500);
       if (!nextStep) return jsonResponse({ ok: false, error: "Write their next step." });
-      const title = String(form.get("title") ?? "").trim().slice(0, 200) || prev.title || prev.text;
       const dueRaw = String(form.get("due") ?? "").trim();
       to = { id: u.id, name: u.name };
-      history.push({ at: now, kind: "handoff", byId: currentUser.id, by: currentUser.name, step: prev.text, toId: u.id, to: u.name, next: nextStep, note });
-      Object.assign(next, { title, text: nextStep, step: (prev.step ?? 1) + 1, due: /^\d{4}-\d{2}-\d{2}$/.test(dueRaw) ? dueRaw : null,
+      history.push({ at: now, kind: "handoff", byId: currentUser.id, by: currentUser.name, step: next.text, toId: u.id, to: u.name, next: nextStep, note,
+        prevAssignees: taskAssignees(prev), prevDue: prev.due });
+      Object.assign(next, { text: nextStep, step: (prev.step ?? 1) + 1, due: /^\d{4}-\d{2}-\d{2}$/.test(dueRaw) ? dueRaw : null,
         assignees: [to], assigneeId: u.id, assigneeName: u.name, done: false, doneAt: null });
     } else {
       // Back to whoever handed it over (the last hand-off still standing), at their step.
@@ -4897,7 +4921,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
     // Ping the new person (and keep a read copy for the sender, like notes do).
     if (to && to.id !== currentUser.id) {
-      const what = next.title && next.title !== next.text ? `${next.title}: ${next.text}` : next.text;
+      const what = next.text;
       const body = intent === "collection_task_handoff"
         ? `Handed to you: ${what}${note ? `\n“${note}”` : ""}`
         : `Sent back to you: ${what}${note ? `\n“${note}”` : ""}`;
@@ -4981,7 +5005,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const now = new Date().toISOString();
     const task: CollectionTask = {
       id: `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-      scopeType, scopeId, scopeName, text: first.text, title, step: 1, chainId: chain.id,
+      scopeType, scopeId, scopeName, text: `${title}: ${first.text}`, step: 1, chainId: chain.id,
       assigneeId: who.id, assigneeName: who.name, assignees: [{ id: who.id, name: who.name }],
       due: null, done: false, doneAt: null, imageKey: null, createdBy: currentUser.name, createdAt: now,
       history: [{ at: now, kind: "created", byId: currentUser.id, by: currentUser.name, step: first.text, note: `Started from the chain “${chain.name}”` }],
@@ -4993,7 +5017,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await prisma.portalMessage.create({ data: {
         userId: who.id, userName: who.name, orderId: scopeType === "collection" ? (Number(scopeId) || 0) : 0,
         entityType: "collection_task", entityKey: `${scopeType}:${scopeId}`, field: "task",
-        fromName: currentUser.name, productTitle: scopeName, body: `Task: ${title}: ${first.text}`,
+        fromName: currentUser.name, productTitle: scopeName, body: `Task: ${task.text}`,
       } }).catch(() => null);
     }
     return jsonResponse({ ok: true, task });
@@ -19010,7 +19034,8 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
 type ChecklistTask = { id: string; text: string; done: boolean; due: string | null; assigneeId: string | null; assigneeName: string | null; assignees?: Array<{ id: string; name: string }>; createdBy?: string | null;
   title?: string | null; step?: number; chainId?: string | null; history?: TaskHistoryItem[] };
 // Hand off: one line of a to-do's history, and a saved chain of steps.
-type TaskHistoryItem = { at: string; kind: "created" | "handoff" | "sent_back" | "done"; byId: string | null; by: string | null; step?: string | null; toId?: string | null; to?: string | null; next?: string | null; note?: string | null };
+type TaskHistoryItem = { at: string; kind: "created" | "handoff" | "sent_back" | "done"; byId: string | null; by: string | null; step?: string | null; toId?: string | null; to?: string | null; next?: string | null; note?: string | null;
+  prevAssignees?: Array<{ id: string; name: string }>; prevDue?: string | null };
 type TodoChainItem = { id: string; name: string; steps: Array<{ text: string; personId: string | null; personName: string | null }>; uses?: number };
 // The hand-offs still standing (a Send back cancels the one before it).
 const liveHandoffs = (t: ChecklistTask): TaskHistoryItem[] => {
@@ -19087,11 +19112,8 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
 }) {
   const { tasks, replies, chains, post } = useCollectionChecklist(groupId);
   const [justMine, setJustMine] = useState(false);
-  // "Handed off by me": open to-dos I passed on, to see where they're up to.
-  const [handedByMe, setHandedByMe] = useState(false);
   const me = (useLoaderData<typeof loader>() as { currentUser?: PortalUser | null }).currentUser ?? null;
   const [handoffFor, setHandoffFor] = useState<string | null>(null);
-  const [historyFor, setHistoryFor] = useState<string | null>(null);
   const [sendBackFor, setSendBackFor] = useState<string | null>(null);
   const [sendBackNote, setSendBackNote] = useState("");
   // After a hand-off that isn't from a chain: offer to save its steps as one.
@@ -19174,9 +19196,7 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
       open = open.filter((t) => peopleOf(t).some((p) => p.id === todo.currentUserId) || (!peopleOf(t).length && (t.createdBy ?? "").trim().toLowerCase() === meName));
     }
   }
-  if (handedByMe && me) {
-    open = open.filter((t) => (t.history ?? []).some((h) => h.kind === "handoff" && h.byId === me.id) && !peopleOf(t).some((p) => p.id === me.id));
-  }
+
   const dropOn = (targetId: string) => {
     if (!todo || !dragId || dragId === targetId) return;
     const ids = (tasks ?? []).filter((t) => !t.done).map((t) => t.id);
@@ -19214,16 +19234,15 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
             onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setEditing(null); }}
             style={{ width: "100%", border: "none", outline: "none", background: "transparent", fontSize: 15, fontFamily: "inherit", padding: 0, color: "#1c1917" }} />
         ) : (
-          <div onClick={() => { setEditing(t.id); setEditText(t.text); }} style={{ fontSize: 15, color: t.done ? "#a8a29e" : "#1c1917", textDecoration: t.done ? "line-through" : "none", cursor: "text", wordBreak: "break-word" }}>{t.title && t.title !== t.text && <span style={{ fontWeight: 700 }}>{t.title}: </span>}{t.text}</div>
+          <div onClick={() => { setEditing(t.id); setEditText(t.text); }} style={{ fontSize: 15, color: t.done ? "#a8a29e" : "#1c1917", textDecoration: t.done ? "line-through" : "none", cursor: "text", wordBreak: "break-word" }}>{t.text}</div>
         )}
         {(() => {
           // Hand-off status: which step, who handed it over, what's next in its chain.
-          if (!t.step && !t.history?.length) return null;
+          if (!t.history?.length || t.done) return null;
           const chain = t.chainId ? chains.find((c) => c.id === t.chainId) : undefined;
           const last = liveHandoffs(t).slice(-1)[0];
           const nextStep = chain && t.step ? chain.steps[t.step] : undefined;
           const bits = [
-            t.step ? (chain ? `Step ${t.step} of ${chain.steps.length}` : `Step ${t.step}`) : null,
             last && !t.done ? `handed over by ${last.by?.split(/\s+/)[0] ?? "someone"}` : null,
             nextStep && !t.done ? `then: ${nextStep.text}${nextStep.personName ? ` (${nextStep.personName.split(/\s+/)[0]})` : ""}` : null,
           ].filter(Boolean);
@@ -19250,9 +19269,20 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
             })()}
             <button type="button" onClick={() => setMenu(menu?.id === t.id && menu.kind === "person" ? null : { id: t.id, kind: "person" })} style={{ ...lineChip, background: peopleOf(t).length ? "#e0f2fe" : "transparent", color: peopleOf(t).length ? "#075985" : "#a8a29e" }}>@ {peopleOf(t).length ? peopleOf(t).map((p) => p.name.split(/\s+/)[0]).join(", ") : "Assign"}</button>
             <button type="button" onClick={() => { setOpenReplies(openReplies === t.id ? null : t.id); setReplyDraft(""); }} style={{ ...lineChip, background: (replies[t.id]?.length ?? 0) > 0 ? "#f5f5f4" : "transparent", color: (replies[t.id]?.length ?? 0) > 0 ? "#44403c" : "#a8a29e" }}>💬 {(replies[t.id]?.length ?? 0) > 0 ? replies[t.id].length : "Reply"} {openReplies === t.id ? "▴" : "▾"}</button>
-            {(t.history?.length ?? 0) > 1 && (
-              <button type="button" onClick={() => setHistoryFor(historyFor === t.id ? null : t.id)} style={{ ...lineChip, background: historyFor === t.id ? "#f5f5f4" : "transparent", color: "#57534e" }}>🕘 History</button>
-            )}
+            {(() => {
+              // Undo my latest hand-off (while nobody has moved it on since).
+              const h = [...(t.history ?? [])].reverse().find((x) => x.kind !== "created");
+              if (!me || !h || h.kind !== "handoff" || h.byId !== me.id) return null;
+              return <button type="button" onClick={() => {
+                if (!window.confirm(`Undo handing this to ${h.to ?? "them"}? It comes back to you as “${h.step}”.`)) return;
+                post({ ...scope, intent: "collection_task_undo_handoff", taskId: t.id }, (ts) => ts.map((x) => {
+                  if (x.id !== t.id) return x;
+                  const back = h.prevAssignees?.length ? h.prevAssignees : [{ id: me.id, name: me.name }];
+                  const hist = (x.history ?? []).filter((y) => y !== h);
+                  return { ...x, text: h.step ?? x.text, due: h.prevDue ?? null, assignees: back, assigneeId: back[0]?.id ?? null, assigneeName: back[0]?.name ?? null, history: hist.length > 1 ? hist : [] };
+                }));
+              }} style={{ ...lineChip, background: "#fff", color: "#0f766e", border: "1px solid #99d5cd" }}>↶ Undo hand off</button>;
+            })()}
             {me && liveHandoffs(t).length > 0 && peopleOf(t).some((p) => p.id === me.id) && (
               <button type="button" onClick={() => { setSendBackFor(sendBackFor === t.id ? null : t.id); setSendBackNote(""); setHandoffFor(null); }} style={{ ...lineChip, background: "#fff", color: "#0f766e", border: "1px solid #99d5cd" }}>↩ Send back</button>
             )}
@@ -19263,6 +19293,21 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
         {/* Replies drop-down: the thread under this note; @name in a reply pings that person. */}
         {openReplies === t.id && (
           <div style={{ marginTop: 6, marginLeft: 2, paddingLeft: 10, borderLeft: "2px solid #f3ead3", display: "flex", flexDirection: "column", gap: 6 }}>
+            {(t.history?.length ?? 0) > 1 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingBottom: 6, borderBottom: "1px dashed #e7e5e4" }}>
+            {(t.history ?? []).map((h, k) => (
+              <div key={k} style={{ fontSize: 13, color: "#292524" }}>
+                <b>{h.by ?? "Someone"}</b>{" "}
+                {h.kind === "created" ? <>made the to-do{h.step ? <>: {h.step}</> : null}</>
+                  : h.kind === "handoff" ? <>finished “{h.step}” and handed it to <b>{h.to}</b>: {h.next}</>
+                  : h.kind === "sent_back" ? <>sent it back to <b>{h.to}</b> from “{h.step}”</>
+                  : <>finished “{h.step}”</>}
+                <span style={{ color: "#a8a29e", fontSize: 11, marginLeft: 6 }}>{new Date(h.at).toLocaleString("en-AU", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
+                {h.note && <div style={{ color: "#57534e", whiteSpace: "pre-wrap" }}>“{h.note}”</div>}
+              </div>
+            ))}
+          </div>
+        )}
             {(replies[t.id] ?? []).map((r) => (
               <div key={r.id} style={{ fontSize: 13, color: "#292524" }}>
                 <span style={{ fontWeight: 700 }}>{r.fromName ?? "Someone"}</span>
@@ -19280,13 +19325,13 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
               const u = active.find((x) => x.id === f.toId);
               const now = new Date().toISOString();
               post({ ...scope, intent: "collection_task_handoff", taskId: t.id, ...f }, (ts) => ts.map((x) => x.id !== t.id ? x : {
-                ...x, title: f.title || x.title || x.text, text: f.nextStep, step: (x.step ?? 1) + 1, due: f.due || null,
+                ...x, title: null, text: f.nextStep, step: (x.step ?? 1) + 1, due: f.due || null,
                 assignees: u ? [{ id: u.id, name: u.name }] : [], assigneeId: u?.id ?? null, assigneeName: u?.name ?? null,
                 history: [...(x.history?.length ? x.history : [{ at: now, kind: "created" as const, byId: null, by: x.createdBy ?? null, step: x.text }]),
-                  { at: now, kind: "handoff" as const, byId: me?.id ?? null, by: me?.name ?? null, step: x.text, toId: u?.id ?? null, to: u?.name ?? null, next: f.nextStep, note: f.note || null }],
+                  { at: now, kind: "handoff" as const, byId: me?.id ?? null, by: me?.name ?? null, step: x.text, toId: u?.id ?? null, to: u?.name ?? null, next: f.nextStep, note: f.note || null, prevAssignees: peopleOf(x), prevDue: x.due }],
               }));
               setHandoffFor(null);
-              if (!t.chainId) { setOfferChain({ taskId: t.id, to: u?.name ?? "them", steps: `${t.text} → ${f.nextStep}` }); setChainName(f.title || t.title || ""); }
+              if (!t.chainId) { setOfferChain({ taskId: t.id, to: u?.name ?? "them", steps: `${t.text} → ${f.nextStep}` }); setChainName(""); }
             }} />
         )}
         {sendBackFor === t.id && !t.done && (() => {
@@ -19310,21 +19355,6 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
             </div>
           );
         })()}
-        {historyFor === t.id && (
-          <div style={{ marginTop: 6, marginLeft: 2, paddingLeft: 10, borderLeft: "2px solid #cfe9e4", display: "flex", flexDirection: "column", gap: 5 }}>
-            {(t.history ?? []).map((h, k) => (
-              <div key={k} style={{ fontSize: 13, color: "#292524" }}>
-                <b>{h.by ?? "Someone"}</b>{" "}
-                {h.kind === "created" ? <>made the to-do{h.step ? <>: {h.step}</> : null}</>
-                  : h.kind === "handoff" ? <>finished “{h.step}” and handed it to <b>{h.to}</b>: {h.next}</>
-                  : h.kind === "sent_back" ? <>sent it back to <b>{h.to}</b> from “{h.step}”</>
-                  : <>finished “{h.step}”</>}
-                <span style={{ color: "#a8a29e", fontSize: 11, marginLeft: 6 }}>{new Date(h.at).toLocaleString("en-AU", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
-                {h.note && <div style={{ color: "#57534e", whiteSpace: "pre-wrap" }}>“{h.note}”</div>}
-              </div>
-            ))}
-          </div>
-        )}
         {menu?.id === t.id && menu.kind === "date" && (
           <div style={{ marginTop: 6, display: "flex", gap: 6, alignItems: "center", justifyContent: "flex-end" }}>
             <input type="date" autoFocus defaultValue={t.due ?? ""} onChange={(e) => { update(t.id, { due: e.target.value }); setMenu(null); }} style={{ border: "1px solid #e7e5e4", borderRadius: 6, padding: "4px 6px", fontSize: 13 }} />
@@ -19389,10 +19419,9 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             {todo && (
               <div style={{ display: "inline-flex", border: "1px solid #eadfc2", borderRadius: 999, overflow: "hidden" }}>
-                {([["all", "Everyone"], ["mine", "Just mine"], ["handed", "Handed off by me"]] as const).map(([k, label]) => {
-                  const on = k === "handed" ? handedByMe : k === "mine" ? justMine && !handedByMe : !justMine && !handedByMe;
-                  return <button key={k} type="button" onClick={() => { setJustMine(k === "mine"); setHandedByMe(k === "handed"); }} style={{ border: "none", padding: "5px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer", background: on ? "#e0a82e" : "#fffdf7", color: on ? "#fff" : "#92400e" }}>{label}</button>;
-                })}
+                {([["all", "Everyone"], ["mine", "Just mine"]] as const).map(([k, label]) => (
+                  <button key={k} type="button" onClick={() => setJustMine(k === "mine")} style={{ border: "none", padding: "5px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer", background: (k === "mine") === justMine ? "#e0a82e" : "#fffdf7", color: (k === "mine") === justMine ? "#fff" : "#92400e" }}>{label}</button>
+                ))}
               </div>
             )}
             {onClose && <button type="button" onClick={onClose} style={{ background: "transparent", border: "none", color: "#a8a29e", fontSize: 14, cursor: "pointer" }}>Done</button>}
@@ -19415,7 +19444,6 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
         </div>
         {chainsOpen && <TodoChainsPanel chains={chains} users={active} post={post} scope={scope} onStarted={() => setChainsOpen(false)} />}
         {tasks === null && <div style={{ color: "#a8a29e", fontSize: 14 }}>Loading…</div>}
-        {handedByMe && tasks !== null && !open.length && <div style={{ color: "#a8a29e", fontSize: 14, padding: "8px 0" }}>Nothing you've handed off is still open.</div>}
         {open.map(line)}
         <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
           <span style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px dashed #e7d8a8", flexShrink: 0 }} />
@@ -19456,11 +19484,10 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
 // person from the chain; both can be changed.
 function HandOffPanel({ task, users, chains, me, onCancel, onHandOff }: {
   task: ChecklistTask; users: PortalUser[]; chains: TodoChainItem[]; me: PortalUser | null; onCancel: () => void;
-  onHandOff: (f: { title: string; note: string; toId: string; nextStep: string; due: string }) => void;
+  onHandOff: (f: { note: string; toId: string; nextStep: string; due: string }) => void;
 }) {
   const chain = task.chainId ? chains.find((c) => c.id === task.chainId) : undefined;
   const planned = chain && task.step ? chain.steps[task.step] : undefined;
-  const [title, setTitle] = useState(task.title || task.text);
   const [note, setNote] = useState("");
   const [toId, setToId] = useState<string>(planned?.personId ?? "");
   const [nextStep, setNextStep] = useState(planned?.text ?? "");
@@ -19476,9 +19503,6 @@ function HandOffPanel({ task, users, chains, me, onCancel, onHandOff }: {
   return (
     <div style={{ marginTop: 8, padding: "14px 16px", background: "#f7fcfb", border: "1px solid #99d5cd", borderRadius: 12, display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ fontSize: 15, fontWeight: 800, color: "#134e4a" }}>Hand off</div>
-      <label style={label}>Task
-        <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Red Tiger 4040: new order" style={input} />
-      </label>
       <div style={{ ...label, background: "#e6f4f1", borderRadius: 8, padding: "8px 10px" }}>
         <span>✓ My step is done: <span style={{ fontWeight: 400 }}>{task.text}</span></span>
         <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note for the next person (optional)" style={input} />
@@ -19489,8 +19513,8 @@ function HandOffPanel({ task, users, chains, me, onCancel, onHandOff }: {
           {!everyone && users.some((u) => !isCorePerson(u) && u.id !== me?.id) && <button type="button" onClick={() => setEveryone(true)} style={{ ...pill(false), background: "#f5f5f4", color: "#57534e" }}>+ Anyone else</button>}
         </div>
       </div>
-      <label style={label}>Their next step{planned ? <span style={{ fontWeight: 400, color: "#78716c" }}>Filled in from the chain “{chain?.name}”. Change it if you need to.</span> : null}
-        <input value={nextStep} onChange={(e) => setNextStep(e.target.value)} placeholder="e.g. Add quantities and work out how much fabric to order" style={input} />
+      <label style={label}>Their to-do<span style={{ fontWeight: 400, color: "#78716c" }}>{planned ? `Filled in from the chain “${chain?.name}”. ` : ""}This replaces the to-do's wording.</span>
+        <input value={nextStep} onChange={(e) => setNextStep(e.target.value)} placeholder="e.g. Green Tiger 60 x 60: add quantities and place order" style={input} />
       </label>
       <label style={{ ...label, width: 200 }}>Due date (optional)
         <input type="date" value={due} onChange={(e) => setDue(e.target.value)} style={input} />
@@ -19498,7 +19522,7 @@ function HandOffPanel({ task, users, chains, me, onCancel, onHandOff }: {
       <div style={{ fontSize: 12, color: "#78716c" }}>{to ? `${to.name.split(/\s+/)[0]} gets a ping in their notes, linked to the same place as this to-do.` : "Pick who it goes to."}</div>
       <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
         <button type="button" onClick={onCancel} style={{ ...pill(false), background: "#f5f5f4", color: "#57534e" }}>Cancel</button>
-        <button type="button" disabled={!ready} onClick={() => onHandOff({ title: title.trim(), note: note.trim(), toId, nextStep: nextStep.trim(), due })}
+        <button type="button" disabled={!ready} onClick={() => onHandOff({ note: note.trim(), toId, nextStep: nextStep.trim(), due })}
           style={{ ...pill(true), padding: "7px 16px", fontSize: 14, background: ready ? "#0f766e" : "#9ccfc8", cursor: ready ? "pointer" : "default" }}>{to ? `Hand off to ${to.name.split(/\s+/)[0]}` : "Hand off"}</button>
       </div>
     </div>
@@ -19538,7 +19562,7 @@ function TodoChainsPanel({ chains, users, post, scope, onStarted }: {
               <button type="button" disabled={!title.trim()} onClick={() => {
                 const who = c.steps[0].personId ? users.find((u) => u.id === c.steps[0].personId) : undefined;
                 post({ ...scope, intent: "todo_chain_start", chainId: c.id, title: title.trim() }, (ts) => [...ts, {
-                  id: `tmp_${Date.now().toString(36)}`, text: c.steps[0].text, title: title.trim(), step: 1, chainId: c.id, done: false, due: null,
+                  id: `tmp_${Date.now().toString(36)}`, text: `${title.trim()}: ${c.steps[0].text}`, step: 1, chainId: c.id, done: false, due: null,
                   assigneeId: who?.id ?? null, assigneeName: who?.name ?? null, assignees: who ? [{ id: who.id, name: who.name }] : [], createdBy: null,
                 }]);
                 setStartFor(null); onStarted();

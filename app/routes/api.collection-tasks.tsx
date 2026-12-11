@@ -2,7 +2,7 @@ import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 import {
-  readAllCollectionTasks, tasksForScope, readTodoChains,
+  readAllCollectionTasks, writeAllCollectionTasks, tasksForScope, readTodoChains,
   COLLECTION_HUB_NOTE_FIELD, GROUP_NOTE_ENTITY, SHEET_NOTE_ENTITY,
   type CollectionScopeType,
 } from "../collection-tasks.server";
@@ -33,7 +33,17 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const scopeId = (url.searchParams.get("scopeId") ?? "").trim();
   if (!scopeId) return Response.json({ tasks: [], comments: [] });
 
-  const allTasks = await readAllCollectionTasks();
+  let allTasks = await readAllCollectionTasks();
+  // An earlier hand-off kept the to-do's name apart from its text; put it back
+  // in the text so the whole line can be clicked and edited.
+  if (allTasks.some((t) => t.title)) {
+    allTasks = allTasks.map((t) => {
+      if (!t.title) return t;
+      const { title, ...rest } = t;
+      return { ...rest, text: title !== t.text && !t.text.startsWith(`${title}:`) ? `${title}: ${t.text}` : t.text };
+    });
+    await writeAllCollectionTasks(allTasks).catch(() => null);
+  }
   const tasks = tasksForScope(allTasks, scopeType, scopeId)
     // open first (by due), then done (most-recently-done first)
     .sort((a, b) => {
