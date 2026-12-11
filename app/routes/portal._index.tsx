@@ -18858,18 +18858,32 @@ const TODO_CORE_PEOPLE = ["jani", "koku", "kat", "girish", "manoj", "bablu"];
 const isCorePerson = (u: { name: string }) => TODO_CORE_PEOPLE.includes(u.name.trim().split(/\s+/)[0].toLowerCase());
 function useCollectionChecklist(scopeId: string | null) {
   const dataFetcher = useFetcher<{ tasks?: ChecklistTask[]; taskComments?: Record<string, Array<{ id: number; body: string; fromName: string | null; createdAt: string }>> }>();
-  const postFetcher = useFetcher<{ ok?: boolean }>();
   const load = useCallback(() => { if (scopeId) dataFetcher.load(`/api/collection-tasks?scopeType=group&scopeId=${encodeURIComponent(scopeId)}`); },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [scopeId]);
   useEffect(() => { load(); }, [load]);
-  // Reload once a change has been saved.
-  const wasPosting = useRef(false);
+  // Changes show on screen straight away (optimistic) and save in the
+  // background, one after another so rapid taps land in order. Once every
+  // save is done the list reloads from the server.
+  const [local, setLocal] = useState<ChecklistTask[] | null>(null);
+  const pending = useRef(0);
+  const queue = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
-    if (postFetcher.state !== "idle") { wasPosting.current = true; return; }
-    if (wasPosting.current) { wasPosting.current = false; load(); }
-  }, [postFetcher.state, load]);
-  return { tasks: dataFetcher.data?.tasks ?? null, replies: dataFetcher.data?.taskComments ?? {}, post: (data: Record<string, string>) => postFetcher.submit(data, { method: "post", action: "/portal" }), busy: postFetcher.state !== "idle" };
+    if (pending.current === 0 && dataFetcher.data?.tasks) setLocal(dataFetcher.data.tasks);
+  }, [dataFetcher.data]);
+  const post = useCallback((data: Record<string, string>, optimistic?: (tasks: ChecklistTask[]) => ChecklistTask[]) => {
+    if (optimistic) setLocal((cur) => optimistic(cur ?? []));
+    pending.current += 1;
+    queue.current = queue.current.then(async () => {
+      const fd = new FormData();
+      for (const [k, v] of Object.entries(data)) fd.set(k, v);
+      try { await fetch("/portal.data?index", { method: "POST", body: fd, credentials: "same-origin" }); } catch { /* reload below shows the real state */ }
+    }).finally(() => {
+      pending.current -= 1;
+      if (pending.current === 0) load();
+    });
+  }, [load]);
+  return { tasks: local ?? dataFetcher.data?.tasks ?? null, replies: dataFetcher.data?.taskComments ?? {}, post, busy: pending.current > 0 };
 }
 const shortDate = (d: string) => new Date(`${d}T00:00:00`).toLocaleDateString("en-AU", { day: "numeric", month: "short" });
 function CollectionChecklistPreview({ groupId }: { groupId: string }) {
@@ -18940,12 +18954,28 @@ function CollectionChecklist({ groupId, groupName, users, onClose, onOpenHub, in
   const add = () => {
     const raw = draft.trim(); if (!raw) return;
     const { text, ids } = parseAssignee(raw);
-    post({ ...scope, intent: "collection_task_add", text: text || raw, assigneeIds: ids.join(","), due: "" });
+    const people = ids.map((id) => active.find((u) => u.id === id)).filter((u): u is PortalUser => Boolean(u)).map((u) => ({ id: u.id, name: u.name }));
+    post({ ...scope, intent: "collection_task_add", text: text || raw, assigneeIds: ids.join(","), due: "" }, (ts) => [...ts, {
+      id: `tmp_${Date.now().toString(36)}`, text: text || raw, done: false, due: null,
+      assigneeId: people[0]?.id ?? null, assigneeName: people[0]?.name ?? null, assignees: people, createdBy: null,
+    }]);
     setDraft("");
   };
-  const update = (id: string, fields: Record<string, string>) => post({ ...scope, intent: "collection_task_update", taskId: id, ...fields });
-  const toggle = (t: ChecklistTask) => post({ ...scope, intent: "collection_task_toggle", taskId: t.id, done: t.done ? "0" : "1" });
-  const remove = (id: string) => post({ ...scope, intent: "collection_task_delete", taskId: id });
+  // Apply a change on screen first, then save it.
+  const update = (id: string, fields: Record<string, string>) => post({ ...scope, intent: "collection_task_update", taskId: id, ...fields }, (ts) => ts.map((t) => {
+    if (t.id !== id) return t;
+    const n: ChecklistTask = { ...t };
+    if ("text" in fields && fields.text) n.text = fields.text;
+    if ("due" in fields) n.due = fields.due || null;
+    if ("assigneeIds" in fields || "assigneeId" in fields) {
+      const ids = ("assigneeIds" in fields ? fields.assigneeIds : fields.assigneeId).split(",").filter(Boolean);
+      const people = ids.map((x) => active.find((u) => u.id === x)).filter((u): u is PortalUser => Boolean(u)).map((u) => ({ id: u.id, name: u.name }));
+      n.assignees = people; n.assigneeId = people[0]?.id ?? null; n.assigneeName = people[0]?.name ?? null;
+    }
+    return n;
+  }));
+  const toggle = (t: ChecklistTask) => post({ ...scope, intent: "collection_task_toggle", taskId: t.id, done: t.done ? "0" : "1" }, (ts) => ts.map((x) => x.id === t.id ? { ...x, done: !t.done } : x));
+  const remove = (id: string) => post({ ...scope, intent: "collection_task_delete", taskId: id }, (ts) => ts.filter((x) => x.id !== id));
   const saveEdit = (t: ChecklistTask) => {
     const raw = editText.trim(); setEditing(null);
     if (!raw) { remove(t.id); return; }
