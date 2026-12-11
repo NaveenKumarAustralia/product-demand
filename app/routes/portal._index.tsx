@@ -24953,28 +24953,11 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
         );
       })()}
 
-      {/* Set a collection's release date. */}
-      {releaseEditGroupId && typeof document !== "undefined" && (() => {
+      {/* Set a collection's release month — big month picker, no typing. */}
+      {releaseEditGroupId && (() => {
         const g = groups.find((x) => x.id === releaseEditGroupId);
         if (!g) return null;
-        return createPortal(
-          <div onClick={() => setReleaseEditGroupId(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", zIndex: 1300, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-            <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 12, padding: 20, width: "min(360px, 94vw)", boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }}>
-              <h3 style={{ margin: "0 0 12px", fontSize: 16 }}>Release month — {g.name}</h3>
-              <input type="month" autoFocus value={releaseDraft.slice(0, 7)} onChange={(e) => setReleaseDraft(/^\d{4}-\d{2}$/.test(e.target.value) ? `${e.target.value}-01` : "")}
-                onKeyDown={(e) => { if (e.key === "Enter") setGroupReleaseDate(g.id, releaseDraft); if (e.key === "Escape") setReleaseEditGroupId(null); }}
-                style={{ width: "100%", border: "1px solid #d1d5db", borderRadius: 6, padding: "8px 10px", fontSize: 14, boxSizing: "border-box" }} />
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 14 }}>
-                <button type="button" onClick={() => setGroupReleaseDate(g.id, "")} style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 7, padding: "7px 12px", fontSize: 13, cursor: "pointer", color: "#6b7280" }}>Clear</button>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" onClick={() => setReleaseEditGroupId(null)} style={{ background: "#f3f4f6", border: "none", borderRadius: 7, padding: "7px 12px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
-                  <button type="button" onClick={() => setGroupReleaseDate(g.id, releaseDraft)} style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 7, padding: "7px 14px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Save</button>
-                </div>
-              </div>
-            </div>
-          </div>,
-          document.body,
-        );
+        return <MonthPickerPopup value={g.releaseDate ?? ""} title={`Release month — ${g.name}`} onPick={(v) => setGroupReleaseDate(g.id, v)} onClose={() => setReleaseEditGroupId(null)} />;
       })()}
 
       {/* Pick image for cover: model photos from every print sheet in the collection. */}
@@ -25533,13 +25516,11 @@ function CollectionCard({
           >
             <span>Release month</span>
             <div style={{ display: "flex", gap: 4 }}>
-              <input
-                type="month"
-                value={(releaseDate ?? "").slice(0, 7)}
-                onChange={(e) => { e.stopPropagation(); const v = e.target.value; onSetReleaseDate(/^\d{4}-\d{2}$/.test(v) ? `${v}-01` : ""); }}
-                onClick={(e) => e.stopPropagation()}
+              <MonthPickerButton
+                value={releaseDate}
+                onChange={(v) => onSetReleaseDate(v)}
                 title="Release month — every row's ETD is worked out from this and Air / Sea"
-                style={{ flex: 1, minWidth: 0, fontSize: 11, fontWeight: 700, padding: "5px 6px", borderRadius: 6, cursor: "pointer", outline: "none", border: `1px solid ${releaseDate ? "#6366f1" : "#e5e7eb"}`, background: releaseDate ? "#eef2ff" : "#fff", color: releaseDate ? "#3730a3" : "#6b7280" }}
+                style={{ flex: 1, minWidth: 0, fontSize: 11, fontWeight: 700, padding: "5px 6px", borderRadius: 6, cursor: "pointer", outline: "none", textAlign: "left", fontFamily: "inherit", border: `1px solid ${releaseDate ? "#6366f1" : "#e5e7eb"}`, background: releaseDate ? "#eef2ff" : "#fff", color: releaseDate ? "#3730a3" : "#6b7280" }}
               />
               {onSetShipMode && (
                 <select
@@ -28170,6 +28151,75 @@ function dropdownMenuStyle(rect: DOMRect, opts?: { width?: number; desired?: num
     maxHeight,
     overflowY: "auto",
   };
+}
+
+// Month picker (release month): a big, friendly popup with a year switcher and
+// 12 month tiles — no typing. Value is "YYYY-MM-01" (or ""), shown Australian
+// style ("Jan 2027"). Koku, 11 Dec 2026.
+const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function formatReleaseMonth(v: string | null | undefined): string {
+  const m = /^(\d{4})-(\d{2})/.exec(v ?? "");
+  if (!m) return "";
+  return `${MONTH_SHORT[Number(m[2]) - 1] ?? m[2]} ${m[1]}`;
+}
+function MonthPickerPopup({ value, title, onPick, onClose }: { value: string; title?: string; onPick: (v: string) => void; onClose: () => void }) {
+  const now = new Date();
+  const m = /^(\d{4})-(\d{2})/.exec(value ?? "");
+  const selY = m ? Number(m[1]) : null;
+  const selM = m ? Number(m[2]) : null;
+  const [year, setYear] = useState<number>(selY ?? now.getFullYear());
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const pick = (mm: number) => onPick(`${year}-${String(mm).padStart(2, "0")}-01`);
+  const navBtn: React.CSSProperties = { width: 38, height: 38, borderRadius: 10, border: "1px solid #e5e7eb", background: "#fff", fontSize: 18, fontWeight: 800, cursor: "pointer", color: "#374151" };
+  if (typeof document === "undefined") return null;
+  return createPortal(
+    <div onClick={(e) => { e.stopPropagation(); onClose(); }} style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 16, padding: 22, width: "min(420px, 94vw)", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", fontFamily: "inherit" }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: "#6b7280", marginBottom: 4 }}>{title ?? "Release month"}</div>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "6px 0 16px" }}>
+          <button type="button" aria-label="Previous year" onClick={() => setYear((y) => y - 1)} style={navBtn}>‹</button>
+          <div style={{ fontSize: 24, fontWeight: 800, color: "#111827" }}>{year}</div>
+          <button type="button" aria-label="Next year" onClick={() => setYear((y) => y + 1)} style={navBtn}>›</button>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
+          {MONTH_SHORT.map((label, i) => {
+            const mm = i + 1;
+            const selected = selY === year && selM === mm;
+            const isNow = now.getFullYear() === year && now.getMonth() + 1 === mm;
+            return (
+              <button key={label} type="button" onClick={() => pick(mm)}
+                style={{ padding: "16px 0", borderRadius: 12, fontSize: 16, fontWeight: 800, cursor: "pointer", fontFamily: "inherit",
+                  border: selected ? "2px solid #4f46e5" : isNow ? "2px solid #c7d2fe" : "1px solid #e5e7eb",
+                  background: selected ? "#4f46e5" : "#fff", color: selected ? "#fff" : "#1f2937" }}>
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 18 }}>
+          <button type="button" onClick={() => onPick("")} style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 14px", fontSize: 13, cursor: "pointer", color: "#6b7280" }}>Clear</button>
+          <button type="button" onClick={onClose} style={{ background: "#f3f4f6", border: "none", borderRadius: 8, padding: "8px 14px", fontSize: 13, cursor: "pointer" }}>Cancel</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+function MonthPickerButton({ value, onChange, title, style }: { value: string | null | undefined; onChange: (v: string) => void; title?: string; style?: React.CSSProperties }) {
+  const [open, setOpen] = useState(false);
+  const label = formatReleaseMonth(value);
+  return (
+    <>
+      <button type="button" title={title} onClick={(e) => { e.stopPropagation(); setOpen(true); }} style={style}>
+        📅 {label || "Pick month"}
+      </button>
+      {open && <MonthPickerPopup value={value ?? ""} onPick={(v) => { onChange(v); setOpen(false); }} onClose={() => setOpen(false)} />}
+    </>
+  );
 }
 
 function CollectionChipDropdown({
