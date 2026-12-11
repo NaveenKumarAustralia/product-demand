@@ -9883,8 +9883,9 @@ function destinationShipMethod(value: string): "Air" | "Sea" | null {
   if (!value || value === "keep_at_factory") return null;
   return /sea/i.test(value) ? "Sea" : "Air";
 }
-// The stamp also says HOW and WHEN it goes, e.g. "Send to AU · Air · 25 Jan"
-// (date = ETD, the day it must leave the factory). Koku, 11 Dec 2026.
+// The stamp is simply the destination chip that's picked (its own name), on the
+// restock page and the same in FO. Dates come from chips Koku makes himself;
+// no date is added automatically (Koku, 11 Dec 2026).
 function destinationStampStyle(
   value: string,
   options: RestockOption[],
@@ -9898,7 +9899,7 @@ function destinationStampStyle(
   let label = option.label;
   const method = destinationShipMethod(value);
   const d = departure ? new Date(departure) : null;
-  if (method && d && Number.isFinite(d.getTime())) {
+  if (false && method && d && Number.isFinite(d!.getTime())) {
     label = `${label} · ${method} · ${d.toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" })}`;
   }
   return { rowBg: palette.rowBg, stampColor: palette.stampColor, label };
