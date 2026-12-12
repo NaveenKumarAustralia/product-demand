@@ -9966,7 +9966,8 @@ export const shouldRevalidate: ShouldRevalidateFunction = ({ formData, defaultSh
   if (!formData && currentUrl && nextUrl) {
     const cur = new URL(currentUrl);
     const nxt = new URL(nextUrl);
-    for (const p of ["thread", "row", "collectionId", "shootId", "groupId", "preorderTab"]) {
+    // factoryTab: switching Factory Operations tabs is client-side only (Koku 12 Dec 2026: tabs were slow).
+    for (const p of ["thread", "row", "collectionId", "shootId", "groupId", "preorderTab", "factoryTab"]) {
       cur.searchParams.delete(p);
       nxt.searchParams.delete(p);
     }
@@ -43657,12 +43658,21 @@ function FactoryOperationsPanel({
   const readyFor = (st: FactoryStage) => (data?.orders ?? []).filter((o) =>
     FACTORY_STAGES.slice(0, FACTORY_STAGES.indexOf(st) + 1).every((s2) => Object.keys(doneAt(s2)(o)).length > 0));
   // Stage → { orders it can work on, capacity per size }.
-  const stageView = (st: FactoryStage): { orders: FactoryOpsOrder[]; capacity?: (o: FactoryOpsOrder) => Record<string, number> } => {
-    const i = FACTORY_STAGES.indexOf(st);
-    if (i === 0) return { orders: cuttingOrders };
-    const prev = FACTORY_STAGES[i - 1];
-    return { orders: prioritySort(readyFor(prev), st), capacity: doneAt(prev) };
-  };
+  // Every stage's list is worked out once per data change (not on every
+  // render / tab click — the tab badges need all of them).
+  const stageViews = useMemo(() => {
+    const m = {} as Record<FactoryStage, { orders: FactoryOpsOrder[]; capacity?: (o: FactoryOpsOrder) => Record<string, number> }>;
+    FACTORY_STAGES.forEach((st, i) => {
+      if (i === 0) { m[st] = { orders: cuttingOrders }; return; }
+      const prev = FACTORY_STAGES[i - 1];
+      m[st] = { orders: prioritySort(readyFor(prev), st), capacity: doneAt(prev) };
+    });
+    return m;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cuttingOrders, prio, data, manualOrder, manualPins]);
+  const readyPacked = useMemo(() => readyFor("packing"), // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data]);
+  const stageView = (st: FactoryStage) => stageViews[st];
   // Opened from the bell / All Notes (?thread=factory_order:0:<key>:notes):
   // switch to the tab where that order is, so its note cell can open.
   const threadParam = searchParams.get("thread") ?? "";
@@ -43673,7 +43683,7 @@ function FactoryOperationsPanel({
     const has = (list: FactoryOpsOrder[]) => list.some((o) => o.key === orderKey);
     let want: FactoryTabId | null = null;
     for (const st of [...FACTORY_STAGES].reverse()) if (has(stageView(st).orders)) { want = st; break; }
-    if (!want && has(readyFor("packing"))) want = "ready";
+    if (!want && has(readyPacked)) want = "ready";
     if (want && want !== tab) setTab(want);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [threadParam, data]);
@@ -43697,7 +43707,7 @@ function FactoryOperationsPanel({
   useEffect(() => { setTitleSlot(document.getElementById("fo-title-count")); }, []);
   const titleCount = (() => {
     if (!data || tab === "staff") return null;
-    const list = tab === "ready" ? readyFor("packing") : stageView(tab as FactoryStage).orders;
+    const list = tab === "ready" ? readyPacked : stageView(tab as FactoryStage).orders;
     const capOf = tab === "ready" ? doneAt("packing") : stageView(tab as FactoryStage).capacity;
     const pcs = list.reduce((sum, o) => sum + (capOf ? Object.values(capOf(o)).reduce((a, b) => a + b, 0) : o.total), 0);
     return `${list.length} ${list.length === 1 ? "row" : "rows"} · ${pcs.toLocaleString()} pcs`;
@@ -43716,7 +43726,7 @@ function FactoryOperationsPanel({
           const active = t.id === tab;
           let badge = 0;
           if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
-          else if (t.id === "ready") badge = readyFor("packing").length;
+          else if (t.id === "ready") badge = readyPacked.length;
           return (
             <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "staff" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}), ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
               {t.label}{t.id === "staff" && data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{data.staff.staff.length}</span> : null}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
@@ -43748,7 +43758,7 @@ function FactoryOperationsPanel({
           </FactoryHelp>
           <FactoryOrderTable
             notes={notesProp}
-            orders={searchOrders(readyFor("packing"), data.stages.packing)}
+            orders={searchOrders(readyPacked, data.stages.packing)}
             restockSettings={restockSettings}
             shopDomain={shopDomain}
             emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."}
