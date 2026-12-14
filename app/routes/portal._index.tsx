@@ -12989,21 +12989,25 @@ function buildFabricStockIndex(sheets: Array<{ gid: string; kind: string; name: 
     const isStock = sheet.kind === "stock" || sheet.kind === "simple-stock" || sheet.gid === COMBINED_FABRIC_ON_ORDER_GID;
     const isOrder = !isStock && (sheet.kind === "order" || sheet.kind === "wide-order");
     if (!isStock && !isOrder) continue;
-    const nameIdx = sheet.headers.findIndex((h) => /^name$/i.test(h));
+    // Headers are trimmed first, exactly like the Fabric page does (Koku 14 Dec
+    // 2026: a "Price " header with a stray space showed ₹110 on the Fabric page
+    // but "no cost set" in the fabric picker).
+    const heads = sheet.headers.map((h) => String(h ?? "").trim());
+    const nameIdx = heads.findIndex((h) => /^name$/i.test(h));
     // Read only the real stock column ("Meters in Stock" / "In Stock" / etc.).
     // NEVER read "Cut Pieces" — it's just an informational note, not stock, and
     // matching it made on-order-tab fabrics (where Cut Pieces is padded before
     // Meters in Stock) read 0 instead of their real on-hand meters.
     const metersIdx = isStock
-      ? sheet.headers.findIndex((h) => /meters?\s*in\s*stock|in\s*stock|meters?\s*available|^meters?$/i.test(h))
-      : sheet.headers.findIndex((h) => /quantity\s*ordered|meters?\s*ordered/i.test(h));
+      ? heads.findIndex((h) => /meters?\s*in\s*stock|in\s*stock|meters?\s*available|^meters?$/i.test(h))
+      : heads.findIndex((h) => /quantity\s*ordered|meters?\s*ordered/i.test(h));
     const costIdx = isStock
-      ? sheet.headers.findIndex((h) => /cost\s*per\s*meter|price\s*per\s*meter|^price$/i.test(h))
+      ? heads.findIndex((h) => /cost\s*per\s*meter|price\s*per\s*meter|^price$/i.test(h))
       : -1;
     const productsIdx = isStock
-      ? sheet.headers.findIndex((h) => /^products?$/i.test(h))
+      ? heads.findIndex((h) => /^products?$/i.test(h))
       : -1;
-    const fabricTypeIdx = sheet.headers.findIndex((h) => /^fabric\s*type$/i.test(h) || /^type$/i.test(h));
+    const fabricTypeIdx = heads.findIndex((h) => /^fabric\s*type$/i.test(h) || /^type$/i.test(h));
     // Only a Name column is required. A missing stock-quantity column no longer
     // drops the whole sheet — the quantity just defaults to 0 (cost matching
     // depends on cost + style meters, not on the on-hand quantity).
