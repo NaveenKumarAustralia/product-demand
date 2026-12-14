@@ -2767,6 +2767,34 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         .filter((t) => !t.done && taskAssignees(t).some((a) => a.id === currentUser.id))
         .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
     : [];
+  // Important coms → "Show completed tasks" (Koku 14 Dec 2026): the full
+  // history from the server (any browser / phone): my finished tasks + tagged
+  // notes I've cleared, newest first (last 60 days, up to 80).
+  const myCompletedComs: Array<{ key: string; kind: "task" | "tag"; at: string; task?: unknown; msg?: unknown }> = [];
+  if (currentUser) {
+    try {
+      const since = Date.now() - 60 * 86400000;
+      for (const t of allTasksForMe) {
+        if (!t.done || !taskAssignees(t).some((a) => a.id === currentUser.id)) continue;
+        const at = t.doneAt ? new Date(t.doneAt).getTime() : 0;
+        if (!at || at < since) continue;
+        myCompletedComs.push({ key: `t:${t.id}`, kind: "task", at: new Date(at).toISOString(), task: { id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt } });
+      }
+      const readMsgs = await prisma.portalMessage.findMany({
+        where: { userId: currentUser.id, readAt: { not: null, gte: new Date(since) } },
+        orderBy: { readAt: "desc" },
+        take: 80,
+      });
+      const meLower = (currentUser.name ?? "").trim().toLowerCase();
+      for (const m of readMsgs as Array<PortalMessageItem & { readAt?: Date | null; fromName?: string | null; entityType?: string; field?: string }>) {
+        if ((m.fromName ?? "").trim().toLowerCase() === meLower) continue;
+        if (m.entityType === "collection_task" && m.field === "task") continue;
+        myCompletedComs.push({ key: `m:${m.id}`, kind: "tag", at: (m.readAt ? new Date(m.readAt) : new Date()).toISOString(), msg: m });
+      }
+      myCompletedComs.sort((a, b) => b.at.localeCompare(a.at));
+      myCompletedComs.splice(80);
+    } catch (e) { console.warn("[important coms] completed list failed:", e); }
+  }
   // Important coms: the message just before each tagged comment in its
   // thread (shown under it). messageId → { by, text }.
   const messageContext: Record<number, { by: string | null; text: string }> = {};
@@ -3150,6 +3178,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     messages,
     messageUnreadTotal,
     myOpenTasks,
+    myCompletedComs,
     messageContext,
     // Collection notes missing a collection name get it from the folder list.
     allNotes: (() => {
@@ -17139,6 +17168,7 @@ export default function PortalDashboard() {
     messages,
     messageUnreadTotal,
     myOpenTasks,
+    myCompletedComs,
     messageContext,
     allNotes,
     messageOrderId,
@@ -18215,7 +18245,7 @@ export default function PortalDashboard() {
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
               <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
-              <TaggedPopup messages={messages} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
+              <TaggedPopup messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
               {page === "samples" && (
                 <SamplesTodoPopup users={users} currentUser={currentUser} samples={(samples ?? []).map((sm: { id: number; name: string }) => ({ id: sm.id, name: sm.name }))}
                   initialMeta={samplesTodoMeta ?? { order: [], links: {} }} ideas={(sampleIdeas ?? []) as SampleIdea[]} />
@@ -20968,7 +20998,7 @@ function portalMessageHref(m: PortalMessageItem): string {
 // items remain). Ticking an item clears it: an assigned note is marked done; a
 // tag is marked read. Each line can be replied to or opened where it lives.
 type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
-function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {} }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
+function TaggedPopup({ messages, tasks, completed = [], currentUserName, users = [], context = {} }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
   const [replyFor, setReplyFor] = useState<string | null>(null);
@@ -20977,22 +21007,23 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
   const fetcher = useFetcher();
   const me = (currentUserName ?? "").trim().toLowerCase();
   type M = PortalMessageItem & { entityType?: string; entityKey?: string | null; productTitle?: string | null; fromName?: string | null; body?: string; field?: string; createdAt?: string | Date };
-  // Completed list (Koku 14 Dec 2026): every tick is remembered here (newest
-  // first) so an accidental tick can be brought back. Kept per person in this
-  // browser; the last 100 ticks.
+  // Completed list (Koku 14 Dec 2026): the full history comes from the server
+  // (finished tasks + cleared tags, any browser), plus ticks made just now;
+  // newest first, so an accidental tick can be brought back.
   type DoneEntry = { key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: M };
-  const doneStoreKey = `ke-coms-completed-v1:${me || "anon"}`;
   const [showDone, setShowDone] = useState(false);
-  const [doneLog, setDoneLog] = useState<DoneEntry[]>([]);
+  const [sessionDone, setSessionDone] = useState<DoneEntry[]>([]);
+  const [broughtBack, setBroughtBack] = useState<Set<string>>(new Set());
   const [restored, setRestored] = useState<DoneEntry[]>([]);
-  useEffect(() => {
-    try { const raw = localStorage.getItem(doneStoreKey); if (raw) setDoneLog(JSON.parse(raw) as DoneEntry[]); } catch { /* ignore */ }
-  }, [doneStoreKey]);
-  const saveDoneLog = (next: DoneEntry[]) => {
-    const trimmed = next.slice(0, 100);
-    setDoneLog(trimmed);
-    try { localStorage.setItem(doneStoreKey, JSON.stringify(trimmed)); } catch { /* ignore */ }
-  };
+  const doneLog: DoneEntry[] = (() => {
+    const seen = new Set<string>();
+    const out: DoneEntry[] = [];
+    for (const d of [...sessionDone, ...(completed as DoneEntry[])].sort((a, b) => b.at.localeCompare(a.at))) {
+      if (seen.has(d.key) || broughtBack.has(d.key)) continue;
+      seen.add(d.key); out.push(d);
+    }
+    return out;
+  })();
   // Tags only: messages from someone else. Assignment pings are covered by the tasks list.
   const tagged = (messages as M[]).filter((m) => (m.fromName ?? "").trim().toLowerCase() !== me && !(m.entityType === "collection_task" && m.field === "task"));
   const baseItems = [
@@ -21024,14 +21055,16 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
   const tick = (i: (typeof items)[number]) => {
     setCleared((c) => new Set(c).add(i.key));
     setRestored((r) => r.filter((x) => x.key !== i.key));
-    saveDoneLog([{ key: i.key, kind: i.kind, at: new Date().toISOString(), ...(i.kind === "task" ? { task: i.task } : { msg: i.msg }) }, ...doneLog.filter((d) => d.key !== i.key)]);
+    setBroughtBack((b) => { const n = new Set(b); n.delete(i.key); return n; });
+    setSessionDone((cur) => [{ key: i.key, kind: i.kind, at: new Date().toISOString(), ...(i.kind === "task" ? { task: i.task } : { msg: i.msg }) }, ...cur.filter((d) => d.key !== i.key)]);
     if (i.kind === "task") post({ intent: "collection_task_toggle", scopeType: i.task.scopeType, scopeId: i.task.scopeId, taskId: i.task.id, done: "1" });
     else post({ intent: "mark_message_read", messageId: String(i.msg.id) });
   };
   const bringBack = (d: DoneEntry) => {
     if (d.kind === "task" && d.task) post({ intent: "collection_task_toggle", scopeType: d.task.scopeType, scopeId: d.task.scopeId, taskId: d.task.id, done: "0" });
     else if (d.msg) post({ intent: "mark_message_unread", messageId: String(d.msg.id) });
-    saveDoneLog(doneLog.filter((x) => x.key !== d.key));
+    setSessionDone((cur) => cur.filter((x) => x.key !== d.key));
+    setBroughtBack((b) => new Set(b).add(d.key));
     setCleared((c) => { const n = new Set(c); n.delete(d.key); return n; });
     setRestored((r) => [d, ...r.filter((x) => x.key !== d.key)]);
   };
