@@ -21059,6 +21059,60 @@ function portalMessageHref(m: PortalMessageItem): string {
 // Done only closes it (it comes back next time they open the portal, while
 // items remain). Ticking an item clears it: an assigned note is marked done; a
 // tag is marked read. Each line can be replied to or opened where it lives.
+// Big friendly due-date picker (Koku 14 Dec 2026: "not a tiny calendar").
+function DuePicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const parse = (v: string) => { const [y, m, d] = v.split("-").map(Number); return new Date(y, m - 1, d); };
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState(() => { const b = value ? parse(value) : today; return new Date(b.getFullYear(), b.getMonth(), 1); });
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", h);
+    return () => document.removeEventListener("mousedown", h);
+  }, [open]);
+  const addDays = (n: number) => { const d = new Date(today); d.setDate(d.getDate() + n); return d; };
+  const nextDow = (dow: number, minAhead = 1) => { const d = new Date(today); let k = 0; do { d.setDate(d.getDate() + 1); k++; } while (d.getDay() !== dow || k < minAhead); return d; };
+  const quick: Array<[string, Date]> = [["Today", today], ["Tomorrow", addDays(1)], ["Friday", nextDow(5)], ["Next Monday", nextDow(1, 2)], ["In 1 week", addDays(7)], ["In 2 weeks", addDays(14)]];
+  const label = value ? parse(value).toLocaleDateString("en-AU", { weekday: "short", day: "numeric", month: "short" }) : "Add due date";
+  const first = view; const startPad = (first.getDay() + 6) % 7; // Monday first
+  const daysIn = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  const cells: Array<Date | null> = [...Array(startPad).fill(null), ...Array.from({ length: daysIn }, (_, i) => new Date(first.getFullYear(), first.getMonth(), i + 1))];
+  const pick = (d: Date) => { onChange(iso(d)); setOpen(false); };
+  return (
+    <span ref={ref} style={{ position: "relative", display: "inline-block" }}>
+      <button type="button" onClick={() => setOpen((o) => !o)} style={{ border: value ? "1.5px solid #e0a82e" : "1px solid #eee7d6", background: value ? "#fffbeb" : "#fff", color: value ? "#92400e" : "#78716c", borderRadius: 999, padding: "6px 14px", fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>📅 {label}</button>
+      {open && (
+        <div style={{ position: "absolute", top: "100%", right: 0, zIndex: 20, marginTop: 6, background: "#fff", border: "1px solid #e7d8a8", borderRadius: 14, boxShadow: "0 16px 40px rgba(0,0,0,0.18)", padding: 14, width: 340 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 12 }}>
+            {quick.map(([l, d]) => (
+              <button key={l} type="button" onClick={() => pick(d)} style={{ border: value === iso(d) ? "none" : "1px solid #e7d8a8", background: value === iso(d) ? "#e0a82e" : "#fffbeb", color: value === iso(d) ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 11px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{l}</button>
+            ))}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <button type="button" onClick={() => setView(new Date(view.getFullYear(), view.getMonth() - 1, 1))} style={{ border: "none", background: "#f5f5f4", borderRadius: 8, width: 34, height: 34, fontSize: 18, cursor: "pointer" }}>‹</button>
+            <span style={{ fontSize: 16, fontWeight: 800, color: "#44403c" }}>{view.toLocaleDateString("en-AU", { month: "long", year: "numeric" })}</span>
+            <button type="button" onClick={() => setView(new Date(view.getFullYear(), view.getMonth() + 1, 1))} style={{ border: "none", background: "#f5f5f4", borderRadius: 8, width: 34, height: 34, fontSize: 18, cursor: "pointer" }}>›</button>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 4, textAlign: "center" }}>
+            {["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map((d) => <div key={d} style={{ fontSize: 12, fontWeight: 700, color: "#a8a29e", padding: "2px 0" }}>{d}</div>)}
+            {cells.map((d, i) => {
+              if (!d) return <div key={`p${i}`} />;
+              const sel = value === iso(d); const isToday = iso(d) === iso(today); const past = d < today;
+              return (
+                <button key={i} type="button" onClick={() => pick(d)} style={{ height: 38, border: isToday && !sel ? "1.5px solid #e0a82e" : "none", borderRadius: 10, background: sel ? "#e0a82e" : "transparent", color: sel ? "#fff" : past ? "#d6d3d1" : "#292524", fontSize: 14, fontWeight: sel || isToday ? 800 : 500, cursor: "pointer" }}
+                  onMouseEnter={(e) => { if (!sel) e.currentTarget.style.background = "#fef3c7"; }} onMouseLeave={(e) => { if (!sel) e.currentTarget.style.background = "transparent"; }}>{d.getDate()}</button>
+              );
+            })}
+          </div>
+          {value && <div style={{ textAlign: "right", marginTop: 10 }}><button type="button" onClick={() => { onChange(""); setOpen(false); }} style={{ border: "none", background: "transparent", color: "#b91c1c", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>Clear date</button></div>}
+        </div>
+      )}
+    </span>
+  );
+}
 type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
 type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
 function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; scope?: { type: "group" | "collection"; id: string; name: string } | null; given?: Array<MyOpenTask & { for: string[]; done: boolean; doneAt: string | null }>; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
@@ -21092,6 +21146,9 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   const [eventScope, setEventScope] = useState<{ type: "group" | "collection"; id: string; name: string } | null>(null);
   const [scopeOn, setScopeOn] = useState(false);
   const [newFor, setNewFor] = useState<string>("");
+  // "Others": type @name to filter staff, tap one to pick (Koku 14 Dec 2026).
+  const [forOthers, setForOthers] = useState(false);
+  const [pickQ, setPickQ] = useState("");
   const [newDue, setNewDue] = useState("");
   const addFetcher = useFetcher();
   const doneLog: DoneEntry[] = (() => {
@@ -21244,7 +21301,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   // Search (top bar): matches the text, who it's from/for, and where it lives.
   const qq = q.trim().toLowerCase();
   const hit = (...parts: Array<string | null | undefined>) => !qq || parts.some((p) => (p ?? "").toLowerCase().includes(qq));
-  const activeScope = eventScope;  // top button: no collection chip (Koku 14 Dec)
+  const activeScope = eventScope ?? scope;
   const sc = activeScope && scopeOn ? activeScope : null;
   const taskIn = (t: { scopeType: string; scopeId: string }) => !sc || (t.scopeType === sc.type && t.scopeId === sc.id);
   const msgIn = (m: M) => {
@@ -21289,7 +21346,12 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
             on the right — stays fixed while the list scrolls. */}
         {/* Step 1 (Koku 14 Dec 2026): Me / Others — a band of its own, top middle. */}
         <div style={{ display: "grid", gridTemplateColumns: "1fr auto 1fr", alignItems: "center", margin: "-8px 0 10px" }}>
-          <span />
+          {/* Collection filter — top-left corner (Koku 14 Dec 2026). */}
+          <span style={{ justifySelf: "start" }}>
+            {activeScope && (scopeOn
+              ? <button type="button" onClick={() => setScopeOn(false)} title="Show all notes, not just this collection" style={{ ...chip, background: "#0f766e", color: "#fff" }}>📁 Only {activeScope.name} ✕ — show all notes</button>
+              : <button type="button" onClick={() => setScopeOn(true)} title={`Show only ${activeScope.name}`} style={{ ...chip, background: "#f0fdfa", color: "#0f766e", border: "1px solid #99f6e4" }}>📁 Show only {activeScope.name}</button>)}
+          </span>
           <div style={{ display: "inline-flex", gap: 4, background: "#e0f2f1", border: "1px solid #99d5cf", borderRadius: 999, padding: 4 }}>
             {([["mine", "Me"], ["others", "Others"]] as const).map(([id, label]) => {
               const on = tab === id;
@@ -21331,28 +21393,34 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
         {composerOpen && (
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "#fff", border: "1px solid #e7d8a8", borderRadius: 12, padding: "10px 12px", margin: "0 0 8px" }}>
           <span style={{ fontSize: 13, fontWeight: 800, color: "#92400e" }}>{newKind === "task" ? "New task" : "New note"} for</span>
-          <button type="button" onClick={() => setNewFor("")} style={{ border: newFor === "" ? "none" : "1px solid #e7d8a8", background: newFor === "" ? "#e0a82e" : "#fff", color: newFor === "" ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Me</button>
+          <button type="button" onClick={() => { setNewFor(""); setForOthers(false); setPickQ(""); }} style={{ border: !forOthers ? "none" : "1px solid #e7d8a8", background: !forOthers ? "#e0a82e" : "#fff", color: !forOthers ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Me</button>
+          <button type="button" onClick={() => { setForOthers(true); }} style={{ border: forOthers ? "none" : "1px solid #e7d8a8", background: forOthers ? "#e0a82e" : "#fff", color: forOthers ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Others</button>
+          {forOthers && (newFor
+            ? <button type="button" onClick={() => { setNewFor(""); setPickQ(""); }} title="Pick someone else" style={{ border: "1.5px solid #e0a82e", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "5px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>@{users.find((u) => u.id === newFor)?.name ?? "?"} ✕</button>
+            : (() => {
+                const qn = pickQ.replace(/^@/, "").trim().toLowerCase();
+                const list = users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me && (!qn || (u.name ?? "").toLowerCase().includes(qn)));
+                return (
+                  <span style={{ position: "relative", display: "inline-block" }}>
+                    <input autoFocus value={pickQ} onChange={(e) => setPickQ(e.target.value)} placeholder="@ type a name"
+                      onKeyDown={(e) => { if (e.key === "Enter" && list.length > 0) { e.preventDefault(); setNewFor(list[0].id); setPickQ(""); } }}
+                      style={{ width: 150, border: "1.5px solid #e0a82e", borderRadius: 8, padding: "6px 8px", fontSize: 14, outline: "none", fontFamily: "inherit" }} />
+                    <div style={{ position: "absolute", top: "100%", left: 0, zIndex: 5, marginTop: 4, background: "#fff", border: "1px solid #e7d8a8", borderRadius: 8, boxShadow: "0 8px 20px rgba(0,0,0,0.12)", maxHeight: 220, overflow: "auto", minWidth: 180 }}>
+                      {list.length === 0 && <div style={{ padding: "6px 10px", fontSize: 13, color: "#a8a29e" }}>No one by that name</div>}
+                      {list.map((u) => (
+                        <button key={u.id} type="button" onClick={() => { setNewFor(u.id); setPickQ(""); }} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "6px 10px", fontSize: 14, cursor: "pointer" }}>@{u.name}</button>
+                      ))}
+                    </div>
+                  </span>
+                );
+              })())}
           <input autoFocus value={newText} onChange={(e) => setNewText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNew(); }}
             placeholder={newKind === "task" ? "New task… e.g. Order Evening Blue fabric" : "New note… e.g. Sample sent to Kat"}
             style={{ flex: "1 1 280px", minWidth: 200, border: "1px solid #eee7d6", borderRadius: 8, padding: "8px 10px", fontSize: 15, outline: "none", fontFamily: "inherit" }} />
-          <select value={newFor} onChange={(e) => setNewFor(e.target.value)} title="Or someone else" style={{ border: newFor ? "1.5px solid #e0a82e" : "1px solid #eee7d6", borderRadius: 8, padding: "7px 8px", fontSize: 14, background: "#fff", fontWeight: newFor ? 700 : 400 }}>
-            <option value="">Someone else…</option>
-            {users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
-          </select>
-          {newKind === "task" && <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} title="Do it by" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 8px", fontSize: 14 }} />}
+          {newKind === "task" && <DuePicker value={newDue} onChange={setNewDue} />}
           <button type="button" onClick={addNew} disabled={!newText.trim()} style={{ background: newText.trim() ? "#e0a82e" : "#f5e7c4", color: "#fff", border: "none", borderRadius: 999, padding: "7px 16px", fontSize: 14, fontWeight: 800, cursor: newText.trim() ? "pointer" : "default" }}>+ Add</button>
         </div>
         )}
-        {/* Collection filter chip (when opened from a collection / group). */}
-        {activeScope && <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
-          {scope && (
-            <span style={{ display: "inline-flex", gap: 6 }}>
-              {scopeOn
-                ? <button type="button" onClick={() => setScopeOn(false)} title="Show all notes, not just this collection" style={{ ...chip, background: "#0f766e", color: "#fff" }}>📁 Only {activeScope.name} ✕ — show all notes</button>
-                : <button type="button" onClick={() => setScopeOn(true)} title={`Show only ${activeScope.name}`} style={{ ...chip, background: "#f0fdfa", color: "#0f766e", border: "1px solid #99f6e4" }}>📁 Show only {activeScope.name}</button>}
-            </span>
-          )}
-        </div>}
         {tab === "all" && <div style={{ fontSize: 13, color: "#78716c", margin: "4px 0" }}>Searching everything — press Me or Others to search only there.</div>}
         {(tab === "mine" || tab === "all") && (
           <>
