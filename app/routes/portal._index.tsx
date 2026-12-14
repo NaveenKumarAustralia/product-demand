@@ -2795,6 +2795,33 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       myCompletedComs.splice(80);
     } catch (e) { console.warn("[important coms] completed list failed:", e); }
   }
+  // Notes / To-do (Koku 14 Dec 2026): one place for everything — everyone can
+  // see everyone's open to-dos and the notes people were tagged in.
+  const everyoneOpenTasks: Array<MyOpenTaskLike & { for: string[] }> = [];
+  const everyoneTags: Array<Record<string, unknown>> = [];
+  if (currentUser) {
+    try {
+      for (const t of allTasksForMe) {
+        if (t.done) continue;
+        const who = taskAssignees(t);
+        if (who.some((a) => a.id === currentUser.id)) continue; // already under "For you"
+        everyoneOpenTasks.push({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, for: who.map((a) => a.name).filter(Boolean) });
+      }
+      everyoneOpenTasks.splice(300);
+      const nameById = new Map(users.map((u) => [u.id, u.name] as const));
+      const others = await prisma.portalMessage.findMany({
+        where: { readAt: null, NOT: { userId: currentUser.id } },
+        orderBy: { createdAt: "desc" },
+        take: 150,
+      });
+      for (const m of others as unknown as Array<{ userId?: string; fromName?: string | null; entityType?: string; field?: string } & Record<string, unknown>>) {
+        if (m.entityType === "collection_task" && m.field === "task") continue; // the task itself is listed above
+        const forName = nameById.get(String(m.userId ?? "")) ?? "";
+        if (forName && (m.fromName ?? "").trim().toLowerCase() === forName.trim().toLowerCase()) continue;
+        everyoneTags.push({ ...m, forName });
+      }
+    } catch (e) { console.warn("[notes/to-do] everyone list failed:", e); }
+  }
   // Important coms: the message just before each tagged comment in its
   // thread (shown under it). messageId → { by, text }.
   const messageContext: Record<number, { by: string | null; text: string }> = {};
@@ -3179,6 +3206,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     messageUnreadTotal,
     myOpenTasks,
     myCompletedComs,
+    everyoneOpenTasks,
+    everyoneTags,
     messageContext,
     // Collection notes missing a collection name get it from the folder list.
     allNotes: (() => {
@@ -17169,6 +17198,8 @@ export default function PortalDashboard() {
     messageUnreadTotal,
     myOpenTasks,
     myCompletedComs,
+    everyoneOpenTasks,
+    everyoneTags,
     messageContext,
     allNotes,
     messageOrderId,
@@ -18121,30 +18152,17 @@ export default function PortalDashboard() {
           </div>
           <div style={s.headerControls}>
             <div style={s.utilityBar}>
-              {/* My notes — opens the "For you" pop-up from any page. */}
+              {/* Notes / To-do (Koku 14 Dec 2026): ONE button for Important coms +
+                  To-do — everything for you and everyone's open to-dos/notes. */}
               {currentUser && (() => {
                 const count = (myOpenTasks ?? []).length + messages.filter((m: PortalMessageItem) => ((m as { fromName?: string | null }).fromName ?? "").trim().toLowerCase() !== (currentUser.name ?? "").trim().toLowerCase() && !((m as { entityType?: string }).entityType === "collection_task" && (m as { field?: string }).field === "task")).length;
                 return (
-                  <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-my-notes"))} title="Everything you're tagged in"
+                  <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-my-notes"))} title="Notes and to-dos — yours and everyone's"
                     style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
-                    📌 Important coms{count > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{count}</span> : null}
+                    📝 Notes / To-do{count > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{count}</span> : null}
                   </button>
                 );
               })()}
-              {/* To-do — the shared Collections to-do list, as a pop-up on every Collections page. */}
-              {currentUser && (page === "collections" || page === "collections-yearly") && (
-                <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-todo"))} title="Collections to-do list"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
-                  ✅ To-do{(todoOpenCount ?? 0) > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{todoOpenCount}</span> : null}
-                </button>
-              )}
-              {/* To-do — the Samples to-do list and sample ideas, as a pop-up on the Samples page. */}
-              {currentUser && page === "samples" && (
-                <button type="button" onClick={() => window.dispatchEvent(new Event("ke-open-samples-todo"))} title="Samples to-do list and ideas"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6, alignSelf: "flex-end", background: "#fffbeb", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
-                  ✅ To-do{(samplesTodoOpenCount ?? 0) > 0 ? <span style={{ background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "0 7px", fontSize: 11.5 }}>{samplesTodoOpenCount}</span> : null}
-                </button>
-              )}
               {(page === "restock" || page === "usa-stock" || page === "packing" || page === "fabric" || page === "productinfo" || page === "samples") && (
                 <label style={s.filterLabel}>
                   Search
@@ -18244,8 +18262,8 @@ export default function PortalDashboard() {
                 title="Ask the AI assistant"
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
-              <MessagesMenu messages={messages} unreadTotal={messageUnreadTotal ?? messages.length} />
-              <TaggedPopup messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
+              {/* Messages bell switched off (Koku 14 Dec 2026) — everything is in Notes / To-do. */}
+              <TaggedPopup page={page} everyoneTasks={(everyoneOpenTasks ?? []) as never[]} everyoneTags={(everyoneTags ?? []) as never[]} messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
               {page === "samples" && (
                 <SamplesTodoPopup users={users} currentUser={currentUser} samples={(samples ?? []).map((sm: { id: number; name: string }) => ({ id: sm.id, name: sm.name }))}
                   initialMeta={samplesTodoMeta ?? { order: [], links: {} }} ideas={(sampleIdeas ?? []) as SampleIdea[]} />
@@ -20997,8 +21015,9 @@ function portalMessageHref(m: PortalMessageItem): string {
 // Done only closes it (it comes back next time they open the portal, while
 // items remain). Ticking an item clears it: an assigned note is marked done; a
 // tag is marked read. Each line can be replied to or opened where it lives.
+type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
 type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
-function TaggedPopup({ messages, tasks, completed = [], currentUserName, users = [], context = {} }: { messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
+function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
   const [replyFor, setReplyFor] = useState<string | null>(null);
@@ -21157,15 +21176,72 @@ function TaggedPopup({ messages, tasks, completed = [], currentUserName, users =
     <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
-          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>Important coms</h2>
+          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>Notes / To-do</h2>
           <button type="button" onClick={() => setOpen(false)} style={{ background: "#e0a82e", color: "#fff", border: "none", borderRadius: 999, padding: "6px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>Done</button>
         </div>
-        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 14px" }}>Everything you're tagged in · tick the circle to clear it · Done just closes this</div>
+        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 10px" }}>Yours first, then everyone's · tick the circle to clear it · Done just closes this</div>
+        {(page === "collections" || page === "collections-yearly" || page === "samples") && (
+          <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+            {(page === "collections" || page === "collections-yearly") && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Collections to-do list (add / edit)</button>}
+            {page === "samples" && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-samples-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Samples to-do & ideas (add / edit)</button>}
+          </div>
+        )}
         {taskLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 4 }}>Assigned to you</div>}
         {taskLines}
         {tagLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 14 }}>You were tagged</div>}
         {tagLines}
-        {items.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>All clear 🎉</div>}
+        {items.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>Nothing for you right now 🎉</div>}
+        {/* Everyone's open to-dos, by person (Koku 14 Dec 2026: everyone sees everything). */}
+        {(() => {
+          const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`));
+          if (!open.length) return null;
+          const groups = new Map<string, typeof open>();
+          for (const t of open) { const k = t.for.length ? t.for.join(", ") : "Not assigned"; groups.set(k, [...(groups.get(k) ?? []), t]); }
+          return (
+            <div style={{ marginTop: 18 }}>
+              <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>Everyone's to-dos</div>
+              {[...groups.entries()].sort((a, b) => (a[0] === "Not assigned" ? 1 : b[0] === "Not assigned" ? -1 : a[0].localeCompare(b[0]))).map(([who, list]) => (
+                <div key={who} style={{ marginTop: 8 }}>
+                  <div style={{ fontSize: 13, fontWeight: 800, color: "#44403c" }}>{who} <span style={{ color: "#a8a29e", fontWeight: 600 }}>· {list.length}</span></div>
+                  {list.map((t) => {
+                    const it = { key: `t:${t.id}`, kind: "task" as const, task: t };
+                    return (
+                      <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "6px 0", borderBottom: "1px solid #efe4c8" }}>
+                        <button type="button" onClick={() => tick(it)} aria-label="Tick off" title="Tick off — marks it done"
+                          style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px solid #c9a227", background: "transparent", cursor: "pointer", flexShrink: 0, marginTop: 3, padding: 0 }} />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 14.5, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{t.text}</div>
+                          <div style={{ fontSize: 12, color: "#a8a29e" }}>{[t.createdBy ? `from ${t.createdBy}` : "", t.due ? `due ${fmt(t.due)}` : ""].filter(Boolean).join(" · ")}</div>
+                        </div>
+                        <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
+                        <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
+        {/* Everyone's notes — who was tagged in what (view only; the person clears their own). */}
+        {everyoneTags.length > 0 && (
+          <div style={{ marginTop: 18 }}>
+            <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>Everyone's notes</div>
+            {everyoneTags.map((m) => {
+              const it = { key: `x:${m.id}`, kind: "tag" as const, msg: m as M };
+              return (
+                <div key={m.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "6px 0", borderBottom: "1px solid #efe4c8" }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 14.5, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{String((m as M).body ?? "")}</div>
+                    <div style={{ fontSize: 12, color: "#a8a29e" }}>{[m.forName ? `for ${m.forName}` : "", (m as M).fromName ? `from ${(m as M).fromName}` : "", fmt((m as M).createdAt)].filter(Boolean).join(" · ")}</div>
+                  </div>
+                  <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
+                  <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
+                </div>
+              );
+            })}
+          </div>
+        )}
         {showDone && (
           <div style={{ marginTop: 18 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#166534", textTransform: "uppercase", letterSpacing: 0.4 }}>Completed — newest first</div>
