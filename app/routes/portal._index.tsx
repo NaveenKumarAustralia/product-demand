@@ -21244,7 +21244,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   // Search (top bar): matches the text, who it's from/for, and where it lives.
   const qq = q.trim().toLowerCase();
   const hit = (...parts: Array<string | null | undefined>) => !qq || parts.some((p) => (p ?? "").toLowerCase().includes(qq));
-  const activeScope = eventScope ?? scope;
+  const activeScope = eventScope;  // top button: no collection chip (Koku 14 Dec)
   const sc = activeScope && scopeOn ? activeScope : null;
   const taskIn = (t: { scopeType: string; scopeId: string }) => !sc || (t.scopeType === sc.type && t.scopeId === sc.id);
   const msgIn = (m: M) => {
