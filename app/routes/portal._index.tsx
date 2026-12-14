@@ -1288,7 +1288,9 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
   // Koku 14 Dec 2026: once a row has a destination — set by the AI or by a
   // person — the button never changes, splits or joins it again (the factory
   // separates goods by it). The button only works on rows with no destination.
-  const managed = (o: (typeof cand)[number]) => !o.destination && (force || !personTouched.has(String(o.id)));
+  // Exception (Koku 14 Dec 2026): Keep at factory rows — whoever set them —
+  // stay open, so factory stock can still be sent to Australia or the USA.
+  const managed = (o: (typeof cand)[number]) => o.destination === "keep_at_factory" || (!o.destination && (force || !personTouched.has(String(o.id))));
 
   // AU location stock per size for the candidate products.
   const locId = await getPrimaryShopifyLocationId(shop, token);
