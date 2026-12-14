@@ -18299,7 +18299,15 @@ export default function PortalDashboard() {
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
               {/* Messages bell switched off (Koku 14 Dec 2026) — everything is in Notes / To-do. */}
-              <TaggedPopup page={page} given={(givenByMe ?? []) as never[]} everyoneTasks={(everyoneOpenTasks ?? []) as never[]} everyoneTags={(everyoneTags ?? []) as never[]} messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
+              <TaggedPopup page={page} scope={(() => {
+                // On a collection / group page the popup opens on THAT collection's notes (Koku 14 Dec 2026).
+                if (page !== "collections") return null;
+                const cid = searchParams.get("collectionId");
+                if (cid) { const c = (todoSheets ?? []).find((x: { id: number; name: string }) => String(x.id) === cid); return { type: "collection" as const, id: cid, name: c?.name ?? "This collection" }; }
+                const gid = searchParams.get("groupId");
+                if (gid) { const g = (collectionNavGroups ?? []).find((x: { id: string | number; name: string }) => String(x.id) === gid); return { type: "group" as const, id: gid, name: g?.name ?? "This group" }; }
+                return null;
+              })()} given={(givenByMe ?? []) as never[]} everyoneTasks={(everyoneOpenTasks ?? []) as never[]} everyoneTags={(everyoneTags ?? []) as never[]} messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
               {page === "samples" && (
                 <SamplesTodoPopup users={users} currentUser={currentUser} samples={(samples ?? []).map((sm: { id: number; name: string }) => ({ id: sm.id, name: sm.name }))}
                   initialMeta={samplesTodoMeta ?? { order: [], links: {} }} ideas={(sampleIdeas ?? []) as SampleIdea[]} />
@@ -21053,7 +21061,7 @@ function portalMessageHref(m: PortalMessageItem): string {
 // tag is marked read. Each line can be replied to or opened where it lives.
 type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
 type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
-function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; given?: Array<MyOpenTask & { for: string[]; done: boolean; doneAt: string | null }>; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
+function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; scope?: { type: "group" | "collection"; id: string; name: string } | null; given?: Array<MyOpenTask & { for: string[]; done: boolean; doneAt: string | null }>; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
   const [replyFor, setReplyFor] = useState<string | null>(null);
@@ -21078,6 +21086,10 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
   const [newKind, setNewKind] = useState<"task" | "note">("task");
   const [composerOpen, setComposerOpen] = useState(false);
   const [q, setQ] = useState("");
+  // Opened from a collection / group: show only its notes until ✕ is pressed.
+  const [scopeOn, setScopeOn] = useState(true);
+  const scopeKeyStr = scope ? `${scope.type}:${scope.id}` : "";
+  useEffect(() => { setScopeOn(true); }, [scopeKeyStr]);
   const [newFor, setNewFor] = useState<string>("");
   const [newDue, setNewDue] = useState("");
   const addFetcher = useFetcher();
@@ -21226,11 +21238,20 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
   // Search (top bar): matches the text, who it's from/for, and where it lives.
   const qq = q.trim().toLowerCase();
   const hit = (...parts: Array<string | null | undefined>) => !qq || parts.some((p) => (p ?? "").toLowerCase().includes(qq));
+  const sc = scope && scopeOn ? scope : null;
+  const taskIn = (t: { scopeType: string; scopeId: string }) => !sc || (t.scopeType === sc.type && t.scopeId === sc.id);
+  const msgIn = (m: M) => {
+    if (!sc) return true;
+    const ek = String(m.entityKey ?? "");
+    if (ek === `${sc.type}:${sc.id}`) return true;
+    if (sc.type === "group") return m.entityType === "collection_group" && ek === sc.id;
+    return (m.entityType === "collection_sheet" || m.entityType === "collection_row") && String(m.orderId) === sc.id;
+  };
   // A tag (someone wrote to you) counts as a note.
   const kindOk = (k: string | undefined, isTag = false) => !only || (only === "note" ? (isTag || k === "note") : (!isTag && k !== "note"));
   const itemHit = (i: (typeof items)[number]) => i.kind === "task"
-    ? kindOk(i.task.kind) && hit(i.task.text, i.task.createdBy, i.task.scopeName, areaOf(i))
-    : kindOk(undefined, true) && hit(String(i.msg.body ?? ""), i.msg.fromName, i.msg.productTitle, areaOf(i));
+    ? taskIn(i.task) && kindOk(i.task.kind) && hit(i.task.text, i.task.createdBy, i.task.scopeName, areaOf(i))
+    : msgIn(i.msg) && kindOk(undefined, true) && hit(String(i.msg.body ?? ""), i.msg.fromName, i.msg.productTitle, areaOf(i));
   const shownItems = items.filter(itemHit);
   const myTaskItems = shownItems.filter((i) => i.kind === "task" && i.task.kind !== "note");
   const myNoteItems = shownItems.filter((i) => i.kind === "task" && i.task.kind === "note");
@@ -21248,7 +21269,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
     const text = newText.trim();
     if (!text) return;
     const forId = newFor || (users.find((u) => (u.name ?? "").trim().toLowerCase() === me)?.id ?? "");
-    addFetcher.submit({ intent: "collection_task_add", scopeType: "group", scopeId: "__mine", scopeName: "Notes / To-do", text, kind: newKind, assigneeIds: forId, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
+    addFetcher.submit({ intent: "collection_task_add", scopeType: sc ? sc.type : "group", scopeId: sc ? sc.id : "__mine", scopeName: sc ? sc.name : "Notes / To-do", text, kind: newKind, assigneeIds: forId, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
     setNewText(""); setNewDue("");
   };
   const tabBtn = (id: "mine" | "given" | "team" | "all", label: string) => (
@@ -21305,9 +21326,16 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
         </div>
         )}
         <div style={{ display: "flex", gap: 4, borderBottom: "1px solid #efe4c8", marginBottom: 6 }}>
-          {tabBtn("mine", `My notes${shownItems.length ? ` (${shownItems.length})` : ""}`)}
+          {tabBtn("mine", `Me${shownItems.length ? ` (${shownItems.length})` : ""}`)}
           {tabBtn("given", `Given to others${given.filter((g) => !g.done).length ? ` (${given.filter((g) => !g.done).length})` : ""}`)}
-          {tabBtn("team", "All notes")}
+          {tabBtn("team", "Everyone")}
+          {scope && (
+            <span style={{ marginLeft: "auto", alignSelf: "center", display: "inline-flex", gap: 6 }}>
+              {scopeOn
+                ? <button type="button" onClick={() => setScopeOn(false)} title="Show all notes, not just this collection" style={{ ...chip, background: "#0f766e", color: "#fff" }}>📁 Only {scope.name} ✕ — show all notes</button>
+                : <button type="button" onClick={() => setScopeOn(true)} title={`Show only ${scope.name}`} style={{ ...chip, background: "#f0fdfa", color: "#0f766e", border: "1px solid #99f6e4" }}>📁 Show only {scope.name}</button>}
+            </span>
+          )}
         </div>
         {tab === "all" && <div style={{ fontSize: 13, color: "#78716c", margin: "4px 0" }}>Searching everything — pick a tab to search only there.</div>}
         {(tab === "mine" || tab === "all") && (
@@ -21328,7 +21356,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
           <>
             {tab === "all" && head("Given to others")}
             {tab !== "all" && given.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>You haven't given anyone a task or note yet. Use "+ Task" or "+ Note" and pick someone.</div>}
-            {given.filter((g) => kindOk(g.kind) && hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
+            {given.filter((g) => taskIn(g) && kindOk(g.kind) && hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
               const it = { key: `t:${g.id}`, kind: "task" as const, task: g };
               const href = hrefFor(it);
               const late = !g.done && g.due && g.due < todayIso;
@@ -21351,7 +21379,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
         {(tab === "team" || tab === "all") && (<>
         {/* Everyone's open to-dos, by person (Koku 14 Dec 2026: everyone sees everything). */}
         {(() => {
-          const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`) && kindOk(t.kind) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
+          const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`) && taskIn(t) && kindOk(t.kind) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
           if (!open.length) return null;
           const groups = new Map<string, typeof open>();
           for (const t of open) { const k = t.for.length ? t.for.join(", ") : "Not assigned"; groups.set(k, [...(groups.get(k) ?? []), t]); }
@@ -21385,7 +21413,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
         {everyoneTags.length > 0 && kindOk(undefined, true) && (
           <div style={{ marginTop: 18 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>Everyone's notes</div>
-            {everyoneTags.filter((m) => hit(String((m as M).body ?? ""), (m as M).fromName, m.forName, (m as M).productTitle)).map((m) => {
+            {everyoneTags.filter((m) => msgIn(m as M) && hit(String((m as M).body ?? ""), (m as M).fromName, m.forName, (m as M).productTitle)).map((m) => {
               const it = { key: `x:${m.id}`, kind: "tag" as const, msg: m as M };
               return (
                 <div key={m.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "6px 0", borderBottom: "1px solid #efe4c8" }}>
@@ -21405,7 +21433,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
           <div style={{ marginTop: 18 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#166534", textTransform: "uppercase", letterSpacing: 0.4 }}>Completed — newest first</div>
             {doneLog.length === 0 && <div style={{ fontSize: 14, color: "#a8a29e", padding: "8px 0" }}>Nothing ticked yet.</div>}
-            {doneLog.filter((d) => hit(d.kind === "task" ? d.task?.text : String(d.msg?.body ?? ""), d.kind === "task" ? d.task?.createdBy : d.msg?.fromName)).map((d) => {
+            {doneLog.filter((d) => (d.kind === "task" ? (d.task ? taskIn(d.task) : true) : (d.msg ? msgIn(d.msg) : true)) && hit(d.kind === "task" ? d.task?.text : String(d.msg?.body ?? ""), d.kind === "task" ? d.task?.createdBy : d.msg?.fromName)).map((d) => {
               const text = d.kind === "task" ? d.task?.text ?? "" : String(d.msg?.body ?? "");
               const who = d.kind === "task" ? d.task?.createdBy : d.msg?.fromName;
               return (
