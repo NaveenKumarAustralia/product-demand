@@ -10215,7 +10215,7 @@ const DATED_DESTINATIONS = new Set(["send_to_au", "send_to_aus", "send_to_us", "
 function shipChipLabel(optionLabel: string, value: string, dateLabel: string): string {
   const m = destinationShipMethod(value);
   if (!m) return optionLabel;
-  return m === "Sea" ? `AUS SEA ${dateLabel}` : `${optionLabel} · Air · ${dateLabel}`;
+  return m === "Sea" ? `Send to AUS Sea ${dateLabel}` : `${optionLabel} · Air · ${dateLabel}`; // Koku 14 Dec 2026: "SEND TO AUS SEA 15 MAR"
 }
 function destinationShipMethod(value: string): "Air" | "Sea" | null {
   if (!value || !DATED_DESTINATIONS.has(value)) return null;
