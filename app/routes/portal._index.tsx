@@ -20977,11 +20977,33 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
   const fetcher = useFetcher();
   const me = (currentUserName ?? "").trim().toLowerCase();
   type M = PortalMessageItem & { entityType?: string; entityKey?: string | null; productTitle?: string | null; fromName?: string | null; body?: string; field?: string; createdAt?: string | Date };
+  // Completed list (Koku 14 Dec 2026): every tick is remembered here (newest
+  // first) so an accidental tick can be brought back. Kept per person in this
+  // browser; the last 100 ticks.
+  type DoneEntry = { key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: M };
+  const doneStoreKey = `ke-coms-completed-v1:${me || "anon"}`;
+  const [showDone, setShowDone] = useState(false);
+  const [doneLog, setDoneLog] = useState<DoneEntry[]>([]);
+  const [restored, setRestored] = useState<DoneEntry[]>([]);
+  useEffect(() => {
+    try { const raw = localStorage.getItem(doneStoreKey); if (raw) setDoneLog(JSON.parse(raw) as DoneEntry[]); } catch { /* ignore */ }
+  }, [doneStoreKey]);
+  const saveDoneLog = (next: DoneEntry[]) => {
+    const trimmed = next.slice(0, 100);
+    setDoneLog(trimmed);
+    try { localStorage.setItem(doneStoreKey, JSON.stringify(trimmed)); } catch { /* ignore */ }
+  };
   // Tags only: messages from someone else. Assignment pings are covered by the tasks list.
   const tagged = (messages as M[]).filter((m) => (m.fromName ?? "").trim().toLowerCase() !== me && !(m.entityType === "collection_task" && m.field === "task"));
-  const items = [
+  const baseItems = [
     ...tasks.map((t) => ({ key: `t:${t.id}`, kind: "task" as const, task: t })),
     ...tagged.map((m) => ({ key: `m:${m.id}`, kind: "tag" as const, msg: m })),
+  ];
+  // Brought-back items show again straight away (until the page reloads them).
+  const baseKeys = new Set(baseItems.map((i) => i.key));
+  const items = [
+    ...baseItems,
+    ...restored.filter((r) => !baseKeys.has(r.key)).map((r) => (r.kind === "task" ? { key: r.key, kind: "task" as const, task: r.task! } : { key: r.key, kind: "tag" as const, msg: r.msg! })),
   ].filter((i) => !cleared.has(i.key));
   // "My notes" button: open on demand from any page.
   useEffect(() => {
@@ -21001,8 +21023,17 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
   const post = (data: Record<string, string>) => fetcher.submit(data, { method: "post", action: "/portal" });
   const tick = (i: (typeof items)[number]) => {
     setCleared((c) => new Set(c).add(i.key));
+    setRestored((r) => r.filter((x) => x.key !== i.key));
+    saveDoneLog([{ key: i.key, kind: i.kind, at: new Date().toISOString(), ...(i.kind === "task" ? { task: i.task } : { msg: i.msg }) }, ...doneLog.filter((d) => d.key !== i.key)]);
     if (i.kind === "task") post({ intent: "collection_task_toggle", scopeType: i.task.scopeType, scopeId: i.task.scopeId, taskId: i.task.id, done: "1" });
     else post({ intent: "mark_message_read", messageId: String(i.msg.id) });
+  };
+  const bringBack = (d: DoneEntry) => {
+    if (d.kind === "task" && d.task) post({ intent: "collection_task_toggle", scopeType: d.task.scopeType, scopeId: d.task.scopeId, taskId: d.task.id, done: "0" });
+    else if (d.msg) post({ intent: "mark_message_unread", messageId: String(d.msg.id) });
+    saveDoneLog(doneLog.filter((x) => x.key !== d.key));
+    setCleared((c) => { const n = new Set(c); n.delete(d.key); return n; });
+    setRestored((r) => [d, ...r.filter((x) => x.key !== d.key)]);
   };
   // Where a reply goes: a task's thread, a collection's notes, or the note's own thread.
   const replyTarget = (i: (typeof items)[number]): Record<string, string> | null => {
@@ -21102,7 +21133,33 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
         {tagLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 14 }}>You were tagged</div>}
         {tagLines}
         {items.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>All clear 🎉</div>}
+        {showDone && (
+          <div style={{ marginTop: 18 }}>
+            <div style={{ fontSize: 12, fontWeight: 800, color: "#166534", textTransform: "uppercase", letterSpacing: 0.4 }}>Completed — newest first</div>
+            {doneLog.length === 0 && <div style={{ fontSize: 14, color: "#a8a29e", padding: "8px 0" }}>Nothing ticked yet.</div>}
+            {doneLog.map((d) => {
+              const text = d.kind === "task" ? d.task?.text ?? "" : String(d.msg?.body ?? "");
+              const who = d.kind === "task" ? d.task?.createdBy : d.msg?.fromName;
+              return (
+                <div key={d.key} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
+                  <span style={{ width: 18, height: 18, borderRadius: 999, background: "#16a34a", color: "#fff", fontSize: 12, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0, marginTop: 3 }}>✓</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 15, color: "#57534e", textDecoration: "line-through", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{text}</div>
+                    <div style={{ fontSize: 12, color: "#a8a29e" }}>{[who ? `from ${who}` : "", `ticked ${new Date(d.at).toLocaleString("en-AU", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`].filter(Boolean).join(" · ")}</div>
+                  </div>
+                  <button type="button" onClick={() => bringBack(d)} style={{ ...chip, background: "#fef3c7", color: "#92400e", flexShrink: 0 }}>↩ Bring back</button>
+                </div>
+              );
+            })}
+          </div>
+        )}
         <div style={{ flex: 1, minHeight: 120, backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 37px, #efe4c8 37px, #efe4c8 38px)" }} />
+        {/* Bottom-middle: completed list (Koku 14 Dec 2026). */}
+        <div style={{ position: "sticky", bottom: 0, display: "flex", justifyContent: "center", paddingTop: 10 }}>
+          <button type="button" onClick={() => setShowDone((v) => !v)} style={{ background: showDone ? "#166534" : "#fff", color: showDone ? "#fff" : "#166534", border: "1.5px solid #16a34a", borderRadius: 999, padding: "8px 18px", fontSize: 14, fontWeight: 700, cursor: "pointer", boxShadow: "0 4px 12px rgba(0,0,0,0.08)" }}>
+            ✓ Completed{doneLog.length ? ` (${doneLog.length})` : ""}{showDone ? " ▴" : " ▾"}
+          </button>
+        </div>
       </div>
     </div>,
     document.body,
