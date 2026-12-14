@@ -17557,9 +17557,10 @@ export default function PortalDashboard() {
   // cost is computed live from the fabric-in-stock sheet:
   // averageMeters × costPerMeter. Returns 0 if any required piece
   // (fabric cost, stitching, factory cost, factory profit) is missing.
+  const liveProductInfo = useLiveProductInfo(productInfo);
   const styleCostLookup = useMemo(
-    () => buildStyleCostLookup(productInfo, fabricStockIndex),
-    [productInfo, fabricStockIndex],
+    () => buildStyleCostLookup(liveProductInfo, fabricStockIndex),
+    [liveProductInfo, fabricStockIndex],
   );
   // Flat fabric list for the per-cell fabric picker — memoised so the
   // pickers don't re-render their lists on every parent update.
@@ -26494,9 +26495,10 @@ function CollectionSpreadsheetPage({
   // Stock to a cost in rupees. Fills only empty Price ₹ cells so
   // manual overrides stick. Re-runs once on row load and whenever a
   // row name changes.
+  const liveProductInfo = useLiveProductInfo(productInfo);
   const styleCostLookup = useMemo(
-    () => buildStyleCostLookup(productInfo, fabricStockIndex),
-    [productInfo, fabricStockIndex],
+    () => buildStyleCostLookup(liveProductInfo, fabricStockIndex),
+    [liveProductInfo, fabricStockIndex],
   );
   const allFabrics = useMemo(() => styleCostLookup.allFabrics(), [styleCostLookup]);
   // Fabrics the user has ATTACHED to this collection: fabricNameLower → the
@@ -26599,6 +26601,7 @@ function CollectionSpreadsheetPage({
         { intent: "set_title_price_override", title, rupees: "0" },
         { method: "post" },
       );
+      announceTitleOverride("price", title, "0");
     }
     const fabricRupees = styleCostLookup.fabricCostForTitle(title, styleOverrideId || undefined);
     const next = fabricRupees ? String(Math.round(fabricRupees)) : "";
@@ -28283,10 +28286,10 @@ function CollectionSpreadsheetPage({
                                 costBlocker={styleCostLookup.blockerForTitle(rowName)}
                                 costBreakdown={priceBreakdown}
                                 totalQty={sumCollectionRowQuantity(row)}
-                                onPickFabric={(fabricKey) => fabricOverrideFetcher.submit(
+                                onPickFabric={(fabricKey) => { fabricOverrideFetcher.submit(
                                   { intent: "set_title_fabric_override", title: rowName, fabricKey },
                                   { method: "post" },
-                                )}
+                                ); announceTitleOverride("fabric", rowName, fabricKey); }}
                                 onResetToAutomatic={() => resetPriceToAutomatic(rIdx, rowName, overrideId)}
                                 onPickStyleOverride={(styleId) => pickStyleOverrideForRow(rIdx, styleId)}
                                 onClearStyleOverride={() => clearStyleOverrideForRow(rIdx)}
@@ -41209,6 +41212,44 @@ function ProductionDateCell({ orderId, value, onCommit }: { orderId: number; val
   );
 }
 
+// Picking a style / fabric / price for a title is saved on the server, but the
+// page only saw it after a full reload (Koku 14 Dec 2026: "price comes only
+// after refresh"). Every pick now also announces itself, and pages that work
+// out costs merge the picks into their Product Information straight away.
+type TitleOverrideKind = "style" | "fabric" | "price";
+const TITLE_OVERRIDE_EVENT = "portal-title-override";
+function announceTitleOverride(kind: TitleOverrideKind, title: string, value: string) {
+  try { document.dispatchEvent(new CustomEvent(TITLE_OVERRIDE_EVENT, { detail: { kind, title: title.trim().toLowerCase(), value } })); } catch { /* ignore */ }
+}
+function useLiveProductInfo(productInfo: ProductInfo): ProductInfo {
+  const [local, setLocal] = useState<{ style: Record<string, string>; fabric: Record<string, string>; price: Record<string, string> }>({ style: {}, fabric: {}, price: {} });
+  // A fresh server copy already contains the picks — drop the local ones.
+  useEffect(() => { setLocal({ style: {}, fabric: {}, price: {} }); }, [productInfo]);
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent).detail as { kind: TitleOverrideKind; title: string; value: string };
+      if (!d?.title) return;
+      setLocal((cur) => ({ ...cur, [d.kind]: { ...cur[d.kind], [d.title]: d.value } }));
+    };
+    document.addEventListener(TITLE_OVERRIDE_EVENT, on);
+    return () => document.removeEventListener(TITLE_OVERRIDE_EVENT, on);
+  }, []);
+  return useMemo(() => {
+    if (!Object.keys(local.style).length && !Object.keys(local.fabric).length && !Object.keys(local.price).length) return productInfo;
+    const merge = <T,>(base: Record<string, T> | undefined, add: Record<string, string>, conv: (v: string) => T | null) => {
+      const out: Record<string, T> = { ...(base ?? {}) };
+      for (const [k, v] of Object.entries(add)) { const c = conv(v); if (c == null) delete out[k]; else out[k] = c; }
+      return out;
+    };
+    return {
+      ...productInfo,
+      titleStyleOverrides: merge(productInfo.titleStyleOverrides, local.style, (v) => (v.trim() ? v.trim() : null)),
+      titleFabricOverrides: merge(productInfo.titleFabricOverrides, local.fabric, (v) => (v.trim() ? v.trim().toLowerCase() : null)),
+      titlePriceOverrides: merge(productInfo.titlePriceOverrides, local.price, (v) => (Number(v) > 0 ? Number(v) : null)),
+    } as ProductInfo;
+  }, [productInfo, local]);
+}
+
 // Inline "Pick style" picker shown in the restock Cost ₹ cell when
 // the product title doesn't auto-resolve to a Product Information
 // style. Picking writes a global title → styleId override via the
@@ -41221,6 +41262,7 @@ function RestockCostPicker({ productInfo, productTitle }: { productInfo: Product
       { intent: "set_title_style_override", title: productTitle, styleId },
       { method: "post" },
     );
+    announceTitleOverride("style", productTitle, styleId);
   };
   return <CollectionStylePicker productInfo={productInfo} currentName={productTitle} onPick={onPick} />;
 }
@@ -41252,9 +41294,9 @@ function CostFallbacks({
     fetcher.submit(fields, { method: "post" });
     onPicked?.();
   };
-  const onPickStyle = (styleId: string) => submit({ intent: "set_title_style_override", title: productTitle, styleId });
-  const onPickFabric = (fabricKey: string) => submit({ intent: "set_title_fabric_override", title: productTitle, fabricKey });
-  const onSetPrice = (rupees: number) => submit({ intent: "set_title_price_override", title: productTitle, rupees: String(rupees) });
+  const onPickStyle = (styleId: string) => { submit({ intent: "set_title_style_override", title: productTitle, styleId }); announceTitleOverride("style", productTitle, styleId); };
+  const onPickFabric = (fabricKey: string) => { submit({ intent: "set_title_fabric_override", title: productTitle, fabricKey }); announceTitleOverride("fabric", productTitle, fabricKey); };
+  const onSetPrice = (rupees: number) => { submit({ intent: "set_title_price_override", title: productTitle, rupees: String(rupees) }); announceTitleOverride("price", productTitle, String(rupees)); };
   return (
     <div style={{
       display: "flex",
