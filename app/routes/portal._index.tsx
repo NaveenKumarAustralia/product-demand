@@ -6844,22 +6844,22 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     styleList.sort((a, b) => b.n.length - a.n.length);
     const overrideStyleId = (productInfo.titleStyleOverrides ?? {})[titleLower];
     const style = (overrideStyleId ? styleList.find((s) => s.id === overrideStyleId) : null)
-      ?? styleList.find((s) => titleLower === s.n || titleLower.startsWith(s.n + " ")) ?? null;
+      ?? styleList.find((s) => titleLower === s.n || titleLower.startsWith(s.n + " ")) ?? styleList.find((s) => styleNameMatchesTitle(titleLower, s.n)) ?? null;
     const styleId = style?.id ?? null;
 
     // Fabric names that appear as a whole word in the title (the print).
     const distinctNames = Array.from(new Set([...merged.values()].map((c) => c.name.trim().toLowerCase()).filter((n) => n.length >= 3)));
     const nameMatched = new Set<string>();
-    for (const n of distinctNames) {
-      const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`\\b${escaped}\\b`, "i").test(titleLower)) nameMatched.add(n);
-    }
+    for (const n of distinctNames) if (fabricNameExactInTitle(titleLower, n)) nameMatched.add(n);
+    if (!nameMatched.size) for (const n of distinctNames) if (fabricNameLooseInTitle(titleLower, n)) nameMatched.add(n);
 
     // Candidate = a fabric linked to this product's style (via Products popup) OR
     // whose name is in the title. Linked matches rank first.
     const candidates = [...merged.values()]
       .map((c) => ({ key: c.key, name: c.name, fabricType: c.fabricType, inStock: c.inStock, onOrder: c.onOrder, linked: !!(styleId && c.styleIds.has(styleId)) || nameMatched.has(c.name.trim().toLowerCase()) }))
-      .filter((c) => c.linked)
+      // Koku 14 Dec 2026: when the print is in the title ("… Deep Lagoon"),
+      // show only that fabric, not every fabric linked to the style.
+      .filter((c) => (nameMatched.size ? nameMatched.has(c.name.trim().toLowerCase()) : c.linked))
       .sort((a, b) => (b.inStock + b.onOrder) - (a.inStock + a.onOrder))
       .map(({ linked: _l, ...c }) => c);
 
@@ -11657,6 +11657,43 @@ type StyleCostLookup = {
   // the on-hand meters live on a different same-name row — this sees them all.
   stockMetersForName: (name: string | null | undefined) => number;
 };
+// ─── Loose name matching (Koku 14 Dec 2026) ─────────────────────────────────
+// "Remi Pant Deep Lagoon" must find the fabric typed as "Deep lagon", and
+// "Tenzin Pant Shikari" must find the style "Tenzin Pants". Exact matches
+// always win; the loose match only allows ONE letter different (names of 6+
+// letters) or a plural "s".
+function editDistanceAtMost1(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+function fabricNameExactInTitle(titleLower: string, nameLower: string): boolean {
+  const escaped = nameLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b${escaped}\\b`, "i").test(titleLower);
+}
+function fabricNameLooseInTitle(titleLower: string, nameLower: string): boolean {
+  const name = nameLower.trim().replace(/\s+/g, " ");
+  if (name.replace(/\s/g, "").length < 6) return false;
+  const words = titleLower.trim().split(/\s+/);
+  const k = name.split(" ").length;
+  for (let i = 0; i + k <= words.length; i++) {
+    if (editDistanceAtMost1(words.slice(i, i + k).join(" "), name)) return true;
+  }
+  return false;
+}
+function styleNameMatchesTitle(titleLower: string, styleLower: string): boolean {
+  const t = titleLower.trim(), n = styleLower.trim();
+  if (!n) return false;
+  const forms = [n, n.endsWith("s") ? n.slice(0, -1) : `${n}s`];
+  return forms.some((f) => f && (t === f || t.startsWith(f + " ")));
+}
+
 function buildStyleCostLookup(
   productInfo: ProductInfo,
   fabricStockIndex: FabricStockEntry[],
@@ -11727,11 +11764,11 @@ function buildStyleCostLookup(
     | { kind: "unlinked"; fabricName: string }
     | { kind: "no-match" };
   const findFabricForStyle = (style: ProductInfoStyle, lowercaseTitle: string): FabricMatch => {
+    // Exact name first; only if none matches, allow a one-letter typo ("Deep lagon").
+    const exactHit = fabricNamesByLength.some((n) => n.length >= 3 && fabricNameExactInTitle(lowercaseTitle, n));
     for (const name of fabricNamesByLength) {
       if (name.length < 3) continue;
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const re = new RegExp(`\\b${escaped}\\b`, "i");
-      if (!re.test(lowercaseTitle)) continue;
+      if (!(exactHit ? fabricNameExactInTitle(lowercaseTitle, name) : fabricNameLooseInTitle(lowercaseTitle, name))) continue;
       const candidates = candidatesByName.get(name) ?? [];
       if (candidates.length === 1) {
         // Unique fabric name → match without requiring a style link.
@@ -11760,6 +11797,8 @@ function buildStyleCostLookup(
     for (const entry of styles) {
       if (haystack === entry.name || haystack.startsWith(entry.name + " ")) return entry.style;
     }
+    // "Tenzin Pant …" ↔ style "Tenzin Pants" (plural / singular).
+    for (const entry of styles) if (styleNameMatchesTitle(haystack, entry.name)) return entry.style;
     return null;
   };
   const findStyleById = (styleId: string): ProductInfoStyle | null => {
@@ -13066,11 +13105,10 @@ function findFabricStockMatches(title: string, index: FabricStockEntry[], pinned
   const lower = title.toLowerCase();
   const names = Array.from(new Set(index.map((i) => i.name))).sort((a, b) => b.length - a.length);
   const keyFor = (sn: string, nm: string) => `${(sn ?? "").trim().toLowerCase()}::${(nm ?? "").trim().toLowerCase()}`;
+  const exactHit = names.some((n) => n.length >= 3 && fabricNameExactInTitle(lower, n.toLowerCase()));
   for (const name of names) {
     if (name.length < 3) continue;
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`\\b${escaped}\\b`, "i");
-    if (re.test(lower)) {
+    if (exactHit ? fabricNameExactInTitle(lower, name.toLowerCase()) : fabricNameLooseInTitle(lower, name.toLowerCase())) {
       const matches = index.filter((i) => i.name.toLowerCase() === name.toLowerCase());
       // If the user has PICKED a fabric for this product, show only that one
       // (plus any same-type on-order rows) — not the other same-named fabrics.
@@ -35109,7 +35147,7 @@ function computeFabricPinAssignments(productInfo: ProductInfo): Map<string, Arra
     if (!title || !fabricKey) continue;
     const ovId = styleOv[title];
     const st = (ovId ? styles.find((s) => s.id === ovId) : null)
-      ?? styles.find((s) => title === s.n || title.startsWith(s.n + " ")) ?? null;
+      ?? styles.find((s) => title === s.n || title.startsWith(s.n + " ")) ?? styles.find((s) => styleNameMatchesTitle(title, s.n)) ?? null;
     if (!st) continue;
     const seen = seenPerKey.get(fabricKey) ?? new Set<string>();
     if (seen.has(st.id)) continue;
@@ -35185,7 +35223,7 @@ function resolveOrderFabricForDeduction(productInfo: ProductInfo, sheets: Fabric
   const tso = productInfo.titleStyleOverrides ?? {};
   const tfo = productInfo.titleFabricOverrides ?? {};
   const ovId = tso[tl];
-  const st = (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? null;
+  const st = (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? styleList.find((s) => styleNameMatchesTitle(tl, s.n)) ?? null;
   const sid = st?.id ?? null;
   let key = "";
   const pin = mergeKeyOf(tfo[tl] ?? "");
