@@ -17364,6 +17364,12 @@ export default function PortalDashboard() {
     // the layout-reset effects have run.
     if (!didRestoreScrollRef.current) {
       didRestoreScrollRef.current = true;
+      // Arriving from a note link: don't jump back to the old scroll spot.
+      if (new URLSearchParams(window.location.search).get("thread")) return () => {
+        els.forEach(([, el]) => el.removeEventListener("scroll", save));
+        window.removeEventListener("beforeunload", save);
+        cancelAnimationFrame(raf);
+      };
       requestAnimationFrame(() => requestAnimationFrame(() => {
         for (const [which, el] of containers()) {
           try {
@@ -17637,7 +17643,22 @@ export default function PortalDashboard() {
   const [restockVisibleCount, setRestockVisibleCount] = useState(RESTOCK_PAGE_SIZE);
   // New search → start again from the first page.
   useEffect(() => { setRestockVisibleCount(RESTOCK_PAGE_SIZE); }, [restockSearch]);
-  const shownOrders = page === "restock" ? visibleOrders.slice(0, restockVisibleCount) : visibleOrders;
+  // Koku 14 Dec 2026: opening a note for a row far down (row 51, row 650…)
+  // never got there — the 50-row window had to mount hundreds of heavy rows
+  // first. Now the row the note is about is simply shown FIRST, at the top.
+  const threadTargetId = (() => {
+    const th = searchParams.get("thread");
+    if (!th) return null;
+    const [et, oid] = th.split(":");
+    return et === "supplier_order" && oid ? oid : null;
+  })();
+  const shownOrders = page === "restock"
+    ? (() => {
+        const target = threadTargetId ? visibleOrders.find((o) => String(o.id) === threadTargetId) : undefined;
+        if (!target) return visibleOrders.slice(0, restockVisibleCount);
+        return [target, ...visibleOrders.filter((o) => o !== target).slice(0, restockVisibleCount - 1)];
+      })()
+    : visibleOrders;
   const restockHasMore = page === "restock" && visibleOrders.length > shownOrders.length;
   // Load the next page when the sentinel row scrolls near the bottom.
   const restockSentinelRef = useRef<HTMLTableRowElement | null>(null);
@@ -17664,7 +17685,7 @@ export default function PortalDashboard() {
     // small buffer so it isn't the very last row). The scroll effect above then
     // finds it on its next poll.
     const idx = visibleOrders.findIndex((o) => String(o.id) === String(orderId));
-    if (idx >= 0 && idx + 1 > restockVisibleCount) setRestockVisibleCount(Math.min(visibleOrders.length, idx + 10));
+    void idx; // the target row is now shown first (see shownOrders) — no need to mount everything above it
   }, [page, searchParams, visibleOrders, restockVisibleCount]);
   // Lookup: product title (e.g. "Vivien Dress Queen Protea") → per-piece
   // rupee cost. Style data drives stitching/factory/profit/etc. Fabric
