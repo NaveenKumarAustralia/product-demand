@@ -734,6 +734,30 @@ const readTools: ToolDef[] = [
     },
   },
   {
+    name: "get_fabric_sheet_rows",
+    title: "Fabric sheet rows (raw)",
+    description: "Read-only: the raw saved fabric-sheet rows whose Name matches, with each sheet's exact column headers (stray spaces shown). For finding why a fabric's cost or stock isn't read.",
+    inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const want = (str(args.name, "name", { max: 100 }) ?? "").trim().toLowerCase();
+      const setting = await prisma.portalSetting.findUnique({ where: { key: "production-portal-fabric-manual-sheets-v1" }, select: { value: true } });
+      const raw = setting?.value as unknown;
+      const sheets = (Array.isArray(raw) ? raw : (raw && typeof raw === "object" && Array.isArray((raw as { sheets?: unknown[] }).sheets) ? (raw as { sheets: unknown[] }).sheets : [])) as Array<{ gid?: string; name?: string; kind?: string; headers?: unknown[]; rows?: unknown[][] }>;
+      const out: unknown[] = [];
+      for (const sh of sheets) {
+        const headers = (sh.headers ?? []).map((h) => JSON.stringify(String(h ?? "")));
+        (sh.rows ?? []).forEach((row, i) => {
+          if (!Array.isArray(row)) return;
+          if (!row.some((c) => String(c ?? "").trim().toLowerCase() === want)) return;
+          out.push({ sheet: sh.name, gid: sh.gid, kind: sh.kind, rowIndex: i, headers, cells: row.map((c) => { const v = String(c ?? ""); return /^data:image\//.test(v) ? "[image]" : JSON.stringify(v.slice(0, 120)); }) });
+        });
+      }
+      return { structured: { rawType: Array.isArray(raw) ? "array" : typeof raw, sheetCount: sheets.length, matches: out } };
+    },
+  },
+  {
     name: "list_new_collections",
     title: "New collections",
     description: "New-collection planning sheets in the portal (names, size of each sheet, last update). Use get_new_collection for the rows.",
