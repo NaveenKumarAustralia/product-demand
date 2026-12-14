@@ -21157,7 +21157,7 @@ function TaggedPopup({ messages, tasks, currentUserName, users = [], context = {
         {/* Bottom-middle: completed list (Koku 14 Dec 2026). */}
         <div style={{ position: "sticky", bottom: 0, display: "flex", justifyContent: "center", paddingTop: 10 }}>
           <button type="button" onClick={() => setShowDone((v) => !v)} style={{ background: showDone ? "#166534" : "#fff", color: showDone ? "#fff" : "#166534", border: "1.5px solid #16a34a", borderRadius: 999, padding: "8px 18px", fontSize: 14, fontWeight: 700, cursor: "pointer", boxShadow: "0 4px 12px rgba(0,0,0,0.08)" }}>
-            ✓ Completed{doneLog.length ? ` (${doneLog.length})` : ""}{showDone ? " ▴" : " ▾"}
+            {showDone ? "Hide completed tasks" : "Show completed tasks"}{doneLog.length ? ` (${doneLog.length})` : ""}{showDone ? " ▴" : " ▾"}
           </button>
         </div>
       </div>
