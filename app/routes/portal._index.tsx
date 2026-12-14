@@ -37568,8 +37568,12 @@ function PackingListLineRow({
   const value = total * effectivePrice;
 
   const rowHeightKey = `packing:${line.id}`;
+  // ▼ under the SKU: Shopify stock + units sold per size, same as the
+  // Existing Products Restock page (Koku 14 Dec 2026).
+  const [inventoryOpen, setInventoryOpen] = useState(false);
 
   return (
+    <>
     <tr style={{ ...s.row, ...(rowHeights[rowHeightKey] ? { height: rowHeights[rowHeightKey] } : {}) }}>
       <RowNumberCell rowNumber={rowIndex + 1} actions={[
         { label: "Add row", onClick: () => submitPortalCell(fetcher, { intent: "add_custom_packing_line", packingId: line.packingListId }) },
@@ -37587,7 +37591,19 @@ function PackingListLineRow({
           updateParams={updateParams}
         />
       </PackingTd>
-      <PackingTd rowIndex={rowIndex} colIndex={4}><PackingSkuCell lineId={line.id} value={line.sku ?? ""} /></PackingTd>
+      <PackingTd rowIndex={rowIndex} colIndex={4}>
+        <div style={{ position: "relative" }}>
+          <PackingSkuCell lineId={line.id} value={line.sku ?? ""} />
+          {line.productId ? (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); setInventoryOpen((v) => !v); }}
+              title={inventoryOpen ? "Hide Shopify stock and sales" : "Show Shopify stock and sales"}
+              style={{ position: "absolute", right: 2, bottom: 2, border: "none", background: "transparent", color: "#4b5563", fontSize: 12, cursor: "pointer", padding: "2px 4px", lineHeight: 1 }}
+            >{inventoryOpen ? "▲" : "▼"}</button>
+          ) : null}
+        </div>
+      </PackingTd>
       {sizes.map((size, sizeIndex) => (
         <PackingTd
           key={size}
@@ -37700,6 +37716,96 @@ function PackingListLineRow({
         </PackingTd>
       ))}
     </tr>
+    {inventoryOpen && line.productId ? (
+      <PackingInventoryRows
+        productId={line.productId}
+        productTitle={line.productTitle ?? ""}
+        sizes={sizes}
+        frozenOffsets={frozenOffsets}
+        trailingCols={4 + (showShopifyColumn ? 1 : 0) + customColumns.length}
+      />
+    ) : null}
+    </>
+  );
+}
+
+// The two grey rows under a packing row (Shopify stock, units sold), laid out
+// exactly like the Existing Products Restock page's ▼ rows.
+function PackingInventoryRows({ productId, productTitle, sizes, frozenOffsets, trailingCols }: {
+  productId: string;
+  productTitle: string;
+  sizes: string[];
+  frozenOffsets?: number[];
+  trailingCols: number;
+}) {
+  const inventoryFetcher = useFetcher<{ variantsBySize?: Record<string, number>; total?: number }>();
+  const salesFetcher = useFetcher<{ ok?: boolean; soldBySize?: Record<string, number>; total?: number }>();
+  const [days, setDays] = useState(30);
+  useEffect(() => {
+    if (inventoryFetcher.state === "idle" && !inventoryFetcher.data) inventoryFetcher.load(`/api/product-inventory?productId=${encodeURIComponent(productId)}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [productId]);
+  useEffect(() => {
+    salesFetcher.submit({ intent: "product_sales", productId, productTitle, days: String(days) }, { method: "post" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [productId, days]);
+  const stockData = inventoryFetcher.data?.variantsBySize ?? null;
+  const stockLoading = !stockData && inventoryFetcher.state !== "idle";
+  const stockByNorm = new Map<string, number>();
+  for (const [title, qty] of Object.entries(stockData ?? {})) {
+    const k = normalizeVariantSizeLabel(title);
+    stockByNorm.set(k, (stockByNorm.get(k) ?? 0) + qty);
+  }
+  const soldData = salesFetcher.data?.soldBySize ?? null;
+  const salesLoading = salesFetcher.state !== "idle";
+  const salesFailed = Boolean(salesFetcher.data && salesFetcher.data.ok === false);
+  const sold = "#b45309";
+  const frozen = (i: number): React.CSSProperties => {
+    const left = i === 0 ? 0 : frozenOffsets?.[i - 1];
+    return left === undefined ? {} : { position: "sticky", left, zIndex: 30 };
+  };
+  const lead = [0, 1, 2, 3, 4].map((i) => <td key={i} style={{ ...s.inventoryBlankCell, ...frozen(i) }} />);
+  const tail = Array.from({ length: trailingCols }, (_, i) => <td key={`t${i}`} style={s.inventoryBlankCell} />);
+  return (
+    <>
+      <tr style={s.inventoryRow}>
+        {lead}
+        <td style={s.inventoryLabelCell}>Shopify</td>
+        {sizes.map((size) => (
+          <td key={size} style={{ ...s.td, ...s.inventoryQtyCell }}>
+            {stockLoading ? "…" : stockData ? (stockByNorm.get(normalizeVariantSizeLabel(size)) ?? 0) : "—"}
+          </td>
+        ))}
+        <td style={{ ...s.td, ...s.inventoryQtyCell }}><span style={s.total}>{stockLoading ? "…" : stockData ? (inventoryFetcher.data?.total ?? 0) : "—"}</span></td>
+        <td style={{ ...s.td, ...s.inventoryStatusCell }}>{stockLoading ? "Loading…" : "Available"}</td>
+        {tail}
+      </tr>
+      <tr style={s.inventoryRow}>
+        {lead.map((c, i) => <td key={i} style={{ ...s.inventoryBlankCell, ...frozen(i) }} />)}
+        <td style={s.inventoryLabelCell}>
+          <select
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+            title="How many were sold in the last N days (from the sales dashboard)"
+            style={{ width: "100%", boxSizing: "border-box", fontSize: 10, fontWeight: 800, border: "1px solid #e2e8f0", borderRadius: 5, padding: "2px 3px", background: "#fff", color: "#92400e", cursor: "pointer" }}
+          >
+            <option value={1}>Sold 1d</option>
+            <option value={7}>Sold 7d</option>
+            <option value={14}>Sold 14d</option>
+            <option value={30}>Sold 30d</option>
+            <option value={90}>Sold 90d</option>
+          </select>
+        </td>
+        {sizes.map((size) => (
+          <td key={size} style={{ ...s.td, ...s.inventoryQtyCell, color: sold }}>
+            {salesLoading ? "…" : salesFailed || !soldData ? "—" : (soldData[normalizeVariantSizeLabel(size)] ?? 0)}
+          </td>
+        ))}
+        <td style={{ ...s.td, ...s.inventoryQtyCell }}><span style={{ ...s.total, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</span></td>
+        <td style={{ ...s.td, ...s.inventoryStatusCell, color: sold }}>{salesLoading ? "Loading…" : salesFailed ? "No sales data" : `Sold ${days}d`}</td>
+        {tail.map((c, i) => <td key={`t${i}`} style={s.inventoryBlankCell} />)}
+      </tr>
+    </>
   );
 }
 
