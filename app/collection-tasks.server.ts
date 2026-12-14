@@ -37,6 +37,9 @@ export type CollectionTask = {
   step?: number;              // current step number, from 1
   chainId?: string | null;    // the saved chain it was started from
   history?: TaskHistoryEntry[];
+  // Notes / To-do (Koku 14 Dec 2026): a "note" is information (no date; the
+  // person ticks it as seen); a missing kind = a task.
+  kind?: "task" | "note";
 };
 
 // One line in a task's history. Names are kept as well as ids so old
@@ -141,6 +144,7 @@ export function normalizeCollectionTasks(value: unknown): CollectionTask[] {
       ...(t.title ? { title: String(t.title) } : {}),
       ...(Number(t.step) > 0 ? { step: Number(t.step) } : {}),
       ...(t.chainId ? { chainId: String(t.chainId) } : {}),
+      ...(t.kind === "note" ? { kind: "note" as const } : {}),
       ...(Array.isArray(t.history) ? { history: (t.history as unknown[]).filter((h): h is TaskHistoryEntry => Boolean(h) && typeof h === "object" && typeof (h as TaskHistoryEntry).kind === "string").slice(-100) } : {}),
     });
   }

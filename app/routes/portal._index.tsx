@@ -2765,7 +2765,18 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const myOpenTasks = currentUser
     ? allTasksForMe
         .filter((t) => !t.done && taskAssignees(t).some((a) => a.id === currentUser.id))
-        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt }))
+        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task" }))
+    : [];
+  // Notes / To-do → "Given to others": what I gave other people (open, plus
+  // what they finished/saw in the last 14 days), so I can see where it stands.
+  const givenByMe = currentUser
+    ? allTasksForMe
+        .filter((t) => (t.createdBy ?? "").trim().toLowerCase() === (currentUser.name ?? "").trim().toLowerCase())
+        .filter((t) => { const who = taskAssignees(t); return who.length > 0 && !who.some((a) => a.id === currentUser.id); })
+        .filter((t) => !t.done || (t.doneAt && Date.now() - new Date(t.doneAt).getTime() < 14 * 86400000))
+        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", done: t.done, doneAt: t.doneAt, for: taskAssignees(t).map((a) => a.name).filter(Boolean) }))
+        .sort((a, b) => Number(a.done) - Number(b.done) || (a.due ?? "9999").localeCompare(b.due ?? "9999"))
+        .slice(0, 200)
     : [];
   // Important coms → "Show completed tasks" (Koku 14 Dec 2026): the full
   // history from the server (any browser / phone): my finished tasks + tagged
@@ -2778,7 +2789,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         if (!t.done || !taskAssignees(t).some((a) => a.id === currentUser.id)) continue;
         const at = t.doneAt ? new Date(t.doneAt).getTime() : 0;
         if (!at || at < since) continue;
-        myCompletedComs.push({ key: `t:${t.id}`, kind: "task", at: new Date(at).toISOString(), task: { id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt } });
+        myCompletedComs.push({ key: `t:${t.id}`, kind: "task", at: new Date(at).toISOString(), task: { id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task" } });
       }
       const readMsgs = await prisma.portalMessage.findMany({
         where: { userId: currentUser.id, readAt: { not: null, gte: new Date(since) } },
@@ -2805,7 +2816,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         if (t.done) continue;
         const who = taskAssignees(t);
         if (who.some((a) => a.id === currentUser.id)) continue; // already under "For you"
-        everyoneOpenTasks.push({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, for: who.map((a) => a.name).filter(Boolean) });
+        everyoneOpenTasks.push({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", for: who.map((a) => a.name).filter(Boolean) });
       }
       everyoneOpenTasks.splice(300);
       const nameById = new Map(users.map((u) => [u.id, u.name] as const));
@@ -3208,6 +3219,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     myCompletedComs,
     everyoneOpenTasks,
     everyoneTags,
+    givenByMe,
     messageContext,
     // Collection notes missing a collection name get it from the folder list.
     allNotes: (() => {
@@ -5258,13 +5270,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const tasks = await readAllCollectionTasks();
 
     // Assigning a task pings the assignee via the same unread bell as notes.
-    const bellForAssignee = async (assigneeId: string, assigneeName: string, text: string) => {
+    const bellForAssignee = async (assigneeId: string, assigneeName: string, text: string, isNote = false) => {
       if (!assigneeId || assigneeId === currentUser.id) return;
       await prisma.portalMessage.create({ data: {
         userId: assigneeId, userName: assigneeName,
         orderId: scopeType === "collection" ? (Number(scopeId) || 0) : 0,
         entityType: "collection_task", entityKey: `${scopeType}:${scopeId}`, field: "task",
-        fromName: currentUser.name, productTitle: scopeName, body: `Task: ${text}`,
+        fromName: currentUser.name, productTitle: scopeName, body: `${isNote ? "Note" : "Task"}: ${text}`,
       }});
     };
 
@@ -5280,16 +5292,18 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const dueRaw = String(form.get("due") ?? "").trim();
       const due = /^\d{4}-\d{2}-\d{2}$/.test(dueRaw) ? dueRaw : null;
       const imageKey = String(form.get("imageKey") ?? "").trim() || null;
+      const isNote = String(form.get("kind") ?? "") === "note";
       const task: CollectionTask = {
         // The page may pick the id (so it can link the new to-do to a collection straight away).
         id: (() => { const want = String(form.get("id") ?? "").trim(); return /^t_[a-z0-9_]{6,40}$/.test(want) && !tasks.some((t) => t.id === want) ? want : `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`; })(),
         scopeType, scopeId, scopeName, text,
         assigneeId: assignee?.id ?? null, assigneeName: assignee?.name ?? null,
         ...(people.length ? { assignees: people.map((u) => ({ id: u.id, name: u.name })) } : {}),
-        due, done: false, doneAt: null, imageKey, createdBy: currentUser.name, createdAt: new Date().toISOString(),
+        due: isNote ? null : due, done: false, doneAt: null, imageKey, createdBy: currentUser.name, createdAt: new Date().toISOString(),
+        ...(isNote ? { kind: "note" as const } : {}),
       };
       await writeAllCollectionTasks([...tasks, task]);
-      for (const u of people) await bellForAssignee(u.id, u.name, text);
+      for (const u of people) await bellForAssignee(u.id, u.name, text, isNote);
       return jsonResponse({ ok: true, task });
     }
 
@@ -17200,6 +17214,7 @@ export default function PortalDashboard() {
     myCompletedComs,
     everyoneOpenTasks,
     everyoneTags,
+    givenByMe,
     messageContext,
     allNotes,
     messageOrderId,
@@ -18263,7 +18278,7 @@ export default function PortalDashboard() {
                 style={{ display: "inline-flex", alignItems: "center", gap: 6, background: aiOpen ? "#0f766e" : "#fff", color: aiOpen ? "#fff" : "#0f766e", border: "1px solid #0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}
               >✨ AI</button>
               {/* Messages bell switched off (Koku 14 Dec 2026) — everything is in Notes / To-do. */}
-              <TaggedPopup page={page} everyoneTasks={(everyoneOpenTasks ?? []) as never[]} everyoneTags={(everyoneTags ?? []) as never[]} messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
+              <TaggedPopup page={page} given={(givenByMe ?? []) as never[]} everyoneTasks={(everyoneOpenTasks ?? []) as never[]} everyoneTags={(everyoneTags ?? []) as never[]} messages={messages} completed={(myCompletedComs ?? []) as never[]} tasks={(myOpenTasks ?? []) as MyOpenTask[]} currentUserName={currentUser?.name ?? null} users={users} context={messageContext ?? {}} />
               {page === "samples" && (
                 <SamplesTodoPopup users={users} currentUser={currentUser} samples={(samples ?? []).map((sm: { id: number; name: string }) => ({ id: sm.id, name: sm.name }))}
                   initialMeta={samplesTodoMeta ?? { order: [], links: {} }} ideas={(sampleIdeas ?? []) as SampleIdea[]} />
@@ -21015,9 +21030,9 @@ function portalMessageHref(m: PortalMessageItem): string {
 // Done only closes it (it comes back next time they open the portal, while
 // items remain). Ticking an item clears it: an assigned note is marked done; a
 // tag is marked read. Each line can be replied to or opened where it lives.
-type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
-type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string };
-function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
+type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
+type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
+function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; given?: Array<MyOpenTask & { for: string[]; done: boolean; doneAt: string | null }>; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
   const [replyFor, setReplyFor] = useState<string | null>(null);
@@ -21034,6 +21049,13 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
   const [sessionDone, setSessionDone] = useState<DoneEntry[]>([]);
   const [broughtBack, setBroughtBack] = useState<Set<string>>(new Set());
   const [restored, setRestored] = useState<DoneEntry[]>([]);
+  // Tabs + the "+ New" box (Koku 14 Dec 2026): Mine · Given to others · Team.
+  const [tab, setTab] = useState<"mine" | "given" | "team">("mine");
+  const [newText, setNewText] = useState("");
+  const [newKind, setNewKind] = useState<"task" | "note">("task");
+  const [newFor, setNewFor] = useState<string>("");
+  const [newDue, setNewDue] = useState("");
+  const addFetcher = useFetcher();
   const doneLog: DoneEntry[] = (() => {
     const seen = new Set<string>();
     const out: DoneEntry[] = [];
@@ -21111,7 +21133,8 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
     setSent((c) => new Set(c).add(i.key)); setReplyText(""); setReplyFor(null);
   };
   const hrefFor = (i: (typeof items)[number]) => i.kind === "task"
-    ? (i.task.scopeType === "group" && i.task.scopeId === "__todo" ? "/portal?page=collections-yearly&todo=1"
+    ? (i.task.scopeId === "__mine" ? ""
+      : i.task.scopeType === "group" && i.task.scopeId === "__todo" ? "/portal?page=collections-yearly&todo=1"
       : i.task.scopeType === "group" && i.task.scopeId === "__samples_todo" ? "/portal?page=samples&todo=1"
       : i.task.scopeType === "group"
       ? `/portal?page=collections&groupId=${encodeURIComponent(i.task.scopeId)}&notes=${encodeURIComponent(i.task.scopeId)}`
@@ -21119,6 +21142,7 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
     : portalMessageHref(i.msg);
   // Which part of the portal a line lives in, e.g. "Collections · Deep Forest".
   const areaOf = (i: (typeof items)[number]): string => {
+    if (i.kind === "task" && i.task.scopeId === "__mine") return i.task.kind === "note" ? "Note" : "To-do";
     if (i.kind === "task") return i.task.scopeId === "__samples_todo" ? "Samples · to-do" : ["Collections", i.task.scopeName].filter(Boolean).join(" · ");
     const et = i.msg.field === "sample_notes" ? "sample_iteration" : (i.msg.entityType || "supplier_order");
     const area = (i.msg.entityKey ?? "") === "group:__samples_todo" || et === "sample_idea" ? "Samples"
@@ -21132,8 +21156,8 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
   };
   const fmt = (d: string | Date | null | undefined) => d ? new Date(typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? `${d}T00:00:00` : d).toLocaleDateString("en-AU", { day: "numeric", month: "short" }) : "";
   const chip: React.CSSProperties = { border: "none", borderRadius: 999, padding: "4px 12px", fontSize: 14, fontWeight: 600, minHeight: 28, display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", whiteSpace: "nowrap", textDecoration: "none" };
-  const lines = (kind: "task" | "tag") => items.filter((i) => i.kind === kind).map((i) => {
-    const text = i.kind === "task" ? i.task.text : String(i.msg.body ?? "");
+  const renderItem = (i: (typeof items)[number]) => {
+    const text = i.kind === "task" ? `${i.task.kind === "note" ? "📝 " : ""}${i.task.text}` : String(i.msg.body ?? "");
     const where = i.kind === "task" ? i.task.scopeName : i.msg.productTitle;
     const who = i.kind === "task" ? i.task.createdBy : i.msg.fromName;
     const date = i.kind === "task" ? i.task.due : null;
@@ -21158,7 +21182,7 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
             <span title="Where this note is" style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(i)}</span>
             {date && <span style={{ ...chip, cursor: "default", background: "#fdf0db", color: "#b45309" }}>📅 {fmt(date)}</span>}
             {canReply && <button type="button" onClick={() => { setReplyFor(replyFor === i.key ? null : i.key); setReplyText(""); }} style={{ ...chip, background: "#f5f5f4", color: "#44403c" }}>💬 Reply {replyFor === i.key ? "▴" : "▾"}</button>}
-            <a href={hrefFor(i)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
+            {hrefFor(i) ? <a href={hrefFor(i)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a> : null}
           </div>
         </div>
         {replyFor === i.key && (
@@ -21169,9 +21193,33 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
         )}
       </div>
     );
-  });
-  const taskLines = lines("task");
-  const tagLines = lines("tag");
+  };
+  // ── Mine: tasks by date (Overdue · Today · Tomorrow · Later · No date),
+  // then tags, then notes. ──
+  const todayIso = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
+  const tomorrowIso = (() => { const d = new Date(Date.now() + 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
+  const myTaskItems = items.filter((i) => i.kind === "task" && i.task.kind !== "note");
+  const myNoteItems = items.filter((i) => i.kind === "task" && i.task.kind === "note");
+  const tagLines = items.filter((i) => i.kind === "tag").map(renderItem);
+  const bucketOf = (due: string | null) => !due ? "none" : due < todayIso ? "overdue" : due === todayIso ? "today" : due === tomorrowIso ? "tomorrow" : "later";
+  const buckets: Array<{ id: string; label: string; color: string }> = [
+    { id: "overdue", label: "Overdue", color: "#b91c1c" },
+    { id: "today", label: "Today", color: "#b91c1c" },
+    { id: "tomorrow", label: "Tomorrow", color: "#b45309" },
+    { id: "later", label: "Later", color: "#92400e" },
+    { id: "none", label: "No date", color: "#92400e" },
+  ];
+  const head = (label: string, color = "#92400e", top = 14) => <div style={{ fontSize: 12, fontWeight: 800, color, textTransform: "uppercase", letterSpacing: 0.4, marginTop: top }}>{label}</div>;
+  const addNew = () => {
+    const text = newText.trim();
+    if (!text) return;
+    const forId = newFor || (users.find((u) => (u.name ?? "").trim().toLowerCase() === me)?.id ?? "");
+    addFetcher.submit({ intent: "collection_task_add", scopeType: "group", scopeId: "__mine", scopeName: "Notes / To-do", text, kind: newKind, assigneeIds: forId, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
+    setNewText(""); setNewDue("");
+  };
+  const tabBtn = (id: "mine" | "given" | "team", label: string) => (
+    <button type="button" onClick={() => setTab(id)} style={{ border: "none", background: "transparent", padding: "8px 14px", fontSize: 15, fontWeight: 800, cursor: "pointer", color: tab === id ? "#1c1917" : "#a8a29e", borderBottom: tab === id ? "3px solid #e0a82e" : "3px solid transparent" }}>{label}</button>
+  );
   return createPortal(
     <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
@@ -21186,11 +21234,66 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
             {page === "samples" && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-samples-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Samples to-do & ideas (add / edit)</button>}
           </div>
         )}
-        {taskLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 4 }}>Assigned to you</div>}
-        {taskLines}
-        {tagLines.length > 0 && <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4, marginTop: 14 }}>You were tagged</div>}
-        {tagLines}
-        {items.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>Nothing for you right now 🎉</div>}
+        {/* + New: a task (with a date) or a note, for me or someone else. */}
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "#fff", border: "1px solid #eee7d6", borderRadius: 12, padding: "10px 12px", margin: "4px 0 8px" }}>
+          <div style={{ display: "inline-flex", border: "1px solid #e7d8a8", borderRadius: 999, overflow: "hidden" }}>
+            {(["task", "note"] as const).map((k) => (
+              <button key={k} type="button" onClick={() => setNewKind(k)} style={{ border: "none", padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", background: newKind === k ? "#e0a82e" : "#fff", color: newKind === k ? "#fff" : "#92400e" }}>{k === "task" ? "✅ Task" : "📝 Note"}</button>
+            ))}
+          </div>
+          <input value={newText} onChange={(e) => setNewText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNew(); }}
+            placeholder={newKind === "task" ? "New task… e.g. Order Evening Blue fabric" : "New note… e.g. Sample sent to Kat"}
+            style={{ flex: "1 1 280px", minWidth: 200, border: "1px solid #eee7d6", borderRadius: 8, padding: "8px 10px", fontSize: 15, outline: "none", fontFamily: "inherit" }} />
+          <select value={newFor} onChange={(e) => setNewFor(e.target.value)} title="Who is it for" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "7px 8px", fontSize: 14, background: "#fff" }}>
+            <option value="">For me</option>
+            {users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me).map((u) => <option key={u.id} value={u.id}>For {u.name}</option>)}
+          </select>
+          {newKind === "task" && <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} title="Do it by" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 8px", fontSize: 14 }} />}
+          <button type="button" onClick={addNew} disabled={!newText.trim()} style={{ background: newText.trim() ? "#e0a82e" : "#f5e7c4", color: "#fff", border: "none", borderRadius: 999, padding: "7px 16px", fontSize: 14, fontWeight: 800, cursor: newText.trim() ? "pointer" : "default" }}>+ Add</button>
+        </div>
+        <div style={{ display: "flex", gap: 4, borderBottom: "1px solid #efe4c8", marginBottom: 6 }}>
+          {tabBtn("mine", `Mine${items.length ? ` (${items.length})` : ""}`)}
+          {tabBtn("given", `Given to others${given.filter((g) => !g.done).length ? ` (${given.filter((g) => !g.done).length})` : ""}`)}
+          {tabBtn("team", "Team")}
+        </div>
+        {tab === "mine" && (
+          <>
+            {buckets.map((b) => {
+              const list = myTaskItems.filter((i) => i.kind === "task" && bucketOf(i.task.due) === b.id);
+              if (!list.length) return null;
+              return <div key={b.id}>{head(`${b.label} · ${list.length}`, b.color, 10)}{list.map(renderItem)}</div>;
+            })}
+            {tagLines.length > 0 && head("You were tagged")}
+            {tagLines}
+            {myNoteItems.length > 0 && head("Notes — tick when seen")}
+            {myNoteItems.map(renderItem)}
+            {items.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>Nothing for you right now 🎉</div>}
+          </>
+        )}
+        {tab === "given" && (
+          <>
+            {given.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>You haven't given anyone a task or note yet. Use the box above and pick "For …".</div>}
+            {given.map((g) => {
+              const it = { key: `t:${g.id}`, kind: "task" as const, task: g };
+              const href = hrefFor(it);
+              const late = !g.done && g.due && g.due < todayIso;
+              return (
+                <div key={g.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8", opacity: g.done ? 0.7 : 1 }}>
+                  <span style={{ width: 18, height: 18, borderRadius: 999, flexShrink: 0, marginTop: 3, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#fff", background: g.done ? "#16a34a" : "transparent", border: g.done ? "none" : "1.6px solid #d6d3d1" }}>{g.done ? "✓" : ""}</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word", textDecoration: g.done ? "line-through" : "none" }}>{g.kind === "note" ? "📝 " : ""}{g.text}</div>
+                    <div style={{ fontSize: 12, color: late ? "#b91c1c" : "#a8a29e", fontWeight: late ? 700 : 400 }}>
+                      {[`for ${g.for.join(", ") || "—"}`, g.due ? `${late ? "OVERDUE · " : ""}due ${fmt(g.due)}` : "", g.done ? (g.kind === "note" ? `seen ${fmt(g.doneAt)}` : `done ${fmt(g.doneAt)}`) : (g.kind === "note" ? "not seen yet" : "not done yet")].filter(Boolean).join(" · ")}
+                    </div>
+                  </div>
+                  <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
+                  {href ? <a href={href} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a> : null}
+                </div>
+              );
+            })}
+          </>
+        )}
+        {tab === "team" && (<>
         {/* Everyone's open to-dos, by person (Koku 14 Dec 2026: everyone sees everything). */}
         {(() => {
           const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`));
@@ -21214,7 +21317,7 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
                           <div style={{ fontSize: 12, color: "#a8a29e" }}>{[t.createdBy ? `from ${t.createdBy}` : "", t.due ? `due ${fmt(t.due)}` : ""].filter(Boolean).join(" · ")}</div>
                         </div>
                         <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
-                        <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
+                        {hrefFor(it) ? <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a> : null}
                       </div>
                     );
                   })}
@@ -21242,6 +21345,7 @@ function TaggedPopup({ page = "", everyoneTasks = [], everyoneTags = [], message
             })}
           </div>
         )}
+        </>)}
         {showDone && (
           <div style={{ marginTop: 18 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#166534", textTransform: "uppercase", letterSpacing: 0.4 }}>Completed — newest first</div>
