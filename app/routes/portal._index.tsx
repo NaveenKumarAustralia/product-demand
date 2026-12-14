@@ -21079,7 +21079,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   const [broughtBack, setBroughtBack] = useState<Set<string>>(new Set());
   const [restored, setRestored] = useState<DoneEntry[]>([]);
   // Tabs + the "+ New" box (Koku 14 Dec 2026): Mine · Given to others · Team.
-  const [tab, setTab] = useState<"mine" | "given" | "team" | "all">("mine");
+  const [tab, setTab] = useState<"mine" | "others" | "all">("mine");
   // Left Task / Note buttons: show only tasks or only notes (none = both).
   const [only, setOnly] = useState<"" | "task" | "note">("");
   const [newText, setNewText] = useState("");
@@ -21272,7 +21272,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
     addFetcher.submit({ intent: "collection_task_add", scopeType: sc ? sc.type : "group", scopeId: sc ? sc.id : "__mine", scopeName: sc ? sc.name : "Notes / To-do", text, kind: newKind, assigneeIds: forId, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
     setNewText(""); setNewDue("");
   };
-  const tabBtn = (id: "mine" | "given" | "team" | "all", label: string) => (
+  const tabBtn = (id: "mine" | "others" | "all", label: string) => (
     <button type="button" onClick={() => setTab(id)} style={{ border: "none", background: "transparent", padding: "8px 14px", fontSize: 15, fontWeight: 800, cursor: "pointer", color: tab === id ? "#1c1917" : "#a8a29e", borderBottom: tab === id ? "3px solid #e0a82e" : "3px solid transparent" }}>{label}</button>
   );
   return createPortal(
@@ -21280,6 +21280,21 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
       <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
         {/* Top (Koku 14 Dec 2026): Task · Note on the left, a long search, Close
             on the right — stays fixed while the list scrolls. */}
+        {/* Step 1 (Koku 14 Dec 2026): Me / Others — a band of its own, top middle. */}
+        <div style={{ display: "flex", justifyContent: "center", margin: "-8px 0 10px" }}>
+          <div style={{ display: "inline-flex", gap: 4, background: "#e0f2f1", border: "1px solid #99d5cf", borderRadius: 999, padding: 4 }}>
+            {([["mine", "Me"], ["others", "Others"]] as const).map(([id, label]) => {
+              const on = tab === id;
+              const n = id === "mine" ? shownItems.length : given.filter((g) => !g.done).length + everyoneTasks.length;
+              return (
+                <button key={id} type="button" onClick={() => setTab(id)}
+                  style={{ border: "none", borderRadius: 999, padding: "7px 30px", fontSize: 15, fontWeight: 800, cursor: "pointer", background: on ? "#0f766e" : "transparent", color: on ? "#fff" : "#0f766e" }}>
+                  {label}{n ? <span style={{ marginLeft: 6, fontSize: 12, opacity: 0.8 }}>{n}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        </div>
         <div style={{ position: "sticky", top: -30, zIndex: 3, background: "#fffdf7", paddingTop: 4, paddingBottom: 8, display: "flex", alignItems: "center", gap: 10 }}>
           {(["task", "note"] as const).map((k) => {
             const on = only === k;
@@ -21319,19 +21334,17 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
           <button type="button" onClick={addNew} disabled={!newText.trim()} style={{ background: newText.trim() ? "#e0a82e" : "#f5e7c4", color: "#fff", border: "none", borderRadius: 999, padding: "7px 16px", fontSize: 14, fontWeight: 800, cursor: newText.trim() ? "pointer" : "default" }}>+ Add</button>
         </div>
         )}
-        <div style={{ display: "flex", gap: 4, borderBottom: "1px solid #efe4c8", marginBottom: 6 }}>
-          {tabBtn("mine", `Me${shownItems.length ? ` (${shownItems.length})` : ""}`)}
-          {tabBtn("given", `Given to others${given.filter((g) => !g.done).length ? ` (${given.filter((g) => !g.done).length})` : ""}`)}
-          {tabBtn("team", "Everyone")}
+        {/* Collection filter chip (when opened from a collection / group). */}
+        {scope && <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
           {scope && (
-            <span style={{ marginLeft: "auto", alignSelf: "center", display: "inline-flex", gap: 6 }}>
+            <span style={{ display: "inline-flex", gap: 6 }}>
               {scopeOn
                 ? <button type="button" onClick={() => setScopeOn(false)} title="Show all notes, not just this collection" style={{ ...chip, background: "#0f766e", color: "#fff" }}>📁 Only {scope.name} ✕ — show all notes</button>
                 : <button type="button" onClick={() => setScopeOn(true)} title={`Show only ${scope.name}`} style={{ ...chip, background: "#f0fdfa", color: "#0f766e", border: "1px solid #99f6e4" }}>📁 Show only {scope.name}</button>}
             </span>
           )}
-        </div>
-        {tab === "all" && <div style={{ fontSize: 13, color: "#78716c", margin: "4px 0" }}>Searching everything — pick a tab to search only there.</div>}
+        </div>}
+        {tab === "all" && <div style={{ fontSize: 13, color: "#78716c", margin: "4px 0" }}>Searching everything — press Me or Others to search only there.</div>}
         {(tab === "mine" || tab === "all") && (
           <>
             {buckets.map((b) => {
@@ -21346,9 +21359,9 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
             {shownItems.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>{qq ? "Nothing matches your search." : "Nothing for you right now 🎉"}</div>}
           </>
         )}
-        {(tab === "given" || tab === "all") && (
+        {(tab === "others" || tab === "all") && (
           <>
-            {tab === "all" && head("Given to others")}
+            {head("Given to others")}
             {tab !== "all" && given.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>You haven't given anyone a task or note yet. Use "+ Task" or "+ Note" and pick someone.</div>}
             {given.filter((g) => taskIn(g) && kindOk(g.kind) && hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
               const it = { key: `t:${g.id}`, kind: "task" as const, task: g };
@@ -21370,7 +21383,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
             })}
           </>
         )}
-        {(tab === "team" || tab === "all") && (<>
+        {(tab === "others" || tab === "all") && (<>
         {/* Everyone's open to-dos, by person (Koku 14 Dec 2026: everyone sees everything). */}
         {(() => {
           const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`) && taskIn(t) && kindOk(t.kind) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
