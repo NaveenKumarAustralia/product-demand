@@ -21086,10 +21086,11 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   const [newKind, setNewKind] = useState<"task" | "note">("task");
   const [composerOpen, setComposerOpen] = useState(false);
   const [q, setQ] = useState("");
-  // Opened from a collection / group: show only its notes until ✕ is pressed.
-  const [scopeOn, setScopeOn] = useState(true);
-  const scopeKeyStr = scope ? `${scope.type}:${scope.id}` : "";
-  useEffect(() => { setScopeOn(true); }, [scopeKeyStr]);
+  // Opened from a collection / group tile: show only its notes (a button shows
+  // all). Opened from the top Notes / To-do button: everything; on a
+  // collection page the button can narrow it to that collection.
+  const [eventScope, setEventScope] = useState<{ type: "group" | "collection"; id: string; name: string } | null>(null);
+  const [scopeOn, setScopeOn] = useState(false);
   const [newFor, setNewFor] = useState<string>("");
   const [newDue, setNewDue] = useState("");
   const addFetcher = useFetcher();
@@ -21116,7 +21117,12 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   ].filter((i) => !cleared.has(i.key));
   // "My notes" button: open on demand from any page.
   useEffect(() => {
-    const onOpen = () => setOpen(true);
+    const onOpen = (e: Event) => {
+      const d = (e as CustomEvent).detail as { scope?: { type: "group" | "collection"; id: string; name: string } } | undefined;
+      setEventScope(d?.scope ?? null);
+      setScopeOn(Boolean(d?.scope));
+      setOpen(true);
+    };
     window.addEventListener("ke-open-my-notes", onOpen);
     return () => window.removeEventListener("ke-open-my-notes", onOpen);
   }, []);
@@ -21238,7 +21244,8 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   // Search (top bar): matches the text, who it's from/for, and where it lives.
   const qq = q.trim().toLowerCase();
   const hit = (...parts: Array<string | null | undefined>) => !qq || parts.some((p) => (p ?? "").toLowerCase().includes(qq));
-  const sc = scope && scopeOn ? scope : null;
+  const activeScope = eventScope ?? scope;
+  const sc = activeScope && scopeOn ? activeScope : null;
   const taskIn = (t: { scopeType: string; scopeId: string }) => !sc || (t.scopeType === sc.type && t.scopeId === sc.id);
   const msgIn = (m: M) => {
     if (!sc) return true;
@@ -21277,11 +21284,12 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   );
   return createPortal(
     <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1344px, 97vw)", height: "min(1056px, 94vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
         {/* Top (Koku 14 Dec 2026): Task · Note on the left, a long search, Close
             on the right — stays fixed while the list scrolls. */}
         {/* Step 1 (Koku 14 Dec 2026): Me / Others — a band of its own, top middle. */}
-        <div style={{ display: "flex", justifyContent: "center", margin: "-8px 0 10px" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr auto 1fr", alignItems: "center", margin: "-8px 0 10px" }}>
+          <span />
           <div style={{ display: "inline-flex", gap: 4, background: "#e0f2f1", border: "1px solid #99d5cf", borderRadius: 999, padding: 4 }}>
             {([["mine", "Me"], ["others", "Others"]] as const).map(([id, label]) => {
               const on = tab === id;
@@ -21294,6 +21302,8 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
               );
             })}
           </div>
+          {/* Close — top-right corner (Koku 14 Dec 2026). */}
+          <button type="button" onClick={() => setOpen(false)} title="Close" style={{ justifySelf: "end", background: "#f5f5f4", color: "#44403c", border: "none", borderRadius: 999, padding: "8px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>✕ Close</button>
         </div>
         <div style={{ position: "sticky", top: -30, zIndex: 3, background: "#fffdf7", paddingTop: 4, paddingBottom: 8, display: "flex", alignItems: "center", gap: 10 }}>
           {(["task", "note"] as const).map((k) => {
@@ -21316,7 +21326,6 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
               </button>
             );
           })}
-          <button type="button" onClick={() => setOpen(false)} title="Close" style={{ flexShrink: 0, background: "#f5f5f4", color: "#44403c", border: "none", borderRadius: 999, padding: "9px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>✕ Close</button>
         </div>
         {/* The bar: who it's for (Me first), what, and (tasks) by when. */}
         {composerOpen && (
@@ -21335,12 +21344,12 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
         </div>
         )}
         {/* Collection filter chip (when opened from a collection / group). */}
-        {scope && <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
+        {activeScope && <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
           {scope && (
             <span style={{ display: "inline-flex", gap: 6 }}>
               {scopeOn
-                ? <button type="button" onClick={() => setScopeOn(false)} title="Show all notes, not just this collection" style={{ ...chip, background: "#0f766e", color: "#fff" }}>📁 Only {scope.name} ✕ — show all notes</button>
-                : <button type="button" onClick={() => setScopeOn(true)} title={`Show only ${scope.name}`} style={{ ...chip, background: "#f0fdfa", color: "#0f766e", border: "1px solid #99f6e4" }}>📁 Show only {scope.name}</button>}
+                ? <button type="button" onClick={() => setScopeOn(false)} title="Show all notes, not just this collection" style={{ ...chip, background: "#0f766e", color: "#fff" }}>📁 Only {activeScope.name} ✕ — show all notes</button>
+                : <button type="button" onClick={() => setScopeOn(true)} title={`Show only ${activeScope.name}`} style={{ ...chip, background: "#f0fdfa", color: "#0f766e", border: "1px solid #99f6e4" }}>📁 Show only {activeScope.name}</button>}
             </span>
           )}
         </div>}
@@ -24729,12 +24738,11 @@ function CollectionsPanel({ collections: initialCollections, collectionSettings,
   const selectedId = collectionIdParam ? Number(collectionIdParam) : null;
   // Open the Notes+Tasks hub drawer for a whole group or sheet.
   const openHub = useCallback((scopeType: "group" | "collection", scopeId: string | number, name?: string, tab: "notes" | "tasks" = "tasks") => {
-    const next = new URLSearchParams(searchParams);
-    next.set("hub", `${scopeType}:${scopeId}`);
-    next.set("hubtab", tab);
-    if (name) next.set("hubname", name); else next.delete("hubname");
-    setSearchParams(next);
-  }, [searchParams, setSearchParams]);
+    // Koku 14 Dec 2026: a tile's Notes opens the one Notes / To-do popup on
+    // THAT collection / group's notes (a button there shows all notes).
+    void tab;
+    window.dispatchEvent(new CustomEvent("ke-open-my-notes", { detail: { scope: { type: scopeType, id: String(scopeId), name: name ?? (scopeType === "group" ? "This group" : "This collection") } } }));
+  }, []);
   const [collections, setCollections] = useState<CollectionListItem[]>(initialCollections);
   const [dragId, setDragId] = useState<number | null>(null);
   const [dragOverId, setDragOverId] = useState<number | null>(null);
