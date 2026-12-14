@@ -5215,6 +5215,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ success: true, orderId: createdOrder.id });
   }
 
+  if (intent === "resolve_message") {
+    // Everyone's notes → "Resolved": anyone on the team can close a note, so
+    // it leaves the list for everyone, including the person it was for
+    // (Koku 14 Dec 2026).
+    const messageId = Number(form.get("messageId"));
+    if (messageId && currentUser) {
+      await prisma.portalMessage.updateMany({ where: { id: messageId, readAt: null }, data: { readAt: new Date() } });
+    }
+    return null;
+  }
+
   if (intent === "mark_message_read") {
     const messageId = Number(form.get("messageId"));
     if (messageId && currentUser) {
@@ -21149,6 +21160,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   // "Others": type @name to filter staff, tap one to pick (Koku 14 Dec 2026).
   const [forOthers, setForOthers] = useState(false);
   const [pickQ, setPickQ] = useState("");
+  const [resolvedIds, setResolvedIds] = useState<Set<number>>(() => new Set());
   const [newDue, setNewDue] = useState("");
   const addFetcher = useFetcher();
   const doneLog: DoneEntry[] = (() => {
@@ -21493,11 +21505,11 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
             </div>
           );
         })()}
-        {/* Everyone's notes — who was tagged in what (view only; the person clears their own). */}
+        {/* Everyone's notes — who was tagged in what; anyone can mark one Resolved. */}
         {everyoneTags.length > 0 && kindOk(undefined, true) && (
           <div style={{ marginTop: 18 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>Everyone's notes</div>
-            {everyoneTags.filter((m) => msgIn(m as M) && hit(String((m as M).body ?? ""), (m as M).fromName, m.forName, (m as M).productTitle)).map((m) => {
+            {everyoneTags.filter((m) => !resolvedIds.has(m.id) && msgIn(m as M) && hit(String((m as M).body ?? ""), (m as M).fromName, m.forName, (m as M).productTitle)).map((m) => {
               const it = { key: `x:${m.id}`, kind: "tag" as const, msg: m as M };
               return (
                 <div key={m.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "6px 0", borderBottom: "1px solid #efe4c8" }}>
@@ -21507,6 +21519,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
                   </div>
                   <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
                   <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
+                  <button type="button" onClick={() => { setResolvedIds((r) => new Set(r).add(m.id)); post({ intent: "resolve_message", messageId: String(m.id) }); }} title="Close this note for everyone" style={{ ...chip, background: "#dcfce7", color: "#166534", fontWeight: 800 }}>✓ Resolved</button>
                 </div>
               );
             })}
