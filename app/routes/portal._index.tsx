@@ -5767,6 +5767,36 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  // FO → Staff → Add Staff: name (and type/role) only, saved straight into
+  // Aisling Equation's Employees, which stays the single staff list.
+  if (intent === "factory_staff_add") {
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const fullName = String(form.get("fullName") ?? "").replace(/\s+/g, " ").trim();
+    if (!fullName) return Response.json({ ok: false, error: "Type a name" }, { status: 400 });
+    const type = String(form.get("employeeType") ?? "");
+    const key = process.env.AISLING_API_KEY || "";
+    if (!key) return Response.json({ ok: false, error: "Not connected to Aisling (AISLING_API_KEY is not set)." }, { status: 500 });
+    try {
+      const r = await fetch(`${AISLING_BASE_URL}/api/feed/staff`, {
+        method: "POST",
+        headers: { "x-portal-key": key, accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({
+          full_name: fullName,
+          employee_type: ["Fixed Staff", "Tailor", "Fabricator"].includes(type) ? type : "Fixed Staff",
+          position: String(form.get("position") ?? "").trim(),
+          department: String(form.get("department") ?? "").trim(),
+          added_by: currentUser.name,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const body = (await r.json().catch(() => ({}))) as { error?: string; staff?: FactoryStaffMember };
+      if (!r.ok) return Response.json({ ok: false, error: r.status === 404 ? "Aisling isn't updated for this yet — try again in a few minutes." : (body.error || `Aisling said: ${r.statusText}`) }, { status: 400 });
+      return jsonResponse({ ok: true, name: fullName });
+    } catch (e) {
+      return Response.json({ ok: false, error: `Couldn't reach Aisling (${e instanceof Error ? e.message : String(e)}).` }, { status: 502 });
+    }
+  }
+
   if (intent === "factory_log_add" || intent === "factory_log_remove" || intent === "factory_tasks_save") {
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     if (intent === "factory_tasks_save") {
@@ -42964,8 +42994,70 @@ function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, li
   );
 }
 
+// FO → Staff → ➕ Add Staff. First name, last name and position (Tailor /
+// Fabricator / Fixed Staff) only — no photo. Goes straight into Aisling Equation → Employees, and the list here
+// refreshes from Aisling as soon as it's saved.
+function FactoryAddStaffPopup({ defaultType, onClose, onAdded }: { defaultType: string; onClose: () => void; onAdded: (name: string) => void }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; name?: string }>();
+  const [first, setFirst] = useState("");
+  const [last, setLast] = useState("");
+  const [type, setType] = useState(defaultType);
+  const name = `${first.trim()} ${last.trim()}`.trim();
+  const busy = fetcher.state !== "idle";
+  useEffect(() => {
+    if (fetcher.state === "idle" && fetcher.data?.ok) onAdded(fetcher.data.name || name);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fetcher.state, fetcher.data]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy) onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onClose]);
+  const save = () => {
+    if (!first.trim() || busy) return;
+    submitPortalCell(fetcher, { intent: "factory_staff_add", fullName: name, employeeType: type, position: type === "Fixed Staff" ? "" : type });
+  };
+  const input: React.CSSProperties = { width: "100%", boxSizing: "border-box", border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 15, fontFamily: "inherit" };
+  const label: React.CSSProperties = { fontSize: 13, fontWeight: 700, color: "#374151", margin: "14px 0 6px" };
+  return (
+    <div onClick={() => { if (!busy) onClose(); }} style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+      <div onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Add staff" style={{ background: "#fff", borderRadius: 12, width: "100%", maxWidth: 440, padding: 20, boxShadow: "0 20px 50px rgba(0,0,0,0.25)" }}>
+        <div style={{ display: "flex", alignItems: "center", marginBottom: 4 }}>
+          <div style={{ fontSize: 18, fontWeight: 800, color: "#0f172a" }}>Add staff</div>
+          <button type="button" onClick={onClose} disabled={busy} aria-label="Close" style={{ marginLeft: "auto", border: "none", background: "transparent", fontSize: 22, cursor: "pointer", color: "#6b7280" }}>×</button>
+        </div>
+        <div style={{ fontSize: 13, color: "#6b7280" }}>Saved straight into Aisling Equation → Employees.</div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <div style={{ flex: 1 }}>
+            <div style={label}>First name</div>
+            <input autoFocus value={first} onChange={(e) => setFirst(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); }} placeholder="First name" style={{ ...input, fontSize: 17, fontWeight: 600 }} />
+          </div>
+          <div style={{ flex: 1 }}>
+            <div style={label}>Last name</div>
+            <input value={last} onChange={(e) => setLast(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); }} placeholder="Last name" style={{ ...input, fontSize: 17, fontWeight: 600 }} />
+          </div>
+        </div>
+        <div style={label}>Position</div>
+        <div style={{ display: "flex", gap: 8 }}>
+          {["Tailor", "Fabricator", "Fixed Staff"].map((t) => (
+            <button key={t} type="button" onClick={() => setType(t)} style={{ flex: 1, border: "1px solid " + (type === t ? "#0d9488" : "#cbd5e1"), background: type === t ? "#0d9488" : "#fff", color: type === t ? "#fff" : "#374151", borderRadius: 8, padding: "10px 6px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>{t}</button>
+          ))}
+        </div>
+        {fetcher.data?.error ? <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{fetcher.data.error}</div> : null}
+        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 18 }}>
+          <button type="button" onClick={onClose} disabled={busy} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 8, padding: "10px 18px", fontSize: 14, cursor: "pointer" }}>Cancel</button>
+          <button type="button" onClick={save} disabled={busy || !first.trim()} style={{ border: "none", background: !first.trim() ? "#99f6e4" : "#0d9488", color: "#fff", borderRadius: 8, padding: "10px 22px", fontSize: 15, fontWeight: 800, cursor: busy || !first.trim() ? "default" : "pointer" }}>{busy ? "Adding…" : "Add staff"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs, tasks, links }: { search?: string; result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> }) {
   const [editTasks, setEditTasks] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [justAdded, setJustAdded] = useState<string | null>(null);
+  useEffect(() => { if (!justAdded) return; const t = setTimeout(() => setJustAdded(null), 5000); return () => clearTimeout(t); }, [justAdded]);
   const [group, setGroup] = useState<"fixed" | "tailors">("fixed");
   const [showInactive, setShowInactive] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
@@ -42989,17 +43081,20 @@ function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs,
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
         {subTab("fixed", "Fixed Staff", fixed.length)}
         {subTab("tailors", "Tailors & Fabricators", tailors.length)}
+        <button type="button" onClick={() => setAdding(true)} style={{ border: "none", background: "#0d9488", color: "#fff", borderRadius: 8, padding: "7px 16px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>➕ Add Staff</button>
         <button type="button" onClick={() => setEditTasks((v) => !v)} style={{ marginLeft: "auto", border: "1px solid #cbd5e1", background: "#fff", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>📝 Work list ({tasks.length})</button>
         <label style={{ fontSize: 13, color: "#374151", display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
           <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.currentTarget.checked)} /> Show inactive
         </label>
       </div>
       {editTasks ? <FactoryTaskListEditor tasks={tasks} onClose={() => setEditTasks(false)} /> : null}
-      <p style={fo.sectionNote}>From Aisling Equation &middot; add or change people there and refresh this page. Click a name to see their work report and write their daily work.</p>
+      {adding ? <FactoryAddStaffPopup defaultType="Tailor" onClose={() => setAdding(false)} onAdded={(n) => { setAdding(false); setJustAdded(n); }} /> : null}
+      {justAdded ? <div style={{ padding: "10px 12px", borderRadius: 8, background: "#ecfdf5", color: "#065f46", fontSize: 14, fontWeight: 700, marginBottom: 10 }}>✓ {justAdded} added — saved in Aisling Equation too.</div> : null}
+      <p style={fo.sectionNote}>From Aisling Equation &middot; press <strong>➕ Add Staff</strong> to add a new person (it goes into Aisling automatically); change other details in Aisling. Click a name to see their work report and write their daily work.</p>
       {result.error ? (
         <div style={{ padding: 12, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{result.error}</div>
       ) : members.length === 0 ? (
-        <div style={fo.empty}>{search ? `Nobody matches “${search}”.` : group === "fixed" ? "No fixed staff in Aisling yet." : "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators."}</div>
+        <div style={fo.empty}>{search ? `Nobody matches “${search}”.` : group === "fixed" ? "No fixed staff in Aisling yet." : "No tailors or fabricators yet. Press ➕ Add Staff to add one."}</div>
       ) : (
         <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 300px - var(--portal-bottom-gap, 0px))", overflowX: "scroll", overflowY: "auto", scrollbarGutter: "stable", border: "1px solid #cbd5e1" }}>
           <table style={fo.gtable}>
