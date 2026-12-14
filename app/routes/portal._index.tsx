@@ -43060,7 +43060,9 @@ function FactoryOrderTable({
   // Number column with drag / tick + move, like the Collections sheet.
   // save(keys) gets the full new top-to-bottom order; reset() goes back to the
   // AI / rule order. Left out (Ready tab) → plain numbers, no moving.
-  reorder?: { save: (keys: string[], moved?: string[]) => void; reset: () => void; custom: boolean };
+  // fullKeys: while searching, the whole tab's order — moves are made in it,
+  // so a found row can be ticked and moved to the top (Koku 14 Dec 2026).
+  reorder?: { save: (keys: string[], moved?: string[]) => void; reset: () => void; custom: boolean; fullKeys?: string[] };
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
   shopDomain?: string | null;
@@ -43094,6 +43096,15 @@ function FactoryOrderTable({
   const keysNow = orders.map((o) => o.key);
   const moveRowTo = (from: number, to: number) => {
     if (!reorder || from === to || from < 0 || to < 0 || from >= keysNow.length || to >= keysNow.length) return;
+    if (reorder.fullKeys) {
+      // Searching: put the dragged row where the row it was dropped on sits in the full list.
+      const k = keysNow[from], target = keysNow[to];
+      const rest = reorder.fullKeys.filter((x) => x !== k);
+      const at = rest.indexOf(target);
+      if (at < 0) return;
+      reorder.save([...rest.slice(0, to > from ? at + 1 : at), k, ...rest.slice(to > from ? at + 1 : at)], [k]);
+      return;
+    }
     const next = [...keysNow];
     const [k] = next.splice(from, 1);
     next.splice(to, 0, k);
@@ -43101,8 +43112,9 @@ function FactoryOrderTable({
   };
   const moveSelected = (target: "top" | "bottom" | number) => {
     if (!reorder || !selectedKeys.size) return;
-    const picked = keysNow.filter((k) => selectedKeys.has(k));
-    const rest = keysNow.filter((k) => !selectedKeys.has(k));
+    const base = reorder.fullKeys ?? keysNow;
+    const picked = base.filter((k) => selectedKeys.has(k));
+    const rest = base.filter((k) => !selectedKeys.has(k));
     const at = target === "top" ? 0 : target === "bottom" ? rest.length : Math.max(0, Math.min(rest.length, Math.round(target) - 1));
     reorder.save([...rest.slice(0, at), ...picked, ...rest.slice(at)], picked);
     // Clear the ticks once the rows have moved, so they don't have to be
@@ -43659,7 +43671,9 @@ function FactoryOperationsPanel({
   };
   // While searching, row moving is off (a filtered list must not overwrite the
   // saved order of the full list).
-  const reorderUnlessSearching = (st: FactoryStage) => (q ? undefined : reorderFor(st));
+  // While searching, moves are made in the tab's FULL order (Koku 14 Dec 2026):
+  // find a row, tick it, Move to top / position — the rest of the list stays as it was.
+  const reorderUnlessSearching = (st: FactoryStage) => (q ? { ...reorderFor(st), fullKeys: stageView(st).orders.map((o) => o.key) } : reorderFor(st));
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get("factoryTab") ?? "cutting";
   const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "cutting") as FactoryTabId;
