@@ -21074,6 +21074,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
   const [tab, setTab] = useState<"mine" | "given" | "team">("mine");
   const [newText, setNewText] = useState("");
   const [newKind, setNewKind] = useState<"task" | "note">("task");
+  const [composerOpen, setComposerOpen] = useState(false);
   const [newFor, setNewFor] = useState<string>("");
   const [newDue, setNewDue] = useState("");
   const addFetcher = useFetcher();
@@ -21244,34 +21245,47 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
   return createPortal(
     <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400, display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
       <div onClick={(e) => e.stopPropagation()} style={{ background: "#fffdf7", borderRadius: 16, width: "min(1120px, 96vw)", height: "min(880px, 90vh)", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.25)", padding: "30px 40px", boxSizing: "border-box", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" }}>
-        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10 }}>
-          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#1c1917" }}>Notes / To-do</h2>
-          <button type="button" onClick={() => setOpen(false)} style={{ background: "#e0a82e", color: "#fff", border: "none", borderRadius: 999, padding: "6px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>Done</button>
+        {/* Top (Koku 14 Dec 2026): no title — just Task and Note in the middle;
+            pressing one opens the bar below to write it. */}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr auto 1fr", alignItems: "center", gap: 10, marginBottom: 10 }}>
+          <span />
+          <div style={{ display: "flex", gap: 12 }}>
+            {(["task", "note"] as const).map((k) => {
+              const on = composerOpen && newKind === k;
+              return (
+                <button key={k} type="button" onClick={() => { if (on) setComposerOpen(false); else { setNewKind(k); setComposerOpen(true); } }}
+                  style={{ border: on ? "none" : "1.5px solid #e0a82e", background: on ? "#e0a82e" : "#fff", color: on ? "#fff" : "#92400e", borderRadius: 999, padding: "10px 26px", fontSize: 17, fontWeight: 800, cursor: "pointer", boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
+                  {k === "task" ? "✅ Task" : "📝 Note"}
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ justifySelf: "end" }}>
+            <button type="button" onClick={() => setOpen(false)} style={{ background: "#e0a82e", color: "#fff", border: "none", borderRadius: 999, padding: "6px 16px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>Done</button>
+          </div>
         </div>
-        <div style={{ fontSize: 12, color: "#a8a29e", margin: "2px 0 10px" }}>Yours first, then everyone's · tick the circle to clear it · Done just closes this</div>
         {(page === "collections" || page === "collections-yearly" || page === "samples") && (
           <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
             {(page === "collections" || page === "collections-yearly") && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Collections to-do list (add / edit)</button>}
             {page === "samples" && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-samples-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Samples to-do & ideas (add / edit)</button>}
           </div>
         )}
-        {/* + New: a task (with a date) or a note, for me or someone else. */}
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "#fff", border: "1px solid #eee7d6", borderRadius: 12, padding: "10px 12px", margin: "4px 0 8px" }}>
-          <div style={{ display: "inline-flex", border: "1px solid #e7d8a8", borderRadius: 999, overflow: "hidden" }}>
-            {(["task", "note"] as const).map((k) => (
-              <button key={k} type="button" onClick={() => setNewKind(k)} style={{ border: "none", padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", background: newKind === k ? "#e0a82e" : "#fff", color: newKind === k ? "#fff" : "#92400e" }}>{k === "task" ? "✅ Task" : "📝 Note"}</button>
-            ))}
-          </div>
-          <input value={newText} onChange={(e) => setNewText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNew(); }}
+        {/* The bar: who it's for (Me first), what, and (tasks) by when. */}
+        {composerOpen && (
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "#fff", border: "1px solid #e7d8a8", borderRadius: 12, padding: "10px 12px", margin: "0 0 8px" }}>
+          <span style={{ fontSize: 13, fontWeight: 800, color: "#92400e" }}>{newKind === "task" ? "New task" : "New note"} for</span>
+          <button type="button" onClick={() => setNewFor("")} style={{ border: newFor === "" ? "none" : "1px solid #e7d8a8", background: newFor === "" ? "#e0a82e" : "#fff", color: newFor === "" ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Me</button>
+          <input autoFocus value={newText} onChange={(e) => setNewText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNew(); }}
             placeholder={newKind === "task" ? "New task… e.g. Order Evening Blue fabric" : "New note… e.g. Sample sent to Kat"}
             style={{ flex: "1 1 280px", minWidth: 200, border: "1px solid #eee7d6", borderRadius: 8, padding: "8px 10px", fontSize: 15, outline: "none", fontFamily: "inherit" }} />
-          <select value={newFor} onChange={(e) => setNewFor(e.target.value)} title="Who is it for" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "7px 8px", fontSize: 14, background: "#fff" }}>
-            <option value="">For me</option>
-            {users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me).map((u) => <option key={u.id} value={u.id}>For {u.name}</option>)}
+          <select value={newFor} onChange={(e) => setNewFor(e.target.value)} title="Or someone else" style={{ border: newFor ? "1.5px solid #e0a82e" : "1px solid #eee7d6", borderRadius: 8, padding: "7px 8px", fontSize: 14, background: "#fff", fontWeight: newFor ? 700 : 400 }}>
+            <option value="">Someone else…</option>
+            {users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
           </select>
           {newKind === "task" && <input type="date" value={newDue} onChange={(e) => setNewDue(e.target.value)} title="Do it by" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "6px 8px", fontSize: 14 }} />}
           <button type="button" onClick={addNew} disabled={!newText.trim()} style={{ background: newText.trim() ? "#e0a82e" : "#f5e7c4", color: "#fff", border: "none", borderRadius: 999, padding: "7px 16px", fontSize: 14, fontWeight: 800, cursor: newText.trim() ? "pointer" : "default" }}>+ Add</button>
         </div>
+        )}
         <div style={{ display: "flex", gap: 4, borderBottom: "1px solid #efe4c8", marginBottom: 6 }}>
           {tabBtn("mine", `Mine${items.length ? ` (${items.length})` : ""}`)}
           {tabBtn("given", `Given to others${given.filter((g) => !g.done).length ? ` (${given.filter((g) => !g.done).length})` : ""}`)}
