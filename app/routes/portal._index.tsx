@@ -2816,6 +2816,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         if (t.done) continue;
         const who = taskAssignees(t);
         if (who.some((a) => a.id === currentUser.id)) continue; // already under "For you"
+        // Private to-dos (Koku 14 Dec 2026): nobody sees someone else's
+        // to-dos unless they're tagged on it (then it's under "Me"). Tasks I
+        // gave others are under "Given to others"; only my own unassigned
+        // ones are left to show here.
+        const mine = (t.createdBy ?? "").trim().toLowerCase() === (currentUser.name ?? "").trim().toLowerCase();
+        if (!mine || who.length > 0) continue;
         everyoneOpenTasks.push({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", for: who.map((a) => a.name).filter(Boolean) });
       }
       everyoneOpenTasks.splice(300);
@@ -21536,7 +21542,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
           for (const t of open) { const k = t.for.length ? t.for.join(", ") : "Not assigned"; groups.set(k, [...(groups.get(k) ?? []), t]); }
           return (
             <div style={{ marginTop: 18 }}>
-              <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>Everyone's to-dos</div>
+              <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>My to-dos not given to anyone</div>
               {[...groups.entries()].sort((a, b) => (a[0] === "Not assigned" ? 1 : b[0] === "Not assigned" ? -1 : a[0].localeCompare(b[0]))).map(([who, list]) => (
                 <div key={who} style={{ marginTop: 8 }}>
                   <div style={{ fontSize: 13, fontWeight: 800, color: "#44403c" }}>{who} <span style={{ color: "#a8a29e", fontWeight: 600 }}>· {list.length}</span></div>
