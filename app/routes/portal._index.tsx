@@ -21303,12 +21303,6 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
           })}
           <button type="button" onClick={() => setOpen(false)} title="Close" style={{ flexShrink: 0, background: "#f5f5f4", color: "#44403c", border: "none", borderRadius: 999, padding: "9px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>✕ Close</button>
         </div>
-        {(page === "collections" || page === "collections-yearly" || page === "samples") && (
-          <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
-            {(page === "collections" || page === "collections-yearly") && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Collections to-do list (add / edit)</button>}
-            {page === "samples" && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-samples-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac" }}>✅ Open the Samples to-do & ideas (add / edit)</button>}
-          </div>
-        )}
         {/* The bar: who it's for (Me first), what, and (tasks) by when. */}
         {composerOpen && (
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "#fff", border: "1px solid #e7d8a8", borderRadius: 12, padding: "10px 12px", margin: "0 0 8px" }}>
@@ -21451,7 +21445,12 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
         )}
         <div style={{ flex: 1, minHeight: 120, backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 37px, #efe4c8 37px, #efe4c8 38px)" }} />
         {/* Bottom-middle: completed list (Koku 14 Dec 2026). */}
-        <div style={{ position: "sticky", bottom: 0, display: "flex", justifyContent: "center", paddingTop: 10 }}>
+        {/* Bottom (Koku 14 Dec 2026): full to-do list on the left, completed on the right. */}
+        <div style={{ position: "sticky", bottom: 0, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, paddingTop: 10 }}>
+          <span>
+            {(page === "collections" || page === "collections-yearly") && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac", boxShadow: "0 4px 12px rgba(0,0,0,0.08)" }}>✅ Open the Collections to-do list (add / edit)</button>}
+            {page === "samples" && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-samples-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac", boxShadow: "0 4px 12px rgba(0,0,0,0.08)" }}>✅ Open the Samples to-do & ideas (add / edit)</button>}
+          </span>
           <button type="button" onClick={() => setShowDone((v) => !v)} style={{ background: showDone ? "#166534" : "#fff", color: showDone ? "#fff" : "#166534", border: "1.5px solid #16a34a", borderRadius: 999, padding: "8px 18px", fontSize: 14, fontWeight: 700, cursor: "pointer", boxShadow: "0 4px 12px rgba(0,0,0,0.08)" }}>
             {showDone ? "Hide completed tasks" : "Show completed tasks"}{doneLog.length ? ` (${doneLog.length})` : ""}{showDone ? " ▴" : " ▾"}
           </button>
