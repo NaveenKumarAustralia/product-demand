@@ -2814,6 +2814,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // Fetch the manual fabric sheets separately, image-stripped inside Postgres
   // (swatch is row cell index 2) so the ~35MB of images never crosses the wire
   // — except the Fabric page, which renders them.
+  // Slim load for non-fabric pages: blanks a row's 3rd cell ONLY when it is an
+  // embedded image (data:…). It used to blank it always — but in the simple
+  // sheets (Cotton Drill, Thick Self Black, Seersucker) the 3rd cell is the
+  // PRICE, so Evening Blue / Black showed "no cost set" (Koku 14 Dec 2026).
   const fabricManualSheetsValuePromise: Promise<unknown> = !needsFabricSheets
     ? Promise.resolve(null)
     : page === "fabric"
@@ -2827,6 +2831,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
                      THEN jsonb_set(sheet, '{rows}', (
                        SELECT COALESCE(jsonb_agg(
                          CASE WHEN jsonb_typeof(r) = 'array' AND jsonb_array_length(r) > 2
+                                   AND left(COALESCE(r->>2, ''), 5) = 'data:'
                            THEN jsonb_set(r, '{2}', '""'::jsonb)
                            ELSE r END
                        ), '[]'::jsonb)
