@@ -92,6 +92,40 @@ function normalizeSheets(raw: unknown): LoaderSheet[] {
 // column. Without this the loader read 0 in stock for fabrics like "Plain 40x40
 // Olive" (400 on-hand) while the portal correctly showed 400 — the ChatGPT/MCP
 // vs portal mismatch. Order matters: appended columns become stable indices.
+// Same loose matching as the portal (Koku 14 Dec 2026 — 'Deep lagon' vs 'Deep Lagoon', 'Tenzin Pant' vs 'Tenzin Pants').
+function editDistanceAtMost1(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+function fabricNameExactInTitle(titleLower: string, nameLower: string): boolean {
+  const escaped = nameLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\b${escaped}\\b`, "i").test(titleLower);
+}
+function fabricNameLooseInTitle(titleLower: string, nameLower: string): boolean {
+  const name = nameLower.trim().replace(/\s+/g, " ");
+  if (name.replace(/\s/g, "").length < 6) return false;
+  const words = titleLower.trim().split(/\s+/);
+  const k = name.split(" ").length;
+  for (let i = 0; i + k <= words.length; i++) {
+    if (editDistanceAtMost1(words.slice(i, i + k).join(" "), name)) return true;
+  }
+  return false;
+}
+function styleNameMatchesTitle(titleLower: string, styleLower: string): boolean {
+  const t = titleLower.trim(), n = styleLower.trim();
+  if (!n) return false;
+  const forms = [n, n.endsWith("s") ? n.slice(0, -1) : `${n}s`];
+  return forms.some((f) => f && (t === f || t.startsWith(f + " ")));
+}
+
+
 const COMBINED_FABRIC_PAD_COLUMNS: Array<{ header: string; regex: RegExp }> = [
   { header: "Collection", regex: /^collection$/ },
   { header: "Cost per Meter", regex: /cost\s*per\s*meter|price\s*per\s*meter|^price$/ },
@@ -245,7 +279,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const tfo = (pi.tfo ?? {}) as Record<string, string>;
     const overrideStyleId = tso[titleLower];
     const style = (overrideStyleId ? styleList.find((s) => s.id === overrideStyleId) : null)
-      ?? styleList.find((s) => titleLower === s.n || titleLower.startsWith(s.n + " ")) ?? null;
+      ?? styleList.find((s) => titleLower === s.n || titleLower.startsWith(s.n + " "))
+      ?? styleList.find((s) => styleNameMatchesTitle(titleLower, s.n)) ?? null;
     const styleId = style?.id ?? null;
 
     // Style → average meters (fallback when a fabric row has no per-style meters).
@@ -256,11 +291,18 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       if (sid && Number.isFinite(av) && av > 0) styleAvg.set(sid, av);
     }
     const mergeKeyOf = (k: string) => k.replace(/::\d+$/, "");
+    // Exact print name in the title; if NO fabric name is there exactly, allow a
+    // one-letter typo (fabric typed "Deep lagon", product "… Deep Lagoon").
+    const allNames = [...new Set([...merged.values()].map((c) => c.name.trim().toLowerCase()).filter((n) => n.length >= 3))];
+    const exactCache = new Map<string, boolean>();
+    const anyExact = (tl: string) => {
+      if (!exactCache.has(tl)) exactCache.set(tl, allNames.some((n) => fabricNameExactInTitle(tl, n)));
+      return exactCache.get(tl)!;
+    };
     const nameInTitle = (name: string, tl: string) => {
       const n = name.trim().toLowerCase();
       if (n.length < 3) return false;
-      const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`\\b${esc}\\b`, "i").test(tl);
+      return anyExact(tl) ? fabricNameExactInTitle(tl, n) : fabricNameLooseInTitle(tl, n);
     };
     // Auto-pick the fabric for a title. Best = fabric whose NAME is in the title
     // AND whose Products list has this product's style; then name-only; then
@@ -283,7 +325,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const tl = t.trim().toLowerCase();
       if (!tl) return null;
       const ovId = tso[tl];
-      const st = (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? null;
+      const st = (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? styleList.find((s) => styleNameMatchesTitle(tl, s.n)) ?? null;
       const sid = st?.id ?? null;
       let key = "";
       const pinRaw = String(tfo[tl] ?? "").trim().toLowerCase();
@@ -329,17 +371,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
 
     const nameMatched = new Set<string>();
-    for (const nm of new Set([...merged.values()].map((c) => c.name.trim().toLowerCase()).filter((n) => n.length >= 3))) {
-      const escaped = nm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      if (new RegExp(`\\b${escaped}\\b`, "i").test(titleLower)) nameMatched.add(nm);
-    }
+    for (const nm of allNames) if (nameInTitle(nm, titleLower)) nameMatched.add(nm);
 
     // Available to commit = physical in stock − reserved (fabric already spoken
     // for by on-order products). Rounded to whole meters.
     const shape = (c: Merged) => ({ key: c.key, name: c.name, fabricType: c.fabricType, inStock: c.inStock, onOrder: c.onOrder, reserved: Math.round(c.reserved), available: Math.round(c.inStock - c.reserved) });
     const candidates = [...merged.values()]
       .map((c) => ({ ...shape(c), linked: !!(styleId && c.styleIds.has(styleId)) || nameMatched.has(c.name.trim().toLowerCase()) }))
-      .filter((c) => c.linked)
+      // Koku 14 Dec 2026: when the print is in the product name, show only that
+      // print's fabric(s) — not every fabric linked to the style.
+      .filter((c) => (nameMatched.size ? nameMatched.has(c.name.trim().toLowerCase()) : c.linked))
       .sort((a, b) => {
         // Name-in-title + style-linked first, then by how much fabric there is.
         const t = (c: typeof a) => (nameMatched.has(c.name.trim().toLowerCase()) ? 0 : 1) + (styleId && merged.get(c.key)?.styleIds.has(styleId) ? 0 : 1);
