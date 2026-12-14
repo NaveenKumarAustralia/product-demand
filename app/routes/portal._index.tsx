@@ -21071,7 +21071,9 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
   const [broughtBack, setBroughtBack] = useState<Set<string>>(new Set());
   const [restored, setRestored] = useState<DoneEntry[]>([]);
   // Tabs + the "+ New" box (Koku 14 Dec 2026): Mine · Given to others · Team.
-  const [tab, setTab] = useState<"mine" | "given" | "team">("mine");
+  const [tab, setTab] = useState<"mine" | "given" | "team" | "all">("mine");
+  // Left Task / Note buttons: show only tasks or only notes (none = both).
+  const [only, setOnly] = useState<"" | "task" | "note">("");
   const [newText, setNewText] = useState("");
   const [newKind, setNewKind] = useState<"task" | "note">("task");
   const [composerOpen, setComposerOpen] = useState(false);
@@ -21224,9 +21226,11 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
   // Search (top bar): matches the text, who it's from/for, and where it lives.
   const qq = q.trim().toLowerCase();
   const hit = (...parts: Array<string | null | undefined>) => !qq || parts.some((p) => (p ?? "").toLowerCase().includes(qq));
+  // A tag (someone wrote to you) counts as a note.
+  const kindOk = (k: string | undefined, isTag = false) => !only || (only === "note" ? (isTag || k === "note") : (!isTag && k !== "note"));
   const itemHit = (i: (typeof items)[number]) => i.kind === "task"
-    ? hit(i.task.text, i.task.createdBy, i.task.scopeName, areaOf(i))
-    : hit(String(i.msg.body ?? ""), i.msg.fromName, i.msg.productTitle, areaOf(i));
+    ? kindOk(i.task.kind) && hit(i.task.text, i.task.createdBy, i.task.scopeName, areaOf(i))
+    : kindOk(undefined, true) && hit(String(i.msg.body ?? ""), i.msg.fromName, i.msg.productTitle, areaOf(i));
   const shownItems = items.filter(itemHit);
   const myTaskItems = shownItems.filter((i) => i.kind === "task" && i.task.kind !== "note");
   const myNoteItems = shownItems.filter((i) => i.kind === "task" && i.task.kind === "note");
@@ -21247,7 +21251,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
     addFetcher.submit({ intent: "collection_task_add", scopeType: "group", scopeId: "__mine", scopeName: "Notes / To-do", text, kind: newKind, assigneeIds: forId, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
     setNewText(""); setNewDue("");
   };
-  const tabBtn = (id: "mine" | "given" | "team", label: string) => (
+  const tabBtn = (id: "mine" | "given" | "team" | "all", label: string) => (
     <button type="button" onClick={() => setTab(id)} style={{ border: "none", background: "transparent", padding: "8px 14px", fontSize: 15, fontWeight: 800, cursor: "pointer", color: tab === id ? "#1c1917" : "#a8a29e", borderBottom: tab === id ? "3px solid #e0a82e" : "3px solid transparent" }}>{label}</button>
   );
   return createPortal(
@@ -21257,17 +21261,26 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
             on the right — stays fixed while the list scrolls. */}
         <div style={{ position: "sticky", top: -30, zIndex: 3, background: "#fffdf7", paddingTop: 4, paddingBottom: 8, display: "flex", alignItems: "center", gap: 10 }}>
           {(["task", "note"] as const).map((k) => {
-            const on = composerOpen && newKind === k;
+            const on = only === k;
             return (
-              <button key={k} type="button" onClick={() => { if (on) setComposerOpen(false); else { setNewKind(k); setComposerOpen(true); } }}
-                style={{ flexShrink: 0, border: on ? "none" : "1.5px solid #e0a82e", background: on ? "#e0a82e" : "#fff", color: on ? "#fff" : "#92400e", borderRadius: 999, padding: "9px 20px", fontSize: 16, fontWeight: 800, cursor: "pointer" }}>
-                {k === "task" ? "✅ Task" : "📝 Note"}
+              <button key={k} type="button" onClick={() => setOnly(on ? "" : k)} title={on ? "Show everything" : `Show only ${k}s`}
+                style={{ flexShrink: 0, border: on ? "none" : "1.5px solid #e0a82e", background: on ? "#e0a82e" : "#fff", color: on ? "#fff" : "#92400e", borderRadius: 999, padding: "9px 18px", fontSize: 15, fontWeight: 800, cursor: "pointer" }}>
+                {k === "task" ? "✅ Tasks" : "📝 Notes"}
               </button>
             );
           })}
-          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search notes and tasks — words, a person, a product…"
+          <input type="search" value={q} onChange={(e) => { setQ(e.target.value); setTab(e.target.value.trim() ? "all" : "mine"); }} placeholder="Search everything — words, a person, a product…"
             style={{ flex: 1, minWidth: 120, border: "1px solid #e7d8a8", borderRadius: 999, padding: "9px 16px", fontSize: 15, outline: "none", background: "#fff", fontFamily: "inherit" }} />
-          <button type="button" onClick={() => setOpen(false)} style={{ flexShrink: 0, background: "#e0a82e", color: "#fff", border: "none", borderRadius: 999, padding: "9px 18px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Close</button>
+          {(["task", "note"] as const).map((k) => {
+            const on = composerOpen && newKind === k;
+            return (
+              <button key={`add-${k}`} type="button" onClick={() => { if (on) setComposerOpen(false); else { setNewKind(k); setComposerOpen(true); } }}
+                style={{ flexShrink: 0, border: "none", background: on ? "#166534" : "#16a34a", color: "#fff", borderRadius: 999, padding: "9px 16px", fontSize: 15, fontWeight: 800, cursor: "pointer" }}>
+                {k === "task" ? "+ Task" : "+ Note"}
+              </button>
+            );
+          })}
+          <button type="button" onClick={() => setOpen(false)} title="Close" style={{ flexShrink: 0, background: "#f5f5f4", color: "#44403c", border: "none", borderRadius: 999, padding: "9px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>✕ Close</button>
         </div>
         {(page === "collections" || page === "collections-yearly" || page === "samples") && (
           <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
@@ -21296,7 +21309,8 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
           {tabBtn("given", `Given to others${given.filter((g) => !g.done).length ? ` (${given.filter((g) => !g.done).length})` : ""}`)}
           {tabBtn("team", "All notes")}
         </div>
-        {tab === "mine" && (
+        {tab === "all" && <div style={{ fontSize: 13, color: "#78716c", margin: "4px 0" }}>Searching everything — pick a tab to search only there.</div>}
+        {(tab === "mine" || tab === "all") && (
           <>
             {buckets.map((b) => {
               const list = myTaskItems.filter((i) => i.kind === "task" && bucketOf(i.task.due) === b.id);
@@ -21310,10 +21324,11 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
             {shownItems.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>{qq ? "Nothing matches your search." : "Nothing for you right now 🎉"}</div>}
           </>
         )}
-        {tab === "given" && (
+        {(tab === "given" || tab === "all") && (
           <>
-            {given.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>You haven't given anyone a task or note yet. Use the box above and pick "For …".</div>}
-            {given.filter((g) => hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
+            {tab === "all" && head("Given to others")}
+            {tab !== "all" && given.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>You haven't given anyone a task or note yet. Use "+ Task" or "+ Note" and pick someone.</div>}
+            {given.filter((g) => kindOk(g.kind) && hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
               const it = { key: `t:${g.id}`, kind: "task" as const, task: g };
               const href = hrefFor(it);
               const late = !g.done && g.due && g.due < todayIso;
@@ -21333,10 +21348,10 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
             })}
           </>
         )}
-        {tab === "team" && (<>
+        {(tab === "team" || tab === "all") && (<>
         {/* Everyone's open to-dos, by person (Koku 14 Dec 2026: everyone sees everything). */}
         {(() => {
-          const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
+          const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`) && kindOk(t.kind) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
           if (!open.length) return null;
           const groups = new Map<string, typeof open>();
           for (const t of open) { const k = t.for.length ? t.for.join(", ") : "Not assigned"; groups.set(k, [...(groups.get(k) ?? []), t]); }
@@ -21367,7 +21382,7 @@ function TaggedPopup({ page = "", given = [], everyoneTasks = [], everyoneTags =
           );
         })()}
         {/* Everyone's notes — who was tagged in what (view only; the person clears their own). */}
-        {everyoneTags.length > 0 && (
+        {everyoneTags.length > 0 && kindOk(undefined, true) && (
           <div style={{ marginTop: 18 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", textTransform: "uppercase", letterSpacing: 0.4 }}>Everyone's notes</div>
             {everyoneTags.filter((m) => hit(String((m as M).body ?? ""), (m as M).fromName, m.forName, (m as M).productTitle)).map((m) => {
