@@ -1185,7 +1185,11 @@ async function runAutoEtd(prio?: Record<string, FactoryPrio> | null, force = fal
     const mine = auto[String(o.id)];
     const isSea = /sea/.test(o.destination ?? "");
     const wrongKind = cur ? (isSea ? !seaDates.has(cur) : seaDates.has(cur) && !airDates.has(cur)) : false;
-    if (cur && cur !== mine && etdByPerson.has(String(o.id)) && !wrongKind) { skippedManual++; continue; } // a person typed this ETD
+    // Koku 14 Dec 2026: once a row has a date (set by the AI or a person) it
+    // stays — the factory separates goods by it. Only a wrong kind of date (sea
+    // order with an air date) or a date already gone by is worked out again.
+    const gone = cur ? new Date(`${cur}T00:00:00Z`).getTime() < Date.now() - 86400000 : false;
+    if (cur && !wrongKind && !gone) { if (mine) next[String(o.id)] = mine; skippedManual++; continue; }
     const days = o.productId ? (daysById.get(String(o.productId).replace(/\D/g, "")) ?? null) : null;
     let etd = autoEtdFor({ supplierStatus: o.supplierStatus ?? "", destination: o.destination }, days);
     // Koku 11 Dec 2026: only put the shipment date on 45 days before it leaves;
@@ -1281,7 +1285,10 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
   }).catch(() => [] as Array<{ entityId: string | null }>);
   const personTouched = new Set(force ? [] : personRows.map((r) => String(r.entityId ?? "")));
   // force (Koku 12 Dec 2026, one run only): every cut order may be combined, split and re-marked.
-  const managed = (o: (typeof cand)[number]) => force || !personTouched.has(String(o.id)) && (!o.destination || jobMap[String(o.id)] === o.destination || aiLast.get(String(o.id)) === o.destination);
+  // Koku 14 Dec 2026: once a row has a destination — set by the AI or by a
+  // person — the button never changes, splits or joins it again (the factory
+  // separates goods by it). The button only works on rows with no destination.
+  const managed = (o: (typeof cand)[number]) => !o.destination && (force || !personTouched.has(String(o.id)));
 
   // AU location stock per size for the candidate products.
   const locId = await getPrimaryShopifyLocationId(shop, token);
@@ -1394,14 +1401,13 @@ async function runAutoMarking(force = false): Promise<{ changed: number; skipped
       for (const o of mergeable.slice(1)) steps.push({ kind: "merge", base: base.id, other: o.id });
       if (usTake[st] && Object.keys(usTake[st]).length) {
         const usHome = usList.find((u) => u.supplierStatus === st && !u.packingListId && !foTracked.has(String(u.id)));
-        steps.push({ kind: "usa", id: base.id, qtys: usTake[st], into: usHome?.id ?? null });
+        void usHome; // rows that already have a destination are never changed (Koku 14 Dec 2026)
+        steps.push({ kind: "usa", id: base.id, qtys: usTake[st], into: null });
       }
       const target: AmBucket = airTot >= facTot || airTot > 0 ? "send_to_au" : "keep_at_factory";
       if (airTot > 0 && facTot > 0) steps.push({ kind: "split", id: base.id, dest: "keep_at_factory", qtys: facQ });
       // A row a person set for the same product, stage and destination is the
       // natural home: join ours into it (their destination/date stay as set).
-      const home = list.find((o) => !managed(o) && o.supplierStatus === st && (o.destination ?? "") === target && !o.packingListId && !foTracked.has(String(o.id)));
-      if (home) { steps.push({ kind: "merge", base: home.id, other: base.id }); continue; }
       steps.push({ kind: "dest", id: base.id, from: base.destination ?? "", to: target });
       for (const o of rows.filter((r) => foTracked.has(String(r.id)))) if (o.destination !== target && !(facTot > 0 && airTot === 0)) steps.push({ kind: "dest", id: o.id, from: o.destination ?? "", to: target });
     }
