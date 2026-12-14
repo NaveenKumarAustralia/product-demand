@@ -5785,6 +5785,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           employee_type: ["Fixed Staff", "Tailor", "Fabricator"].includes(type) ? type : "Fixed Staff",
           position: String(form.get("position") ?? "").trim(),
           department: String(form.get("department") ?? "").trim(),
+          phone: String(form.get("phone") ?? "").trim(),
           added_by: currentUser.name,
         }),
         signal: AbortSignal.timeout(10000),
@@ -42994,13 +42995,14 @@ function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, li
   );
 }
 
-// FO → Staff → ➕ Add Staff. First name, last name and position (Tailor /
-// Fabricator / Fixed Staff) only — no photo. Goes straight into Aisling Equation → Employees, and the list here
+// FO → Staff → ➕ Add Staff. First name, last name, phone (optional) and
+// position (Tailor / Fabricator / Fixed Staff) — no photo. Goes straight into Aisling Equation → Employees, and the list here
 // refreshes from Aisling as soon as it's saved.
 function FactoryAddStaffPopup({ defaultType, onClose, onAdded }: { defaultType: string; onClose: () => void; onAdded: (name: string) => void }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string; name?: string }>();
   const [first, setFirst] = useState("");
   const [last, setLast] = useState("");
+  const [phone, setPhone] = useState("");
   const [type, setType] = useState(defaultType);
   const name = `${first.trim()} ${last.trim()}`.trim();
   const busy = fetcher.state !== "idle";
@@ -43015,7 +43017,7 @@ function FactoryAddStaffPopup({ defaultType, onClose, onAdded }: { defaultType: 
   }, [busy, onClose]);
   const save = () => {
     if (!first.trim() || busy) return;
-    submitPortalCell(fetcher, { intent: "factory_staff_add", fullName: name, employeeType: type, position: type === "Fixed Staff" ? "" : type });
+    submitPortalCell(fetcher, { intent: "factory_staff_add", fullName: name, employeeType: type, position: type === "Fixed Staff" ? "" : type, phone: phone.trim() });
   };
   const input: React.CSSProperties = { width: "100%", boxSizing: "border-box", border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 15, fontFamily: "inherit" };
   const label: React.CSSProperties = { fontSize: 13, fontWeight: 700, color: "#374151", margin: "14px 0 6px" };
@@ -43037,6 +43039,8 @@ function FactoryAddStaffPopup({ defaultType, onClose, onAdded }: { defaultType: 
             <input value={last} onChange={(e) => setLast(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === "Enter") save(); }} placeholder="Last name" style={{ ...input, fontSize: 17, fontWeight: 600 }} />
           </div>
         </div>
+        <div style={label}>Phone number <span style={{ fontWeight: 400, color: "#9ca3af" }}>(optional)</span></div>
+        <input type="tel" inputMode="tel" value={phone} onChange={(e) => setPhone(e.currentTarget.value.replace(/[^\d+ ]/g, ""))} onKeyDown={(e) => { if (e.key === "Enter") save(); }} placeholder="e.g. 98765 43210" style={{ ...input, fontSize: 17 }} />
         <div style={label}>Position</div>
         <div style={{ display: "flex", gap: 8 }}>
           {["Tailor", "Fabricator", "Fixed Staff"].map((t) => (
