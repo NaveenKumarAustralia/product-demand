@@ -1289,7 +1289,7 @@ const autoTools: ToolDef[] = [
       type: "object",
       properties: {
         order_id: { type: "integer" },
-        destination: { type: "string", description: "send_to_au, send_to_us, keep_at_factory, send_to_aus_sea or aus_sea_jan; empty string clears an AI-set destination" },
+        destination: { type: "string", description: "send_to_au, send_to_us, keep_at_factory, send_to_aus_sea, aus_sea_jan or aus_sea_mar; empty string clears an AI-set destination" },
         reason: { type: "string", maxLength: 500 },
         allow_person: { type: "boolean", description: "true = also act on an order whose destination a person set (AU / Keep at factory / USA). Koku allowed this on 11 Dec 2026." },
         allow_person_au: { type: "boolean", description: "true = also act on an order a person marked send_to_au (Koku allowed this on 11 Dec 2026 for the AU / USA / sea split)" },
@@ -1341,14 +1341,14 @@ const autoTools: ToolDef[] = [
   {
     name: "auto_split_order",
     title: "Split an order into two destinations (standing approval)",
-    description: "Splits ONE order under Koku's standing approval for destination marking: the given per-size quantities move to a new order (same product and status) marked `destination` (default keep_at_factory; may be send_to_us, aus_sea_jan, send_to_aus_sea), and the original order keeps the rest and is marked `remaining_destination` (default send_to_au). Uses the portal's own 'Split to destination' action (no fabric is deducted again). Same limits as auto_set_destination: switch must be on; refuses On Order / In Shipment / closed / JJ orders, orders already send_to_us, and orders whose destination a person set.",
+    description: "Splits ONE order under Koku's standing approval for destination marking: the given per-size quantities move to a new order (same product and status) marked `destination` (default keep_at_factory; may be send_to_us, aus_sea_jan, aus_sea_mar, send_to_aus_sea), and the original order keeps the rest and is marked `remaining_destination` (default send_to_au). Uses the portal's own 'Split to destination' action (no fabric is deducted again). Same limits as auto_set_destination: switch must be on; refuses On Order / In Shipment / closed / JJ orders, orders already send_to_us, and orders whose destination a person set.",
     inputSchema: {
       type: "object",
       properties: {
         order_id: { type: "integer" },
         factory_qtys: { type: "object", description: "Per-size pieces that move to the new order, e.g. {\"XS\":5,\"S\":10}", additionalProperties: { type: "integer", minimum: 0 } },
-        destination: { type: "string", description: "Destination of the split-off part: keep_at_factory (default), send_to_us, aus_sea_jan or send_to_aus_sea" },
-        remaining_destination: { type: "string", description: "Destination of what stays on the original order: send_to_au (default), send_to_us, keep_at_factory, aus_sea_jan or send_to_aus_sea" },
+        destination: { type: "string", description: "Destination of the split-off part: keep_at_factory (default), send_to_us, aus_sea_jan, aus_sea_mar or send_to_aus_sea" },
+        remaining_destination: { type: "string", description: "Destination of what stays on the original order: send_to_au (default), send_to_us, keep_at_factory, aus_sea_jan, aus_sea_mar or send_to_aus_sea" },
         reason: { type: "string", maxLength: 500 },
         allow_person: { type: "boolean", description: "true = also act on an order whose destination a person set (AU / Keep at factory / USA). Koku allowed this on 11 Dec 2026." },
         allow_person_au: { type: "boolean", description: "true = also act on an order a person marked send_to_au (Koku allowed this on 11 Dec 2026 for the AU / USA / sea split)" },
@@ -1379,7 +1379,7 @@ const autoTools: ToolDef[] = [
         const personAuOk = (current === "send_to_au" && flagOn(args.allow_person_au)) || flagOn(args.allow_person);
         if ((ai === undefined || ai !== current) && !personAuOk) throw new ToolInputError(`Order #${id} destination ${current} was set by a person; left alone`);
       }
-      const SPLIT_DESTS = ["keep_at_factory", "send_to_us", "aus_sea_jan", "send_to_aus_sea", "send_to_au"];
+      const SPLIT_DESTS = ["keep_at_factory", "send_to_us", "aus_sea_jan", "aus_sea_mar", "send_to_aus_sea", "send_to_au"];
       const newDest = String(args.destination ?? "keep_at_factory").trim() || "keep_at_factory";
       const keepDest = String(args.remaining_destination ?? "send_to_au").trim() || "send_to_au";
       if (!SPLIT_DESTS.includes(newDest) || !SPLIT_DESTS.includes(keepDest)) throw new ToolInputError(`destinations must be one of ${SPLIT_DESTS.join(", ")}`);

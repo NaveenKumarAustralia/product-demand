@@ -1115,6 +1115,7 @@ const AUTO_ETD_KEY = "auto-etd-v1";
 const SEA_SHIPMENTS: Record<string, string[]> = {
   send_to_aus_sea: ["2026-12-25"],
   aus_sea_jan: ["2027-01-25"],
+  aus_sea_mar: ["2027-03-15"], // Koku 14 Dec 2026: one sea shipment leaves 15 Mar
 };
 const SEA_LATER = ["2027-03-15", "2027-08-05"];
 const ETD_SCHEDULE_VERSION = "2026-12-12a";
@@ -1225,7 +1226,7 @@ const AUTO_MARK_VERSION = "2026-12-11b";
 
 const AM_READY_DAYS: Record<string, number> = { ...ETD_DAYS_LEFT, on_cutting: 30 };
 const AM_SEA_TRANSIT = 75;
-const AM_DEST_OK = new Set(["", "send_to_au", "aus_sea_jan", "send_to_aus_sea", "keep_at_factory"]);
+const AM_DEST_OK = new Set(["", "send_to_au", "aus_sea_jan", "aus_sea_mar", "send_to_aus_sea", "keep_at_factory"]);
 type AmBucket = "send_to_au" | "send_to_aus_sea" | "aus_sea_jan" | "keep_at_factory";
 async function runAutoMarking(force = false): Promise<{ changed: number; skipped?: string }> {
   if ((process.env.AUTO_MARKING ?? "").toLowerCase() === "off") return { changed: 0, skipped: "switched off" };
@@ -10201,13 +10202,14 @@ const DESTINATION_STAMP_PALETTE: Record<string, { rowBg: string | null; stampCol
   send_to_us:      { rowBg: null, stampColor: "#064e3b" },
   send_to_aus_sea: { rowBg: null, stampColor: "#172554" },
   aus_sea_jan:     { rowBg: null, stampColor: "#172554" },
+  aus_sea_mar:     { rowBg: null, stampColor: "#172554" },
 };
 // How a destination travels: Sea for the sea-shipment chips, Air otherwise
 // (Send to AU is air; Send to USA is the air shipment to the USA).
 // Only the built-in shipping chips get a date added. A chip Koku makes himself
 // (e.g. "Send to AUS 10 Feb") is shown exactly as he named it, on the chip and
 // the stamp alike.
-const DATED_DESTINATIONS = new Set(["send_to_au", "send_to_aus", "send_to_us", "send_to_usa", "send_to_aus_sea", "aus_sea_jan"]);
+const DATED_DESTINATIONS = new Set(["send_to_au", "send_to_aus", "send_to_us", "send_to_usa", "send_to_aus_sea", "aus_sea_jan", "aus_sea_mar"]);
 // Wording on chips + stamps (Koku 12 Dec 2026): sea reads "AUS SEA 25 Jan",
 // air reads "Send to AUS · Air · 10 Jan".
 function shipChipLabel(optionLabel: string, value: string, dateLabel: string): string {
@@ -11340,6 +11342,15 @@ function normalizeHexColor(value: unknown, fallback: string) {
   return /^#[0-9a-f]{6}$/i.test(color) ? color : fallback;
 }
 
+// The 15 Mar sea shipment chip (Koku 14 Dec 2026) — added after the Jan sea
+// chip if the saved list doesn't have it yet; reads "AUS SEA 15 Mar".
+function withSeaMarchChip(list: RestockOption[]): RestockOption[] {
+  if (list.some((o) => o.value === "aus_sea_mar")) return list;
+  const jan = list.find((o) => o.value === "aus_sea_jan");
+  const chip = { ...(jan ?? list[0] ?? {}), value: "aus_sea_mar", label: "AUS Sea Mar", bg: jan?.bg ?? "#dbeafe", color: jan?.color ?? "#1e3a8a" } as RestockOption;
+  const at = jan ? list.indexOf(jan) + 1 : list.length;
+  return [...list.slice(0, at), chip, ...list.slice(at)];
+}
 function normalizeRestockOptions(
   value: unknown,
   defaults: Array<{ value: string; label: string; bg?: string; color?: string }>,
@@ -11425,7 +11436,7 @@ function normalizeRestockSettings(value: unknown): RestockSettings {
   return {
     statusOptions,
     priorityOptions: normalizeRestockOptions(settings.priorityOptions, DEFAULT_PRIORITY_OPTIONS),
-    destinationOptions: normalizeRestockOptions(settings.destinationOptions, DEFAULT_DESTINATION_OPTIONS),
+    destinationOptions: withSeaMarchChip(normalizeRestockOptions(settings.destinationOptions, DEFAULT_DESTINATION_OPTIONS)),
     quantityFontSize,
     quantityFontColor: normalizeHexColor(settings.quantityFontColor, "#111827"),
     inventoryArrowColor: normalizeHexColor(settings.inventoryArrowColor, "#4b5563"),
