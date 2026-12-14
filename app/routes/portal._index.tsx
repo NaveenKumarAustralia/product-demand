@@ -2825,8 +2825,12 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         orderBy: { createdAt: "desc" },
         take: 150,
       });
-      for (const m of others as unknown as Array<{ userId?: string; fromName?: string | null; entityType?: string; field?: string } & Record<string, unknown>>) {
+      // Resolved threads never show here, even if an old copy is still unread.
+      const resolvedSetting = await prisma.portalSetting.findUnique({ where: { key: "portal-threads-resolved-v1" }, select: { value: true } });
+      const resolvedThreads = (resolvedSetting?.value && typeof resolvedSetting.value === "object" && !Array.isArray(resolvedSetting.value)) ? (resolvedSetting.value as Record<string, unknown>) : {};
+      for (const m of others as unknown as Array<{ userId?: string; fromName?: string | null; entityType?: string; field?: string; orderId?: number; entityKey?: string | null } & Record<string, unknown>>) {
         if (m.entityType === "collection_task" && m.field === "task") continue; // the task itself is listed above
+        if (resolvedThreads[`${m.entityType}:${m.orderId}:${m.entityKey ?? ""}:${m.field}`]) continue;
         const forName = nameById.get(String(m.userId ?? "")) ?? "";
         if (forName && (m.fromName ?? "").trim().toLowerCase() === forName.trim().toLowerCase()) continue;
         everyoneTags.push({ ...m, forName });
@@ -5219,9 +5223,27 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Everyone's notes → "Resolved": anyone on the team can close a note, so
     // it leaves the list for everyone, including the person it was for
     // (Koku 14 Dec 2026).
+    // Resolving closes the whole thread: every copy of the note (one per
+    // tagged person) and the thread itself, so nothing is left behind in the
+    // list (Koku 14 Dec 2026).
     const messageId = Number(form.get("messageId"));
     if (messageId && currentUser) {
-      await prisma.portalMessage.updateMany({ where: { id: messageId, readAt: null }, data: { readAt: new Date() } });
+      const msg = await prisma.portalMessage.findUnique({ where: { id: messageId } });
+      if (msg) {
+        await prisma.portalMessage.updateMany({
+          where: { entityType: msg.entityType, orderId: msg.orderId, field: msg.field, entityKey: msg.entityKey, readAt: null },
+          data: { readAt: new Date() },
+        });
+        const threadKey = `${msg.entityType}:${msg.orderId}:${msg.entityKey ?? ""}:${msg.field}`;
+        const KEY = "portal-threads-resolved-v1";
+        const setting = await prisma.portalSetting.findUnique({ where: { key: KEY }, select: { value: true } });
+        const map: Record<string, unknown> =
+          (setting?.value && typeof setting.value === "object" && !Array.isArray(setting.value)) ? { ...(setting.value as Record<string, unknown>) } : {};
+        if (!map[threadKey]) {
+          map[threadKey] = { by: currentUser.name, at: new Date().toISOString(), userIds: [currentUser.id] };
+          await prisma.portalSetting.upsert({ where: { key: KEY }, create: { key: KEY, value: map as never }, update: { value: map as never } });
+        }
+      }
     }
     return null;
   }
@@ -21192,6 +21214,8 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   const [forOthers, setForOthers] = useState(false);
   const [pickQ, setPickQ] = useState("");
   const [resolvedIds, setResolvedIds] = useState<Set<number>>(() => new Set());
+  // Just-resolved notes show a green "✓ Resolved" for a moment, then hide.
+  const [justResolved, setJustResolved] = useState<Set<number>>(() => new Set());
   const [newDue, setNewDue] = useState("");
   const addFetcher = useFetcher();
   const doneLog: DoneEntry[] = (() => {
@@ -21550,7 +21574,19 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
                   </div>
                   <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
                   <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a>
-                  <button type="button" onClick={() => { setResolvedIds((r) => new Set(r).add(m.id)); post({ intent: "resolve_message", messageId: String(m.id) }); }} title="Close this note for everyone" style={{ ...chip, background: "#dcfce7", color: "#166534", fontWeight: 800 }}>✓ Resolved</button>
+                  {justResolved.has(m.id) ? (
+                  <span style={{ ...chip, cursor: "default", background: "#16a34a", color: "#fff", fontWeight: 800 }}>✓ Resolved</span>
+                ) : (
+                  <button type="button" onClick={() => {
+                    // Show green "Resolved" for a moment, then hide every copy of this note (same thread).
+                    const tk = (x: M) => `${x.entityType}:${x.orderId}:${x.entityKey ?? ""}:${x.field}`;
+                    const key = tk(m as M);
+                    const ids = [m.id, ...everyoneTags.filter((x) => tk(x as M) === key).map((x) => x.id)];
+                    setJustResolved((r) => { const n = new Set(r); for (const id of ids) n.add(id); return n; });
+                    post({ intent: "resolve_message", messageId: String(m.id) });
+                    window.setTimeout(() => setResolvedIds((r) => { const n = new Set(r); for (const id of ids) n.add(id); return n; }), 1200);
+                  }} title="Resolve — closes this note for everyone and hides it" style={{ ...chip, background: "#fef3c7", color: "#92400e", border: "1px solid #fcd34d", fontWeight: 800 }}>Resolve</button>
+                )}
                 </div>
               );
             })}
