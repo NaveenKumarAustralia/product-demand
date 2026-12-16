@@ -43995,20 +43995,11 @@ function FactoryOrderTable({
         onClose={() => setPrintKey(null)}
       />
     )}
-    {reorder?.canReset && (reorder.custom || reorder.resetAll) ? (
+    {reorder?.canReset && reorder.custom ? (
       <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 8px", fontSize: 12.5, color: "#374151", fontWeight: 600, flexWrap: "wrap" }}>
         {reorder.custom ? <span>✋ Your own order is on for this tab. New orders slot in where the AI would put them.</span> : null}
         {reorder.custom ? (
           <button type="button" onClick={() => { reorder.reset(); setSelectedKeys(new Set()); }} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#0f766e" }}>Reset this tab</button>
-        ) : null}
-        {reorder.resetAll ? (
-          <button
-            type="button"
-            disabled={reorder.resettingAll}
-            title="Only you see this. Clears every move you made on every FO tab (row order, Move to top / later) and the AI re-sorts everything by its own priority."
-            onClick={() => { if (window.confirm("Reset ALL your moves on every FO tab? The AI will re-sort everything by its own priority.")) { reorder.resetAll?.(); setSelectedKeys(new Set()); } }}
-            style={{ border: "1px solid #fca5a5", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: reorder.resettingAll ? "wait" : "pointer", color: "#b91c1c", marginLeft: "auto" }}
-          >{reorder.resettingAll ? "⏳ Resetting… AI re-sorting" : "↺ Reset all my moves (AI re-sorts)"}</button>
         ) : null}
       </div>
     ) : null}
@@ -44097,7 +44088,6 @@ function FactoryOrderTable({
                       { label: "Move to top", onClick: () => moveRowTo(rIdx, 0) },
                       { label: "Move to bottom", onClick: () => moveRowTo(rIdx, keysNow.length - 1) },
                       ...(reorder.canReset && reorder.custom ? [{ label: "Reset this tab to AI order", onClick: () => reorder.reset() }] : []),
-                      ...(reorder.resetAll ? [{ label: "Reset all my moves (all tabs)", onClick: () => { if (window.confirm("Reset ALL your moves on every FO tab? The AI will re-sort everything by its own priority.")) reorder.resetAll?.(); } }] : []),
                     ]}
                   />
                 ) : (
@@ -44667,6 +44657,17 @@ function FactoryOperationsPanel({
             </button>
           );
         })}
+        {/* Koku (17 Dec 2026): small "Reset" next to Staff, only he sees it —
+            clears every hand move on every tab and the AI re-sorts. */}
+        {isSuperAdmin ? (
+          <button
+            type="button"
+            disabled={resettingAll}
+            title="Only you see this. Clears every move you made on every FO tab (row order, Move to top / later) and the AI re-sorts everything by its own priority."
+            onClick={() => { if (window.confirm("Reset ALL your moves on every FO tab? The AI will re-sort everything by its own priority.")) resetAllMoves(); }}
+            style={{ alignSelf: "center", marginLeft: 6, border: "1px solid #fca5a5", background: "#fff", color: "#b91c1c", borderRadius: 6, padding: "3px 10px", fontSize: 12, fontWeight: 700, cursor: resettingAll ? "wait" : "pointer", whiteSpace: "nowrap" }}
+          >{resettingAll ? "⏳ Reset…" : "↺ Reset"}</button>
+        ) : null}
       </div>
 
       {tab === "cutting" ? (
