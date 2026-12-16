@@ -29,6 +29,7 @@ import { deactivatePreorderForDeletedBatch, reconcilePreorderForProduct } from "
 import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorder-inventory-policy.server";
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions } from "../variant-group";
+import { stitchRatesForTitle } from "../stitch-rate.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
 
@@ -234,7 +235,10 @@ type FactoryStaffResult = { staff: FactoryStaffMember[]; error: string | null };
 // how many pieces to cut and when. One settings map, no schema change.
 // returnedAt: the whole batch came back ("jama"). A batch only counts as
 // returned when ALL its pieces are back, so it's one tick per batch.
-type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string; productTitle?: string };
+type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string; productTitle?: string;
+  // Stitching only: in-house tailor or outside fabricator, and the ₹/piece
+  // rate from Product Information at the time it was given (Koku 17 Dec 2026).
+  where?: "inhouse" | "outside"; rate?: number };
 // Factory flow, in order. Pieces marked "<Stage> Done" at one stage become
 // what the next stage can give out.
 const FACTORY_STAGES = ["cutting", "stitching", "finishing", "checking", "ironing", "labelling", "packing"] as const;
@@ -6139,10 +6143,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const map = await loadFactoryCutting(stage);
     const at = new Date().toISOString();
     const byOrder = { ...(map[orderKey] ?? {}) };
+    const whereRaw = String(form.get("where") ?? "");
+    const where = stage === "stitching" && (whereRaw === "inhouse" || whereRaw === "outside") ? whereRaw : undefined;
+    const rates = where ? await stitchRatesForTitle(String(form.get("productTitle") ?? "")) : null;
+    const rate = (where === "outside" ? rates?.outside : rates?.inhouse) ?? undefined;
     for (const [size, raw] of Object.entries(sizes)) {
       const qty = Math.floor(Number(raw));
       if (!size || !(qty > 0)) continue;
-      byOrder[size] = [...(byOrder[size] ?? []), { id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at, by: currentUser.name, productTitle: String(form.get("productTitle") ?? "") || undefined }];
+      byOrder[size] = [...(byOrder[size] ?? []), { id: `cut_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId, name, qty, at, by: currentUser.name, productTitle: String(form.get("productTitle") ?? "") || undefined, ...(where ? { where, ...(rate ? { rate } : {}) } : {}) }];
     }
     map[orderKey] = byOrder;
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
@@ -43379,10 +43387,24 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   const [staffId, setStaffId] = useState<string>("");
   const [search, setSearch] = useState<string>("");
   const chosen = people.find((m) => String(m.id) === staffId);
+  // Stitching: in-house tailor or outside fabricator — picks the rate
+  // (Koku 17 Dec 2026). Starts from the person's type; staff can change it.
+  const [where, setWhere] = useState<"" | "inhouse" | "outside">("");
+  useEffect(() => {
+    setWhere(!chosen ? "" : chosen.employee_type === "Fabricator" ? "outside" : chosen.employee_type === "Tailor" ? "inhouse" : "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [staffId]);
+  const needWhere = stitching && !where;
+  const rateFetcher = useFetcher<{ inhouse: number | null; outside: number | null }>();
+  useEffect(() => {
+    if (stitching && order.productTitle) rateFetcher.load(`/api/stitch-rate?title=${encodeURIComponent(order.productTitle)}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stitching, order.productTitle]);
+  const rateOf = (w: "inhouse" | "outside") => rateFetcher.data?.[w] ?? null;
   const busy = fetcher.state !== "idle";
   const give = () => {
-    if (!chosen || !givePcs) return;
-    submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, productTitle: order.productTitle, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(giveMap) });
+    if (!chosen || !givePcs || needWhere) return;
+    submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, productTitle: order.productTitle, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(giveMap), ...(stitching ? { where } : {}) });
     setStaffId("");
   };
   // ── Part 2: change the ORDER quantity (cutting only) ──
@@ -43629,12 +43651,23 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                     </div>
                   );
                 })()}
+                {stitching && chosen && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 14, fontWeight: 700, color: "#374151" }}>Stitching where?</span>
+                    {([["inhouse", "🏭 In-house (factory tailor)"], ["outside", "🚚 Outside (fabricator)"]] as const).map(([v, l]) => (
+                      <button key={v} type="button" onClick={() => setWhere(v)} style={{ minHeight: 48, padding: "0 18px", borderRadius: 999, border: `2px solid ${where === v ? "#b45309" : "#cbd5e1"}`, background: where === v ? "#b45309" : "#fff", color: where === v ? "#fff" : "#111827", fontSize: 16, fontWeight: 800, cursor: "pointer" }}>{l}{rateOf(v) ? ` · ₹${rateOf(v)}/pc` : ""}</button>
+                    ))}
+                    {where && (rateOf(where)
+                      ? <span style={{ fontSize: 15, fontWeight: 800, color: "#111827" }}>₹{rateOf(where)} per piece{givePcs ? ` × ${givePcs} = ₹${((rateOf(where) ?? 0) * givePcs).toLocaleString("en-IN")}` : ""}</span>
+                      : <span style={{ fontSize: 13, color: "#b91c1c" }}>{rateFetcher.state !== "idle" ? "Loading rate…" : "No stitching rate set in Product Information"}</span>)}
+                  </div>
+                )}
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, paddingTop: 4, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 14, color: "#4b5563" }}>
                     {givePcs ? <>Giving <strong style={{ color: "#111827" }}>{Object.entries(giveMap).map(([sz, n]) => `${sz} ${n}`).join(" · ")}</strong> = <strong style={{ color: "#111827" }}>{givePcs} pcs</strong></> : "Tap a size above"}
                   </span>
-                  <button type="button" disabled={busy || !chosen || !givePcs} onClick={give} style={{ minHeight: 60, padding: "0 28px", border: "none", borderRadius: 12, background: chosen && givePcs ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 19, fontWeight: 800, cursor: chosen && givePcs ? "pointer" : "default" }}>
-                    {busy ? "Saving…" : !givePcs ? "Tap the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : `Give ${givePcs} pcs to ${chosen.full_name}`}
+                  <button type="button" disabled={busy || !chosen || !givePcs || needWhere} onClick={give} style={{ minHeight: 60, padding: "0 28px", border: "none", borderRadius: 12, background: chosen && givePcs && !needWhere ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 19, fontWeight: 800, cursor: chosen && givePcs && !needWhere ? "pointer" : "default" }}>
+                    {busy ? "Saving…" : !givePcs ? "Tap the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : needWhere ? "Pick In-house or Outside" : `Give ${givePcs} pcs to ${chosen.full_name}`}
                   </button>
                 </div>
               </div>
@@ -43662,6 +43695,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                           <span style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{e.sz}</span>
                           <span style={{ fontSize: 28, fontWeight: 800, color: done ? "#166534" : "#b45309" }}>{e.qty}</span>
                           <span style={{ fontSize: 13, fontWeight: 700, color: "#0f766e", textAlign: "center", overflowWrap: "anywhere", lineHeight: 1.2 }}>{e.name}</span>
+                          {e.where && <span style={{ fontSize: 11.5, fontWeight: 700, color: e.where === "outside" ? "#b45309" : "#475569" }}>{e.where === "outside" ? "Outside" : "In-house"}{e.rate ? ` · ₹${e.rate} × ${e.qty} = ₹${(e.rate * e.qty).toLocaleString("en-IN")}` : " · no rate set"}</span>}
                           <span style={{ fontSize: 11.5, color: "#6b7280" }}>{new Date(e.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}</span>
                           <span style={{ marginTop: 4, fontSize: 12.5, fontWeight: 800, color: done ? "#166534" : "#0f766e" }}>
                             {done ? `✓ Done ${new Date(e.returnedAt as string).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : `Tap: ${doneLabel}`}
