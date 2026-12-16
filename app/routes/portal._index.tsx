@@ -17352,6 +17352,18 @@ export default function PortalDashboard() {
   const submit = useSubmit();
   // Active Pre-orders sub-tab (drives both the sidebar submenu and the dashboard).
   const preorderTab = searchParams.get("preorderTab") ?? "batches";
+  // Sidebar: Collections submenu (Yearly overview / year folders / All) can be
+  // opened and closed with the ▾ arrow. The choice is remembered per browser;
+  // with no saved choice it starts open only while a Collections page is showing.
+  const [collectionsNavOpen, setCollectionsNavOpen] = useState<boolean | null>(null);
+  useEffect(() => {
+    try { const v = window.localStorage.getItem("portal:collectionsNavOpen"); if (v === "1" || v === "0") setCollectionsNavOpen(v === "1"); } catch { /* storage blocked */ }
+  }, []);
+  const toggleCollectionsNav = (current: boolean) => {
+    const next = !current;
+    setCollectionsNavOpen(next);
+    try { window.localStorage.setItem("portal:collectionsNavOpen", next ? "1" : "0"); } catch { /* storage blocked */ }
+  };
   // Back-in-Stock market filter — rendered next to the page title (in the header)
   // and shared with the waitlist panel via the ?wlMarket= param.
   const wlMarket = ((): "ALL" | "AU" | "USA" => {
@@ -18046,13 +18058,21 @@ export default function PortalDashboard() {
                 ...yearFolders.map((y) => ({ key: `year-${y.id}`, label: y.label, href: `/portal?page=collections&groupId=${encodeURIComponent(y.id)}`, active: page === "collections" && rootGid === y.id })),
                 { key: "collections-all", label: "All collections", href: "/portal?page=collections", active: page === "collections" && !yearFolders.some((y) => y.id === rootGid) },
               ];
+              const navOpen = collectionsNavOpen ?? inCollections;
               return (
                 <div key={item.id} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  <a href={item.href} style={{ ...s.navItem, ...(inCollections ? s.navItemActive : {}), display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span>{item.label}</span>
-                    <span aria-hidden style={{ fontSize: 10, opacity: 0.8 }}>▾</span>
-                  </a>
-                  {(
+                  <div style={{ ...s.navItem, ...(inCollections ? s.navItemActive : {}), display: "flex", justifyContent: "space-between", alignItems: "center", padding: 0 }}>
+                    <a href={item.href} style={{ ...s.navItem, background: "transparent", margin: 0, flex: 1, color: "inherit", textDecoration: "none" }}>{item.label}</a>
+                    <button
+                      type="button"
+                      aria-expanded={navOpen}
+                      aria-label={navOpen ? "Close Collections menu" : "Open Collections menu"}
+                      title={navOpen ? "Close" : "Open"}
+                      onClick={() => toggleCollectionsNav(navOpen)}
+                      style={{ background: "transparent", border: "none", color: "inherit", cursor: "pointer", padding: "6px 12px", fontSize: 14, lineHeight: 1, opacity: 0.9, alignSelf: "stretch", display: "flex", alignItems: "center" }}
+                    ><span style={{ display: "inline-block", transition: "transform 0.15s", transform: navOpen ? "rotate(0deg)" : "rotate(-90deg)" }}>▾</span></button>
+                  </div>
+                  {navOpen && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
                       {subItems.map((sub) => (
                         <a key={sub.key} href={sub.href}
