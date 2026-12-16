@@ -1564,8 +1564,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const statusIncludeSet = csvSet(selectedStatus);
   const statusExcludeSet = csvSet(selectedStatusEx);
   // Priority + Destination filters are the same include/exclude multi-select.
-  const selectedPriority = url.searchParams.get("priority") ?? "";
-  const selectedPriorityEx = url.searchParams.get("priorityEx") ?? "";
+  // Priority filter removed from the restock page (Koku 17 Dec 2026), so an old
+  // ?priority= link can't keep filtering rows with no way to clear it.
+  const selectedPriority = "";
+  const selectedPriorityEx = "";
   const priorityIncludeSet = csvSet(selectedPriority);
   const priorityExcludeSet = csvSet(selectedPriorityEx);
   const selectedDestination = url.searchParams.get("destination") ?? "";
@@ -18494,18 +18496,6 @@ export default function PortalDashboard() {
                 include={selectedStatus ? selectedStatus.split(",").filter(Boolean) : []}
                 exclude={selectedStatusEx ? selectedStatusEx.split(",").filter(Boolean) : []}
                 onApply={(inc, exc) => updateParams({ status: inc.join(","), statusEx: exc.join(",") })}
-              />
-            </label>
-            <label style={s.filterLabel}>
-              Priority
-              <StatusFilterMultiSelect
-                options={priorityFilters}
-                counts={priorityFilterCounts}
-                labelFor={(v) => labelForOption(restockSettings.priorityOptions, v)}
-                include={selectedPriority ? selectedPriority.split(",").filter(Boolean) : []}
-                exclude={selectedPriorityEx ? selectedPriorityEx.split(",").filter(Boolean) : []}
-                onApply={(inc, exc) => updateParams({ priority: inc.join(","), priorityEx: exc.join(",") })}
-                allLabel="All priorities"
               />
             </label>
             <label style={s.filterLabel}>
