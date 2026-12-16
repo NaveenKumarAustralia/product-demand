@@ -44,6 +44,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
           averageTrimMeters: num(s.averageTrimMeters),
           zipButtonType: str(s.zipButtonType) || null,
           stitchingCost: num(s.stitchingCost),
+          stitchingCostFabricator: num(s.stitchingCostFabricator) ?? num(s.stitchingCost),
           fabricCost: num(s.fabricCost),
           zipButtonsCost: num(s.zipButtonsCost),
           liningTrimCost: num(s.liningTrimCost),

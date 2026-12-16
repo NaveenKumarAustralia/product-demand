@@ -6881,6 +6881,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     style.averageMeters = readNumber("averageMeters");
     style.averageTrimMeters = readNumber("averageTrimMeters");
     style.stitchingCost = readNumber("stitchingCost");
+    style.stitchingCostFabricator = readNumber("stitchingCostFabricator");
     style.zipButtonsCost = readNumber("zipButtonsCost");
     style.liningTrimCost = readNumber("liningTrimCost");
     style.factoryCost = readNumber("factoryCost");
@@ -11358,7 +11359,9 @@ type ProductInfoStyle = {
   averageMeters?: number;
   averageTrimMeters?: number;
   zipButtonType?: string;
-  stitchingCost?: number;
+  stitchingCost?: number; // factory (in-house) tailors' rate — used in costing
+  // Fabricators' (outside) stitching rate, usually ₹10–15 more (Koku 17 Dec 2026).
+  stitchingCostFabricator?: number;
   fabricCost?: number;
   zipButtonsCost?: number;
   liningTrimCost?: number;
@@ -11400,7 +11403,7 @@ type ProductInfo = {
 };
 type ProductStyleCosting = Pick<
   ProductInfoStyle,
-  "averageMeters" | "averageTrimMeters" | "zipButtonType" | "stitchingCost" | "fabricCost" | "zipButtonsCost" | "liningTrimCost" | "factoryCost" | "factoryProfit" | "totalCost" | "sheetCount" | "costingNotes"
+  "averageMeters" | "averageTrimMeters" | "zipButtonType" | "stitchingCost" | "stitchingCostFabricator" | "fabricCost" | "zipButtonsCost" | "liningTrimCost" | "factoryCost" | "factoryProfit" | "totalCost" | "sheetCount" | "costingNotes"
 >;
 type UniversalSettings = {
   primaryButtonBg: string;
@@ -12201,6 +12204,8 @@ function normalizeProductInfo(value: unknown): ProductInfo {
             averageTrimMeters: Number(style.averageTrimMeters) || defaults.averageTrimMeters,
             zipButtonType: String(style.zipButtonType ?? defaults.zipButtonType ?? "").trim(),
             stitchingCost: Number(style.stitchingCost) || defaults.stitchingCost,
+            // Starts as the factory rate until a fabricator rate is entered.
+            stitchingCostFabricator: Number(style.stitchingCostFabricator) || Number(style.stitchingCost) || defaults.stitchingCost,
             fabricCost: Number(style.fabricCost) || defaults.fabricCost,
             zipButtonsCost: Number(style.zipButtonsCost) || defaults.zipButtonsCost,
             liningTrimCost: Number(style.liningTrimCost) || defaults.liningTrimCost,
@@ -33349,6 +33354,7 @@ function ProductInformationPanel({
       averageTrimMeters: numberToDraft(style.averageTrimMeters),
       zipButtonType: style.zipButtonType ?? "",
       stitchingCost: numberToDraft(style.stitchingCost),
+      stitchingCostFabricator: numberToDraft(style.stitchingCostFabricator ?? style.stitchingCost),
       zipButtonsCost: numberToDraft(style.zipButtonsCost),
       liningTrimCost: numberToDraft(style.liningTrimCost),
       factoryCost: numberToDraft(style.factoryCost),
@@ -33398,7 +33404,7 @@ function ProductInformationPanel({
             ...((draft.name ?? "").trim() ? { name: draft.name.trim() } : {}),
             averageMeters: num(draft.averageMeters),
             averageTrimMeters: num(draft.averageTrimMeters),
-            stitchingCost, zipButtonsCost, liningTrimCost, factoryCost, factoryProfit,
+            stitchingCost, stitchingCostFabricator: num(draft.stitchingCostFabricator), zipButtonsCost, liningTrimCost, factoryCost, factoryProfit,
             sheetCount: num(draft.sheetCount),
             zipButtonType: (draft.zipButtonType ?? "").trim(),
             costingNotes: (draft.costingNotes ?? "").trim(),
@@ -33685,12 +33691,22 @@ function ProductInformationPanel({
                 />
               </label>
               <label style={s.productInfoDetailsField}>
-                Stitching cost
+                Stitching cost — factory tailors
                 <input
                   type="text"
                   inputMode="decimal"
                   value={detailDraft.stitchingCost ?? ""}
                   onChange={(event) => updateDetailDraft("stitchingCost", event.currentTarget.value)}
+                  style={s.productInfoDetailsInput}
+                />
+              </label>
+              <label style={s.productInfoDetailsField}>
+                Stitching cost — fabricators
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={detailDraft.stitchingCostFabricator ?? ""}
+                  onChange={(event) => updateDetailDraft("stitchingCostFabricator", event.currentTarget.value)}
                   style={s.productInfoDetailsInput}
                 />
               </label>
