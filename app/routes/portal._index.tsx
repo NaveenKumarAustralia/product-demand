@@ -18069,7 +18069,7 @@ export default function PortalDashboard() {
                       aria-label={navOpen ? "Close Collections menu" : "Open Collections menu"}
                       title={navOpen ? "Close" : "Open"}
                       onClick={() => toggleCollectionsNav(navOpen)}
-                      style={{ background: "transparent", border: "none", color: "inherit", cursor: "pointer", padding: "6px 12px", fontSize: 14, lineHeight: 1, opacity: 0.9, alignSelf: "stretch", display: "flex", alignItems: "center" }}
+                      style={{ background: "rgba(255,255,255,0.18)", border: "1px solid rgba(255,255,255,0.35)", borderRadius: 6, color: "inherit", cursor: "pointer", width: 30, height: 30, margin: "0 6px", padding: 0, fontSize: 22, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}
                     ><span style={{ display: "inline-block", transition: "transform 0.15s", transform: navOpen ? "rotate(0deg)" : "rotate(-90deg)" }}>▾</span></button>
                   </div>
                   {navOpen && (
