@@ -5699,6 +5699,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_reset_all_moves") {
+    // Koku (17 Dec 2026): one Reset (Super Admin only) throws away every hand
+    // move in FO — row orders, pins, follow pins and Move-to-top/later on every
+    // tab — and the AI re-sorts the whole list by its own priority straight away.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the Super Admin can reset." }, { status: 403 });
+    for (const key of [FACTORY_MANUAL_ORDER_KEY, FACTORY_MANUAL_PINS_KEY, FACTORY_FOLLOW_PINS_KEY, FACTORY_PRIO_OVERRIDES_KEY]) {
+      await prisma.portalSetting.upsert({ where: { key }, create: { key, value: {} }, update: { value: {} } });
+    }
+    const rebuilt = await buildFactoryPlan().then(() => true).catch((e) => { console.warn("[factory] rebuild after reset failed:", e instanceof Error ? e.message : e); return false; });
+    return Response.json({ ok: true, rebuilt });
+  }
   if (intent === "factory_manual_order") {
     // Save Koku's own top-to-bottom order for one stage tab (or clear it with
     // reset=1 so the tab goes back to the AI / rule order).
@@ -18732,7 +18743,7 @@ export default function PortalDashboard() {
             inboxCollectionId={jjInboxCollectionId}
           />
         ) : page === "factory-ops" ? (
-          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} search={factorySearch} users={users} />
+          <FactoryOperationsPanel data={factoryOps} restockSettings={restockSettings} shopDomain={shopDomain} search={factorySearch} users={users} isSuperAdmin={currentUser?.role === "superadmin"} />
         ) : !isRestockPage ? (
           <div style={s.empty}>{activePageTitle} will be set up here.</div>
         ) : (
@@ -43837,7 +43848,7 @@ function FactoryOrderTable({
   // AI / rule order. Left out (Ready tab) → plain numbers, no moving.
   // fullKeys: while searching, the whole tab's order — moves are made in it,
   // so a found row can be ticked and moved to the top (Koku 14 Dec 2026).
-  reorder?: { save: (keys: string[], moved?: string[]) => void; reset: () => void; custom: boolean; fullKeys?: string[] };
+  reorder?: { save: (keys: string[], moved?: string[]) => void; reset: () => void; resetAll?: () => void; resettingAll?: boolean; canReset?: boolean; custom: boolean; fullKeys?: string[] };
   orders: FactoryOpsOrder[];
   restockSettings: RestockSettings;
   shopDomain?: string | null;
@@ -43984,10 +43995,21 @@ function FactoryOrderTable({
         onClose={() => setPrintKey(null)}
       />
     )}
-    {reorder?.custom ? (
-      <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 8px", fontSize: 12.5, color: "#374151", fontWeight: 600 }}>
-        <span>✋ Your own order is on for this tab. New orders slot in where the AI would put them.</span>
-        <button type="button" onClick={() => { reorder.reset(); setSelectedKeys(new Set()); }} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#0f766e" }}>Reset to AI order</button>
+    {reorder?.canReset && (reorder.custom || reorder.resetAll) ? (
+      <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 8px", fontSize: 12.5, color: "#374151", fontWeight: 600, flexWrap: "wrap" }}>
+        {reorder.custom ? <span>✋ Your own order is on for this tab. New orders slot in where the AI would put them.</span> : null}
+        {reorder.custom ? (
+          <button type="button" onClick={() => { reorder.reset(); setSelectedKeys(new Set()); }} style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer", color: "#0f766e" }}>Reset this tab</button>
+        ) : null}
+        {reorder.resetAll ? (
+          <button
+            type="button"
+            disabled={reorder.resettingAll}
+            title="Only you see this. Clears every move you made on every FO tab (row order, Move to top / later) and the AI re-sorts everything by its own priority."
+            onClick={() => { if (window.confirm("Reset ALL your moves on every FO tab? The AI will re-sort everything by its own priority.")) { reorder.resetAll?.(); setSelectedKeys(new Set()); } }}
+            style={{ border: "1px solid #fca5a5", background: "#fff", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: reorder.resettingAll ? "wait" : "pointer", color: "#b91c1c", marginLeft: "auto" }}
+          >{reorder.resettingAll ? "⏳ Resetting… AI re-sorting" : "↺ Reset all my moves (AI re-sorts)"}</button>
+        ) : null}
       </div>
     ) : null}
     {/* Floating bottom-centre "move to" bar for ticked rows (same as Collections). */}
@@ -44074,7 +44096,8 @@ function FactoryOrderTable({
                     actions={[
                       { label: "Move to top", onClick: () => moveRowTo(rIdx, 0) },
                       { label: "Move to bottom", onClick: () => moveRowTo(rIdx, keysNow.length - 1) },
-                      ...(reorder.custom ? [{ label: "Reset to AI order", onClick: () => reorder.reset() }] : []),
+                      ...(reorder.canReset && reorder.custom ? [{ label: "Reset this tab to AI order", onClick: () => reorder.reset() }] : []),
+                      ...(reorder.resetAll ? [{ label: "Reset all my moves (all tabs)", onClick: () => { if (window.confirm("Reset ALL your moves on every FO tab? The AI will re-sort everything by its own priority.")) reorder.resetAll?.(); } }] : []),
                     ]}
                   />
                 ) : (
@@ -44382,13 +44405,15 @@ function applyFactoryManualOrder(auto: FactoryOpsOrder[], saved: string[] | unde
 }
 
 function FactoryOperationsPanel({
-  data, restockSettings, shopDomain, search = "", users = [],
+  data, restockSettings, shopDomain, search = "", users = [], isSuperAdmin = false,
 }: {
   data: FactoryOpsData | null;
   restockSettings: RestockSettings;
   shopDomain: string | null;
   search?: string;
   users?: PortalUser[];
+  // Reset buttons (per tab and "reset all") show only for the Super Admin (Koku, 17 Dec 2026).
+  isSuperAdmin?: boolean;
 }) {
   // ── FO Notes column (FO-only; never copied to the restock order) ──
   const [noteMap, setNoteMap] = useState<Record<string, string>>(() => data?.notes ?? {});
@@ -44532,9 +44557,21 @@ function FactoryOperationsPanel({
     const tone = d <= 14 ? { color: "#991b1b", bg: "#fee2e2" } : d <= 45 ? { color: "#92400e", bg: "#fef3c7" } : { color: "#166534", bg: "#dcfce7" };
     return { text: `Stock lasts ${d} days · ${p.stock} left · ${p.perDay}/day${trend}`, ...tone };
   };
+  // Reset ALL hand moves on every tab; the AI re-sorts by its own priority.
+  const resetAllFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const resetAllMoves = () => {
+    if (!isSuperAdmin) return;
+    setManualOrder({});
+    setManualPins({});
+    resetAllFetcher.submit({ intent: "factory_reset_all_moves" }, { method: "post" });
+  };
+  const resettingAll = resetAllFetcher.state !== "idle";
   const reorderFor = (st: FactoryStage) => ({
     save: (keys: string[], moved?: string[]) => saveManualOrder(st, keys, moved ?? []),
     reset: () => saveManualOrder(st, null),
+    resetAll: isSuperAdmin ? resetAllMoves : undefined,
+    resettingAll,
+    canReset: isSuperAdmin,
     custom: Boolean(manualOrder[st]?.length || Object.keys(manualPins[st] ?? {}).length),
   });
   // Koku (9 Dec 2026): no AI reasons on the list, just the order.
