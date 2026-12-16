@@ -4796,7 +4796,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Split part of an order off to a destination: create a duplicate order
     // (same product, chosen destination) with the entered per-size quantities,
     // and deduct those quantities from this (source) order's lines.
-    const destination = String(form.get("destination") ?? "").trim().slice(0, 64);
+    // A dated pick from the split popup ("send_to_au@2026-12-30") sets the
+    // destination AND its shipment date on the split part (Koku 17 Dec 2026).
+    const { destination, departure: pickedDeparture } = parseDatedDestination(String(form.get("destination") ?? "").trim().slice(0, 80));
     let moveQtys: Record<string, number> = {};
     try { moveQtys = normalizeQtys(JSON.parse(String(form.get("qtys") ?? "{}"))); } catch { moveQtys = {}; }
     const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, include: { lines: { orderBy: { id: "asc" } } } });
@@ -4855,7 +4857,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           eta: order.eta,
           // A split going to a different destination must not carry the old
           // shipment date (e.g. an air date on a sea part) — Koku 12 Dec 2026.
-          departureDate: destination && destination !== order.destination ? null : order.departureDate,
+          departureDate: pickedDeparture ? new Date(`${pickedDeparture}T00:00:00Z`) : destination && destination !== order.destination ? null : order.departureDate,
           destination: destination || order.destination,
           // Reuse the source createdAt so the split sits next to the original.
           createdAt: order.createdAt,
@@ -10376,6 +10378,25 @@ function shipChipLabel(optionLabel: string, value: string, dateLabel: string): s
 function destinationShipMethod(value: string): "Air" | "Sea" | null {
   if (!value || !DATED_DESTINATIONS.has(value)) return null;
   return /sea/i.test(value) ? "Sea" : "Air";
+}
+// The coming shipment dates (ISO) a destination chip offers — the same list the
+// destination dropdown shows under each chip and the split popup offers.
+function shipDatesForDestination(dest: string): string[] {
+  const method = destinationShipMethod(dest);
+  if (!method) return [];
+  const now = new Date();
+  const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const fromIso = from.toISOString().slice(0, 10);
+  let list = method === "Sea"
+    ? (SEA_SHIPMENTS[dest] ?? []).filter((d) => d >= fromIso) // each sea chip shows only its own sailing (no 15 Mar / 5 Aug repeats) — Koku 12 Dec
+    : airSlotsBetween(from, 4).map((d) => d.toISOString().slice(0, 10));
+  if (/us/i.test(dest) && !/aus/i.test(dest) && USA_AIR >= fromIso) list = [USA_AIR, ...list];
+  return Array.from(new Set(list)).sort().slice(0, 5);
+}
+// Split popup sends a dated pick as "send_to_au@2026-12-30" (Koku 17 Dec 2026).
+function parseDatedDestination(raw: string): { destination: string; departure: string | null } {
+  const m = /^(.*)@(\d{4}-\d{2}-\d{2})$/.exec(raw);
+  return m ? { destination: m[1], departure: m[2] } : { destination: raw, departure: null };
 }
 // The stamp matches the destination chip exactly, e.g. "Send to AUS · Air · 15 Dec"
 // (date = ETD); the same stamp shows in FO (Koku, 11 Dec 2026).
@@ -17630,7 +17651,7 @@ export default function PortalDashboard() {
   const splitRestockOrder = (orderId: number, destination: string, qtys: Record<string, number>) => {
     type SL = { variantTitle: string; qtyOrdered: number; sku?: string | null; barcode?: string | null; variantId?: string };
     const tempId = -(Date.now());
-    const destLabel = labelForOption(restockSettings.destinationOptions, destination) || destination;
+    const destLabel = labelForOption(restockSettings.destinationOptions, parseDatedDestination(destination).destination) || destination;
     pendingSplitRef.current = { orderId, qtys, label: destLabel };
     setLocalRestockOrders((prev) => {
       const src = prev.find((o) => o.id === orderId) as (Order & { lines?: SL[] }) | undefined;
@@ -17642,7 +17663,8 @@ export default function PortalDashboard() {
         const sl = srcLines.find((l) => l.variantTitle === size);
         return { variantTitle: size, qtyOrdered: q, sku: sl?.sku ?? null, barcode: sl?.barcode ?? null, variantId: sl?.variantId ?? "" };
       });
-      const tempSplit = { ...src, id: tempId, destination, lines: splitLines, totalQty: splitLines.reduce((s: number, l: SL) => s + (l.qtyOrdered || 0), 0), createdAt: new Date().toISOString() } as unknown as Order;
+      const picked = parseDatedDestination(destination);
+      const tempSplit = { ...src, id: tempId, destination: picked.destination, departureDate: picked.departure ? `${picked.departure}T00:00:00.000Z` : (picked.destination !== src.destination ? null : src.departureDate), lines: splitLines, totalQty: splitLines.reduce((s: number, l: SL) => s + (l.qtyOrdered || 0), 0), createdAt: new Date().toISOString() } as unknown as Order;
       // Insert the split row right after the source so they stay adjacent.
       return prev.flatMap((o) => o.id === orderId ? [deducted, tempSplit] : [o]);
     });
@@ -39635,7 +39657,21 @@ function RestockSplitModal({
             <span style={{ fontSize: 13, fontWeight: 600, color: "#374151" }}>Send to</span>
             <select value={destination} onChange={(e) => setDestination(e.target.value)} style={{ border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 10px", fontSize: 14 }}>
               <option value="">Choose destination…</option>
-              {destChoices.map((o) => <option key={o.value} value={o.value}>{o.label || o.value}</option>)}
+              {/* Every destination plus its dated shipments — same list as the
+                  row's destination dropdown (Koku 17 Dec 2026). */}
+              {destChoices.map((o) => {
+                const dates = shipDatesForDestination(o.value);
+                const label = o.label || o.value;
+                if (!dates.length) return <option key={o.value} value={o.value}>{label}</option>;
+                return (
+                  <optgroup key={o.value} label={label}>
+                    <option value={o.value}>{label}</option>
+                    {dates.map((iso) => (
+                      <option key={iso} value={`${o.value}@${iso}`}>{shipChipLabel(label, o.value, new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" }))}</option>
+                    ))}
+                  </optgroup>
+                );
+              })}
             </select>
           </label>
           {orderedSizes.length === 0 ? (
@@ -40772,18 +40808,7 @@ function RestockOptionChipDropdown({
   const withDates = optionKind === "destinationOptions" && !!onDepartureChange;
   const depIso = (() => { const d = departure ? new Date(departure) : null; return d && Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : ""; })();
   const shortDate = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-AU", { day: "numeric", month: "short", timeZone: "UTC" });
-  const shipDatesFor = (dest: string): string[] => {
-    const method = destinationShipMethod(dest);
-    if (!method) return [];
-    const now = new Date();
-    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-    const fromIso = from.toISOString().slice(0, 10);
-    let list = method === "Sea"
-      ? (SEA_SHIPMENTS[dest] ?? []).filter((d) => d >= fromIso) // each sea chip shows only its own sailing (no 15 Mar / 5 Aug repeats) — Koku 12 Dec
-      : airSlotsBetween(from, 4).map((d) => d.toISOString().slice(0, 10));
-    if (/us/i.test(dest) && !/aus/i.test(dest) && USA_AIR >= fromIso) list = [USA_AIR, ...list];
-    return Array.from(new Set(list)).sort().slice(0, 5);
-  };
+  const shipDatesFor = shipDatesForDestination;
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const [open, setOpen] = useState(false);
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -45713,7 +45738,8 @@ function JJRestockPanel({
         const sl = srcLines.find((l: SplitLine) => l.variantTitle === size);
         return { variantTitle: size, qtyOrdered: q, sku: sl?.sku ?? null, barcode: sl?.barcode ?? null, variantId: sl?.variantId ?? "" };
       });
-      const tempSplit = { ...src, id: tempId(), destination, lines: splitLines, totalQty: splitLines.reduce((s: number, l: SplitLine) => s + (l.qtyOrdered || 0), 0), createdAt: new Date().toISOString() } as unknown as Order;
+      const picked = parseDatedDestination(destination);
+      const tempSplit = { ...src, id: tempId(), destination: picked.destination, departureDate: picked.departure ? `${picked.departure}T00:00:00.000Z` : (picked.destination !== src.destination ? null : src.departureDate), lines: splitLines, totalQty: splitLines.reduce((s: number, l: SplitLine) => s + (l.qtyOrdered || 0), 0), createdAt: new Date().toISOString() } as unknown as Order;
       return prev.map((o) => o.id === orderId ? deducted : o).concat([tempSplit]);
     });
     rowFetcher.submit({ intent: "split_order_to_destination", orderId: String(orderId), destination, qtys: JSON.stringify(qtys) }, { method: "post" });
