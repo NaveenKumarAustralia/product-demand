@@ -17709,7 +17709,8 @@ export default function PortalDashboard() {
     { id: "total", label: "Total", center: true },
     { id: "status", label: "Status" },
     { id: "notes", label: "Notes" },
-    { id: "priority", label: "Priority" },
+    // Priority column removed (Koku 17 Dec 2026: not needed any more; the
+    // saved priority values stay on the orders).
     { id: "departure", label: "ETD" },
     { id: "eta", label: "ETA" },
     { id: "destination", label: "Destination", center: true },
@@ -39587,12 +39588,6 @@ function AddRestockOrderRow({
       <Td rowIndex={0} colIndex={notesCol} overflowVisible>
         <textarea value={notes} onChange={(e) => setNotes(e.currentTarget.value)} rows={2} placeholder="Notes" style={s.textarea} />
       </Td>
-      <Td rowIndex={0} colIndex={priorityCol}>
-        <select value={priority} onChange={(e) => setPriority(e.currentTarget.value)} style={s.select}>
-          <option value="">— Priority —</option>
-          {restockSettings.priorityOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-        </select>
-      </Td>
       <Td rowIndex={0} colIndex={departureCol}>{null}</Td>
       <Td rowIndex={0} colIndex={etaCol}>
         <input value={eta} onChange={(e) => setEta(e.currentTarget.value)} style={s.dateInput} placeholder="dd/mm/yy" />
@@ -40138,8 +40133,6 @@ function OrderRow({
         {/* Notes (from order) */}
         <Td rowIndex={rowIndex} colIndex={notesCol} overflowVisible historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Notes" historyEntityName={order.productTitle} style={{ height: 1, padding: 0, position: "relative", verticalAlign: "top" }}><NotesCell orderId={order.id} field="notes" value={order.notes ?? ""} users={users} /></Td>
 
-        {/* Priority */}
-        <Td rowIndex={rowIndex} colIndex={priorityCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Priority" historyEntityName={order.productTitle}><PriorityCell orderId={order.id} value={priorityLocal} restockSettings={restockSettings} onChange={setPriorityLocal} /></Td>
 
         {/* ETD — Estimated Departure: date this order should leave the factory */}
         <Td rowIndex={rowIndex} colIndex={departureCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="ETD" historyEntityName={order.productTitle}><DepartureCell orderId={order.id} value={formatPortalDate((order as { departureDate?: string | Date | null }).departureDate ?? null)} /></Td>
@@ -44044,7 +44037,6 @@ function FactoryOrderTable({
             {/* Every size column the same width so the grid looks even. */}
             {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, ...FO_SIZE_COL, textAlign: "center", padding: "8px 2px", fontSize: 13, color: "#111827" }}>{k}</th>)}
             <th style={{ ...fo.gth, textAlign: "center", width: 96, fontSize: 14, color: "#111827" }}>Total</th>
-            <th style={fo.gth}>Priority</th>
             <th style={fo.gth}>Stage</th>
           </tr>
         </thead>
@@ -44217,9 +44209,6 @@ function FactoryOrderTable({
                       title="Print barcodes for this product"
                     >🏷️ Print barcodes</button>
                   </div>
-                </td>
-                <td style={fo.gtd}>
-                  {po ? <span style={{ ...fo.chip, background: po.bg, color: po.color }}>{po.label}</span> : <span style={{ color: "#cbd5e1" }}>—</span>}
                 </td>
                 <td style={fo.gtd}>
                   {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
