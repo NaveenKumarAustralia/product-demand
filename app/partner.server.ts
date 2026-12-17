@@ -6,8 +6,8 @@ import prisma from "./db.server";
 // link (/partner/<token>) and moves it through the stages there.
 export const PARTNER_LINKS_KEY = "partner-links-v1"; // { [token]: { name, createdAt } }
 export const PARTNER_PROGRESS_KEY = "partner-progress-v1"; // { [orderKey]: { stage, at, by } }
-export const PARTNER_STAGES = ["waiting", "cutting", "stitching", "finishing", "checking", "ironing", "labelling", "packing", "ready"] as const;
-export type PartnerStage = typeof PARTNER_STAGES[number];
+import { PARTNER_STAGES, type PartnerStage } from "./partner-stages";
+export { PARTNER_STAGES, type PartnerStage };
 export type PartnerProgress = Record<string, { stage: PartnerStage; at: string; by?: string }>;
 
 export async function pGet<T>(key: string, fallback: T): Promise<T> {

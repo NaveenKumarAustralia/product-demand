@@ -6,7 +6,8 @@ import type { ActionFunctionArgs, LoaderFunctionArgs, MetaFunction } from "react
 import { useFetcher, useLoaderData } from "react-router";
 import { useState } from "react";
 import prisma from "../db.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_STAGES, partnerNameMatches, pGet, pSet, type PartnerProgress, type PartnerStage } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, partnerNameMatches, pGet, pSet, type PartnerProgress } from "../partner.server";
+import { PARTNER_STAGES, type PartnerStage } from "../partner-stages";
 
 export const meta: MetaFunction = () => [{ title: "Orders" }, { name: "viewport", content: "width=device-width, initial-scale=1" }];
 
