@@ -36627,13 +36627,11 @@ function serializeFabricReceipts(entries: FabricReceiptEntry[], leftovers: strin
 function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabricName: string; onSave: (v: string, stockDelta: number) => void }) {
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState("");
-  const [kind, setKind] = useState<"in" | "returned" | "rejected">("in");
+  const [kind, setKind] = useState<"in" | "returned">("in");
   const [reason, setReason] = useState("");
   const { entries, leftovers } = parseFabricReceipts(value);
   const received = entries.filter((e) => e.meters > 0).reduce((a, e) => a + e.meters, 0);
-  const returned = entries.filter((e) => e.meters < 0 && e.kind !== "rejected").reduce((a, e) => a - e.meters, 0);
-  const rejected = entries.filter((e) => e.meters < 0 && e.kind === "rejected").reduce((a, e) => a - e.meters, 0);
-  const outTotal = returned + rejected;
+  const outTotal = entries.filter((e) => e.meters < 0).reduce((a, e) => a - e.meters, 0);
   const deliveries = entries.filter((e) => e.meters > 0).length;
   const fmt = (n: number) => (Math.round(n * 10) / 10).toLocaleString();
   const today = () => { const d = new Date(); return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`; };
@@ -36661,7 +36659,7 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
         {entries.length ? (
           <span style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
             <strong style={{ fontSize: 14, color: "#065f46" }}>{fmt(received - outTotal)}m</strong>
-            <span style={{ fontSize: 11, color: "#6b7280" }}>{deliveries} deliver{deliveries === 1 ? "y" : "ies"}{returned > 0 ? ` · ${fmt(returned)}m returned` : ""}{rejected > 0 ? ` · ${fmt(rejected)}m rejected` : ""}</span>
+            <span style={{ fontSize: 11, color: "#6b7280" }}>{deliveries} deliver{deliveries === 1 ? "y" : "ies"}{outTotal > 0 ? ` · ${fmt(outTotal)}m returned` : ""}</span>
           </span>
         ) : <span style={{ fontSize: 12, color: "#0f766e", fontWeight: 700 }}>+ Add received</span>}
       </button>
@@ -36671,15 +36669,16 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
               <div>
                 <div style={{ fontSize: 17, fontWeight: 800, color: "#111827" }}>{fabricName || "Fabric"} — received</div>
-                <div style={{ fontSize: 11.5, color: "#0f766e", marginTop: 2 }}>Received is added to Meters in Stock automatically; Returned / Rejected is taken off.</div>
+                <div style={{ fontSize: 11.5, color: "#0f766e", marginTop: 2 }}>Received is added to Meters in Stock automatically; Returned is taken off.</div>
               </div>
               <button type="button" onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "4px 10px", cursor: "pointer", fontWeight: 700 }}>Close</button>
             </div>
             <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
-              {(["in", "returned", "rejected"] as const).map((k) => (
+              {// One button, just "Returned" (Koku 17 Dec 2026: returned and rejected are the same thing).
+              (["in", "returned"] as const).map((k) => (
                 <button key={k} type="button" onClick={() => { if (k !== kind) setReason(""); setKind(k); }}
-                  style={{ flex: 1, borderRadius: 8, padding: "8px 0", fontWeight: 800, fontSize: 13, cursor: "pointer", border: `2px solid ${kind === k ? (k === "in" ? "#059669" : k === "returned" ? "#d97706" : "#dc2626") : "#e5e7eb"}`, background: kind === k ? (k === "in" ? "#ecfdf5" : k === "returned" ? "#fffbeb" : "#fef2f2") : "#fff", color: k === "in" ? "#065f46" : k === "returned" ? "#92400e" : "#991b1b" }}>
-                  {k === "in" ? "＋ Received" : k === "returned" ? "↩ Returned" : "✕ Rejected"}
+                  style={{ flex: 1, borderRadius: 8, padding: "8px 0", fontWeight: 800, fontSize: 13, cursor: "pointer", border: `2px solid ${kind === k ? (k === "in" ? "#059669" : "#dc2626") : "#e5e7eb"}`, background: kind === k ? (k === "in" ? "#ecfdf5" : "#fef2f2") : "#fff", color: k === "in" ? "#065f46" : "#991b1b" }}>
+                  {k === "in" ? "＋ Received" : "↩ Returned"}
                 </button>
               ))}
             </div>
@@ -36692,7 +36691,7 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                     {presets.map((r) => (
                       <button key={r} type="button" onClick={() => setReason(r)}
-                        style={{ borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", border: `1.5px solid ${reason === r ? (kind === "rejected" ? "#dc2626" : "#d97706") : "#e5e7eb"}`, background: reason === r ? (kind === "rejected" ? "#fef2f2" : "#fffbeb") : "#fff", color: "#374151" }}>
+                        style={{ borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", border: `1.5px solid ${reason === r ? "#dc2626" : "#e5e7eb"}`, background: reason === r ? "#fef2f2" : "#fff", color: "#374151" }}>
                         {r}
                       </button>
                     ))}
@@ -36705,7 +36704,7 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
                 onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="Meters" style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
               <button type="button" onClick={add} disabled={!(Number(amount) > 0) || (kind !== "in" && !reason.trim())}
                 title={kind !== "in" && !reason.trim() ? "Pick a reason first" : undefined}
-                style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 && (kind === "in" || reason.trim()) ? (kind === "in" ? "#059669" : kind === "returned" ? "#d97706" : "#dc2626") : "#cbd5e1", cursor: Number(amount) > 0 && (kind === "in" || reason.trim()) ? "pointer" : "default" }}>
+                style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 && (kind === "in" || reason.trim()) ? (kind === "in" ? "#059669" : "#dc2626") : "#cbd5e1", cursor: Number(amount) > 0 && (kind === "in" || reason.trim()) ? "pointer" : "default" }}>
                 Add · {today()}
               </button>
             </div>
@@ -36716,8 +36715,8 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
                   {entries.map((e, i) => (
                     <tr key={i} style={{ borderTop: "1px solid #f1f5f9" }}>
                       <td style={{ padding: "6px" }}>{e.date || "—"}</td>
-                      <td style={{ padding: "6px", color: e.meters < 0 ? (e.kind === "rejected" ? "#991b1b" : "#92400e") : "#065f46", fontWeight: 700 }}>
-                        {e.meters < 0 ? (e.kind === "rejected" ? "Rejected" : "Returned") : "Received"}
+                      <td style={{ padding: "6px", color: e.meters < 0 ? "#991b1b" : "#065f46", fontWeight: 700 }}>
+                        {e.meters < 0 ? "Returned" : "Received"}
                         {e.meters < 0 && e.reason ? <div style={{ fontWeight: 500, fontSize: 12, color: "#4b5563" }}>{e.reason}</div> : null}
                       </td>
                       <td style={{ padding: "6px", textAlign: "right", fontWeight: 800 }}>{fmt(Math.abs(e.meters))}</td>
@@ -36730,8 +36729,7 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
                   {outTotal > 0 && (
                     <>
                       <tr style={{ borderTop: "2px solid #e5e7eb", color: "#6b7280", fontSize: 12.5 }}><td style={{ padding: "5px 6px" }} colSpan={2}>Received</td><td style={{ padding: "5px 6px", textAlign: "right", fontWeight: 700 }}>{fmt(received)}</td><td /></tr>
-                      {returned > 0 && <tr style={{ color: "#92400e", fontSize: 12.5 }}><td style={{ padding: "3px 6px" }} colSpan={2}>− Returned</td><td style={{ padding: "3px 6px", textAlign: "right", fontWeight: 700 }}>{fmt(returned)}</td><td /></tr>}
-                      {rejected > 0 && <tr style={{ color: "#991b1b", fontSize: 12.5 }}><td style={{ padding: "3px 6px" }} colSpan={2}>− Rejected</td><td style={{ padding: "3px 6px", textAlign: "right", fontWeight: 700 }}>{fmt(rejected)}</td><td /></tr>}
+                      <tr style={{ color: "#991b1b", fontSize: 12.5 }}><td style={{ padding: "3px 6px" }} colSpan={2}>− Returned</td><td style={{ padding: "3px 6px", textAlign: "right", fontWeight: 700 }}>{fmt(outTotal)}</td><td /></tr>
                     </>
                   )}
                   <tr style={{ borderTop: "2px solid #111827", background: "#f0fdf4" }}>
