@@ -30,6 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, pGet, pSet, type PartnerProgress } from "../partner.server";
 import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_SHIFTS_KEY, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
@@ -599,6 +600,7 @@ type FactoryOpsData = {
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
+  partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress };
   attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }>; shifts: Record<string, { start: string; end: string }> };
 };
 
@@ -698,6 +700,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     return out;
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
+  // Outside factories (Holy Fashion…): links + the stage each of their orders is at.
+  const partnersPromise = Promise.all([pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {})])
+    .then(([links, progress]) => ({ links: Object.entries(links && typeof links === "object" ? links : {}).map(([token, l]) => ({ token, name: l.name })), progress: progress && typeof progress === "object" ? progress : {} }))
+    .catch(() => ({ links: [] as Array<{ token: string; name: string }>, progress: {} as PartnerProgress }));
   // Face attendance (iPad at the gate): link, PIN, who's registered, today's punches.
   const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches(), attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {})])
     .then(([k, faces, today, shifts]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind })), shifts: shifts && typeof shifts === "object" ? shifts : {} }))
@@ -880,7 +886,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     for (const o of orders) if (o.supplierStatus === "on_order" || o.supplierStatus === "on_cutting" || o.source === "collection") o.costBlocker = factoryCostBlockerFor(o.productTitle, lookup);
   } catch (e) { console.warn("[factory cost check] skipped:", e); }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
 
 // "Remi Pant Evening Blue - Tall" → "Remi Pant Evening Blue"; "" when the name
@@ -5991,6 +5997,39 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const plan = await buildFactoryPlan();
     return jsonResponse({ ok: true, builtAt: plan.builtAt, forDate: plan.forDate });
+  }
+
+  if (intent === "factory_set_maker") {
+    // Who makes a restock order: our factory ("Karma East") or an outside
+    // factory (its exact name). Only before anything is given for cutting.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const orderId = Number(form.get("orderId"));
+    const maker = String(form.get("maker") ?? "").trim();
+    const links = await pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {});
+    const names = Object.values(links ?? {}).map((l) => l.name);
+    if (!orderId || !(maker === "Karma East" || names.includes(maker))) return Response.json({ ok: false, error: "Pick a factory" }, { status: 400 });
+    const cut = await loadFactoryCutting("cutting");
+    if (Object.values(cut[`r:${orderId}`] ?? {}).some((l) => l.length)) return Response.json({ ok: false, error: "Cutting already given — undo it first" }, { status: 400 });
+    const before = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { supplier: true, productTitle: true } });
+    if (!before) return Response.json({ ok: false, error: "Order not found" }, { status: 404 });
+    if ((before.supplier ?? "").trim().toUpperCase() === "JJ") return Response.json({ ok: false, error: "JJ orders can't be moved" }, { status: 400 });
+    await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplier: maker } });
+    await prisma.activityLog.create({ data: { userName: currentUser?.name ?? "Portal", action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: before.productTitle ?? "", field: "Made by", fromValue: before.supplier ?? "", toValue: maker } }).catch(() => {});
+    return Response.json({ ok: true });
+  }
+
+  if (intent === "partner_link_make") {
+    // A link for an outside factory (e.g. Holy Fashion). Super admin only.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const name = String(form.get("name") ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
+    if (!name) return Response.json({ ok: false, error: "Write the factory name" }, { status: 400 });
+    const { randomBytes } = await import("node:crypto");
+    const links = await pGet<Record<string, { name: string; createdAt: string }>>(PARTNER_LINKS_KEY, {});
+    const next: Record<string, { name: string; createdAt: string }> = {};
+    for (const [t, l] of Object.entries(links ?? {})) if (l.name.toLowerCase() !== name.toLowerCase()) next[t] = l; // one link per partner
+    next[randomBytes(18).toString("base64url")] = { name, createdAt: new Date().toISOString() };
+    await pSet(PARTNER_LINKS_KEY, next);
+    return Response.json({ ok: true });
   }
 
   if (intent === "attendance_shift_set") {
@@ -44461,7 +44500,58 @@ function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsDat
   );
 }
 
-function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs, tasks, links, attendance }: { search?: string; result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>; attendance?: FactoryOpsData["attendance"] }) {
+// Cutting tab: "Made by" — our factory or an outside one (Koku 17 Dec 2026).
+function FactoryMakerSelect({ o, givenAny }: { o: FactoryOpsOrder; givenAny: boolean }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  if (o.source !== "restock" || !factoryPartners.names.length) return null;
+  const cur = factoryPartnerOf(o) ?? "Karma East";
+  const val = (fetcher.formData?.get("maker") as string | null) ?? cur;
+  return (
+    <div onClick={(e) => e.stopPropagation()} style={{ width: "100%" }}>
+      <select value={val} disabled={givenAny || fetcher.state !== "idle"} title={givenAny ? "Cutting already given — undo it to move this order" : "Who makes this order"}
+        onChange={(e) => submitPortalCell(fetcher, { intent: "factory_set_maker", orderId: o.id, maker: e.currentTarget.value })}
+        style={{ width: "100%", fontSize: 10.5, border: "1px solid #cbd5e1", borderRadius: 5, padding: "1px 2px", background: "#fff", color: "#374151" }}>
+        <option value="Karma East">🏭 Our factory</option>
+        {factoryPartners.names.map((n) => <option key={n} value={n}>🤝 {n}</option>)}
+      </select>
+      {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 10 }}>{fetcher.data.error}</div> : null}
+    </div>
+  );
+}
+
+// FO → Staff: links for outside factories (Holy Fashion…). An order is theirs
+// when its Supplier (Existing Products Restock) is their exact name.
+function FactoryPartnerPanel({ partners, orders }: { partners: NonNullable<FactoryOpsData["partners"]>; orders: FactoryOpsOrder[] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [name, setName] = useState("Holy Fashion");
+  const [copied, setCopied] = useState("");
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "5px 11px", fontSize: 13, fontWeight: 700, cursor: "pointer" };
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  return (
+    <div style={{ border: "1px solid #e5e7eb", borderRadius: 10, padding: "8px 12px", background: "#f8fafc", marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 14, fontWeight: 800, color: "#0f766e" }}>🤝 Outside factories</span>
+        {partners.links.map((l) => {
+          const n = orders.filter((o) => String(o.supplier ?? "").trim().toLowerCase() === l.name.toLowerCase()).length;
+          const url = `${origin}/partner/${l.token}`;
+          return (
+            <span key={l.token} style={{ display: "inline-flex", alignItems: "center", gap: 6, border: "1px solid #e5e7eb", borderRadius: 8, padding: "3px 8px", background: "#fff", fontSize: 13 }}>
+              <strong>{l.name}</strong> · {n} orders
+              <button type="button" style={btn} onClick={() => { navigator.clipboard?.writeText(url).then(() => { setCopied(l.token); setTimeout(() => setCopied(""), 1500); }).catch(() => {}); }}>{copied === l.token ? "Copied ✓" : "Copy link"}</button>
+              <a style={{ ...btn, textDecoration: "none" }} href={url} target="_blank" rel="noreferrer">Open</a>
+            </span>
+          );
+        })}
+        <input value={name} onChange={(e) => setName(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 140 }} />
+        <button type="button" style={btn} disabled={fetcher.state !== "idle"} onClick={() => { if (!partners.links.some((l) => l.name.toLowerCase() === name.trim().toLowerCase()) || window.confirm(`Make a new link for ${name}? The old one stops working.`)) submitPortalCell(fetcher, { intent: "partner_link_make", name }); }}>{partners.links.some((l) => l.name.toLowerCase() === name.trim().toLowerCase()) ? "New link" : "Make link"}</button>
+        {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
+      </div>
+      <p style={{ ...fo.sectionNote, margin: "6px 0 0" }}>Give an order to them by setting its <strong>Supplier</strong> to their exact name on Existing Products Restock. Here it shows greyed and locked with their stage; they move it on their link.</p>
+    </div>
+  );
+}
+
+function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs, tasks, links, attendance, partners }: { search?: string; result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>; attendance?: FactoryOpsData["attendance"]; partners?: FactoryOpsData["partners"] }) {
   const [editTasks, setEditTasks] = useState(false);
   const [adding, setAdding] = useState(false);
   const [justAdded, setJustAdded] = useState<string | null>(null);
@@ -44497,6 +44587,7 @@ function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs,
       </div>
       {editTasks ? <FactoryTaskListEditor tasks={tasks} onClose={() => setEditTasks(false)} /> : null}
       {attendance ? <FactoryAttendancePanel att={attendance} staff={result.staff} /> : null}
+      {partners ? <FactoryPartnerPanel partners={partners} orders={orders} /> : null}
       {adding ? <FactoryAddStaffPopup defaultType="Tailor" onClose={() => setAdding(false)} onAdded={(n) => { setAdding(false); setJustAdded(n); }} /> : null}
       {justAdded ? <div style={{ padding: "10px 12px", borderRadius: 8, background: "#ecfdf5", color: "#065f46", fontSize: 14, fontWeight: 700, marginBottom: 10 }}>✓ {justAdded} added — saved in Aisling Equation too.</div> : null}
       <p style={fo.sectionNote}>From Aisling Equation &middot; press <strong>➕ Add Staff</strong> to add a new person (it goes into Aisling automatically); change other details in Aisling. Click a name to see their work report and write their daily work.</p>
@@ -45397,7 +45488,9 @@ function FactoryOrderTable({
                   e.preventDefault();
                   startRowDrag(rIdx);
                 } : undefined}
+                title={factoryPartnerOf(o) ? `Made by ${factoryPartnerOf(o)} — not our factory's work. Their stage updates from their own link.` : undefined}
                 style={{
+                  ...(factoryPartnerOf(o) ? { background: "#f3f4f6", opacity: 0.6 } : {}),
                   ...(dragIdx === rIdx ? { opacity: 0.4 } : {}),
                   ...(dragOverIdx === rIdx && dragIdx !== rIdx ? { boxShadow: "inset 0 3px 0 #0d9488" } : {}),
                 }}
@@ -45492,7 +45585,7 @@ function FactoryOrderTable({
                 <td style={{ ...fo.gtd, fontFamily: "monospace", fontSize: 12, whiteSpace: "pre-line", color: o.barcodes.length ? "#111827" : "#cbd5e1" }}>{o.barcodes.length ? o.barcodes.join("\n") : "—"}</td>
                 {sizeCols.map((k) => {
                   const qty = cutting?.capacity ? (cutting.capacity(o)[k] ?? 0) : (o.bySize[k] ?? 0);
-                  if (!cutting || cutting.readOnly || !qty) return <td key={k} style={{ ...qtyStyle, ...FO_SIZE_COL, padding: "6px 2px" }}>{qty ? qty : ""}</td>;
+                  if (!cutting || cutting.readOnly || !qty || factoryPartnerOf(o)) return <td key={k} style={{ ...qtyStyle, ...FO_SIZE_COL, padding: "6px 2px" }}>{qty ? qty : ""}</td>;
                   const given = cutting.map[o.key]?.[k] ?? [];
                   const givenQty = given.reduce((sum, e) => sum + e.qty, 0);
                   const done = givenQty >= qty;
@@ -45527,7 +45620,12 @@ function FactoryOrderTable({
                 <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc", height: 1, verticalAlign: "top" }}>
                   <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 64, alignItems: "center", gap: 6 }}>
                     <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>{cutting?.capacity ? Object.values(cutting.capacity(o)).reduce((a, b) => a + b, 0) : o.total}</div>
-                    {cutting && !cutting.readOnly ? (() => {
+                    {factoryPartnerOf(o) ? (
+                      <div style={{ fontSize: 11, fontWeight: 800, color: "#475569", background: "#e2e8f0", borderRadius: 6, padding: "4px 6px", lineHeight: 1.25, textAlign: "center" }} title="Made by an outside factory — their stage comes from their own link">
+                        🤝 {factoryPartnerOf(o)}<br />{FACTORY_PARTNER_STAGE_LABEL[factoryPartners.progress[o.key]?.stage ?? "waiting"]}
+                        {cutting?.stage === "cutting" ? <div style={{ marginTop: 4, opacity: 1 }}><FactoryMakerSelect o={o} givenAny={false} /></div> : null}
+                      </div>
+                    ) : cutting && !cutting.readOnly ? (() => {
                       // Koku 17 Dec 2026: once pieces are given out the button says so —
                       // "Given" when every piece is given, "Partly given" when only some are. Still opens the popup to give more / check.
                       const meta = FACTORY_STAGE_META[cutting.stage ?? "cutting"];
@@ -45542,12 +45640,15 @@ function FactoryOrderTable({
                       const state = givenTotal <= 0 ? "none" : givenTotal >= capTotal ? "all" : "part";
                       const look = state === "all" ? { bg: "#dcfce7", fg: "#166534", bd: "#16a34a" } : state === "part" ? { bg: "#fef3c7", fg: "#92400e", bd: "#d97706" } : { bg: "#fff", fg: "#0d9488", bd: "#0d9488" };
                       return (
+                        <>
                         <button
                           type="button"
                           onClick={() => setCutTarget({ key: o.key, size: "" })}
                           style={{ width: "100%", background: look.bg, color: look.fg, border: `1px solid ${look.bd}`, borderRadius: 6, padding: "4px 6px", fontSize: 11, fontWeight: 800, cursor: "pointer", lineHeight: 1.2 }}
                           title={state === "none" ? (cutting.stage && cutting.stage !== "cutting" ? "Give everything that's ready to one person" : "Give the whole order to one master for cutting") : `${givenTotal} of ${capTotal} pieces given — click to see who has them or give more`}
                         >{meta.icon} {state === "all" ? "Given" : state === "part" ? "Partly given" : "Give"}</button>
+                        {cutting.stage === "cutting" ? <FactoryMakerSelect o={o} givenAny={givenTotal > 0} /> : null}
+                        </>
                       );
                     })() : null}
                     <button
@@ -45746,6 +45847,14 @@ function applyFactoryManualOrder(auto: FactoryOpsOrder[], saved: string[] | unde
 // outside and never scan, so they're never greyed. null = attendance not used
 // today yet (nobody scanned) → everyone works as before.
 let factoryPresentToday: Set<number> | null = null;
+// Outside factories: their orders (Supplier = their name) are greyed and
+// locked in FO, with the stage they set on their own link.
+let factoryPartners: { names: string[]; progress: PartnerProgress } = { names: [], progress: {} };
+const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
+  const sup = String(o.supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  return sup ? factoryPartners.names.find((n) => n.toLowerCase() === sup) ?? null : null;
+};
+const FACTORY_PARTNER_STAGE_LABEL: Record<string, string> = { waiting: "Not started", cutting: "Cutting", stitching: "Stitching", finishing: "Finishing", checking: "Checking", ironing: "Ironing", labelling: "Tagging", packing: "Packing", ready: "Ready" };
 const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && !factoryPresentToday.has(m.id);
 
 function FactoryOperationsPanel({
@@ -45998,6 +46107,7 @@ function FactoryOperationsPanel({
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
   }
 
+  factoryPartners = { names: (data.partners?.links ?? []).map((l) => l.name), progress: data.partners?.progress ?? {} };
   // Who's IN today from the iPad attendance (used by the Give popups).
   factoryPresentToday = (() => {
     const t = data.attendance?.today ?? [];
@@ -46051,7 +46161,7 @@ function FactoryOperationsPanel({
       ) : tab === "styles" ? (
         <FactoryStyleSpeedPage search={q} stages={data.stages} orders={data.orders} />
       ) : tab === "staff" ? (
-        <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} attendance={data.attendance} />
+        <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} attendance={data.attendance} partners={data.partners} />
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
