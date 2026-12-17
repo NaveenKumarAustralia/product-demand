@@ -9907,6 +9907,36 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true, index: idx, unlocked: true, fields: pulled, preserved: Array.from(editedSet) });
   }
 
+  if (intent === "fabric_receive") {
+    // Koku 17 Dec 2026: adding fabric RECEIVED in the Received popup also adds
+    // those meters to this row's Meters in Stock; RETURNED / rejected takes them
+    // off; removing an entry reverses it. Both cells saved together.
+    return withFabricSheetsLock(async () => {
+      const gid = String(form.get("gid") ?? "");
+      const rowIndex = Number(form.get("rowIndex"));
+      const colIndex = Number(form.get("colIndex"));
+      const value = String(form.get("value") ?? "");
+      const delta = Number(form.get("stockDelta") ?? 0);
+      if (!gid || !Number.isInteger(rowIndex) || !Number.isInteger(colIndex) || rowIndex < 0 || colIndex < 0) return jsonResponse({ ok: false });
+      const sheets = await loadManualFabricSheetsForAction();
+      const sheet = sheets.find((item) => item.gid === gid);
+      if (!sheet?.rows[rowIndex]) return jsonResponse({ ok: false });
+      await backupFabricSheets(sheets, currentUser?.name ?? null, "autosave");
+      const row = sheet.rows[rowIndex];
+      while (row.length <= colIndex) row.push("");
+      row[colIndex] = value;
+      let stockAfter: number | null = null;
+      const stockIdx = sheet.headers.findIndex((h) => /meters?\s*in\s*stock|in\s*stock|meters?\s*available|^meters?$/i.test(String(h ?? "").trim()));
+      if (stockIdx >= 0 && Number.isFinite(delta) && delta !== 0) {
+        while (row.length <= stockIdx) row.push("");
+        const cur = Number(String(row[stockIdx] ?? "").replace(/[^0-9.\-]/g, "")) || 0;
+        stockAfter = Math.round((cur + delta) * 100) / 100;
+        row[stockIdx] = String(stockAfter);
+      }
+      await saveManualFabricSheets(sheets);
+      return jsonResponse({ ok: true, stockAfter, stockUpdated: stockAfter !== null });
+    });
+  }
   if (intent === "update_fabric_cell") {
     return withFabricSheetsLock(async () => {
     const gid = String(form.get("gid") ?? "");
@@ -35474,7 +35504,16 @@ function FabricCell({
   };
 
   if (/^received/i.test(normalizedHeader)) {
-    return <FabricReceivedCell value={draft} fabricName={fabricName} onSave={(v) => { setDraft(v); save(v); }} />;
+    return (
+      <FabricReceivedCell
+        value={draft}
+        fabricName={fabricName}
+        onSave={(v, stockDelta) => {
+          setDraft(v);
+          fetcher.submit({ intent: "fabric_receive", gid, rowIndex: String(rowIndex), colIndex: String(colIndex), value: v, stockDelta: String(stockDelta) }, { method: "post" });
+        }}
+      />
+    );
   }
 
   if (/^products?$/i.test(normalizedHeader)) {
@@ -36575,7 +36614,7 @@ function serializeFabricReceipts(entries: FabricReceiptEntry[], leftovers: strin
   for (const e of entries) { if (e.date) lines.push(e.date); lines.push(String(e.meters)); }
   return [...lines, ...leftovers].join("\n");
 }
-function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabricName: string; onSave: (v: string) => void }) {
+function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabricName: string; onSave: (v: string, stockDelta: number) => void }) {
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState("");
   const [kind, setKind] = useState<"in" | "out">("in");
@@ -36588,12 +36627,15 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
   const add = () => {
     const m = Number(amount.replace(/[^0-9.]/g, ""));
     if (!(m > 0)) return;
-    onSave(serializeFabricReceipts([...entries, { date: today(), meters: kind === "out" ? -m : m }], leftovers));
+    const signed = kind === "out" ? -m : m;
+    // Received adds to Meters in Stock; Returned takes it off.
+    onSave(serializeFabricReceipts([...entries, { date: today(), meters: signed }], leftovers), signed);
     setAmount("");
   };
   const remove = (i: number) => {
-    if (!window.confirm("Remove this entry?")) return;
-    onSave(serializeFabricReceipts(entries.filter((_, j) => j !== i), leftovers));
+    const e = entries[i];
+    if (!window.confirm(`Remove this entry? ${Math.abs(e.meters)}m will also be ${e.meters > 0 ? "taken off" : "added back to"} Meters in Stock.`)) return;
+    onSave(serializeFabricReceipts(entries.filter((_, j) => j !== i), leftovers), -e.meters);
   };
   return (
     <>
@@ -36613,6 +36655,7 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
               <div>
                 <div style={{ fontSize: 17, fontWeight: 800, color: "#111827" }}>{fabricName || "Fabric"} — received</div>
                 <div style={{ fontSize: 12.5, color: "#6b7280", marginTop: 2 }}>Total <strong style={{ color: "#065f46" }}>{fmt(received - returned)}m</strong> · received {fmt(received)}m{returned > 0 ? ` · returned ${fmt(returned)}m` : ""}</div>
+                <div style={{ fontSize: 11.5, color: "#0f766e", marginTop: 2 }}>Received is added to Meters in Stock automatically; Returned is taken off.</div>
               </div>
               <button type="button" onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "4px 10px", cursor: "pointer", fontWeight: 700 }}>Close</button>
             </div>
