@@ -13957,8 +13957,22 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
   const stampOf = (row: WsRestockRow) =>
     destinationStampStyle(row.destination, destinationOptions, row.departureDate)?.label ?? labelForOption(destinationOptions, row.destination);
   const counts = new Map<string, number>();
-  for (const row of rows) counts.set(stampOf(row), (counts.get(stampOf(row)) ?? 0) + 1);
-  const destinations = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+  // Earliest departure per stamp — the list runs in shipment order (user,
+  // 2026-12-17); undated destinations (Keep at factory etc.) go last.
+  const departs = new Map<string, string>();
+  for (const row of rows) {
+    const label = stampOf(row);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+    const day = row.departureDate?.slice(0, 10);
+    if (day && (!departs.has(label) || day < departs.get(label)!)) departs.set(label, day);
+  }
+  const destinations = [...counts.keys()].sort((a, b) => {
+    const da = departs.get(a), db = departs.get(b);
+    if (da && db && da !== db) return da < db ? -1 : 1;
+    if (da && !db) return -1;
+    if (!da && db) return 1;
+    return a.localeCompare(b);
+  });
   const exportDestination = async (label: string) => {
     setOpen(false);
     const lines = rows
