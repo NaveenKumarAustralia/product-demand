@@ -14151,18 +14151,24 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
     if (!da && db) return 1;
     return a.localeCompare(b);
   });
-  // The sheet's heading in words, e.g. "Send to AUS via Sea on 25th December"
-  // (user, 2026-12-17); an undated destination keeps its plain name.
+  // The sheet's heading in words with its ETA, e.g. "Send to AUS via Sea on
+  // 25th December (ETA 10th March)" — sea arrives 75 days after leaving
+  // India, air 5 days (user, 2026-12-17). An undated destination keeps its
+  // plain name.
+  const TRANSIT_DAYS = { Sea: 75, Air: 5 } as const;
+  const dayMonth = (d: Date) => {
+    const day = d.getUTCDate();
+    const suffix = day % 10 === 1 && day !== 11 ? "st" : day % 10 === 2 && day !== 12 ? "nd" : day % 10 === 3 && day !== 13 ? "rd" : "th";
+    return `${day}${suffix} ${d.toLocaleDateString("en-AU", { month: "long", timeZone: "UTC" })}`;
+  };
   const headingFor = (label: string) => {
     const row = rows.find((r) => stampOf(r) === label);
     const method = row ? destinationShipMethod(row.destination) : null;
     const d = row?.departureDate ? new Date(row.departureDate) : null;
     if (!row || !method || !d || !Number.isFinite(d.getTime())) return label;
-    const day = d.getUTCDate();
-    const suffix = day % 10 === 1 && day !== 11 ? "st" : day % 10 === 2 && day !== 12 ? "nd" : day % 10 === 3 && day !== 13 ? "rd" : "th";
-    const month = d.toLocaleDateString("en-AU", { month: "long", timeZone: "UTC" });
+    const eta = new Date(d.getTime() + TRANSIT_DAYS[method] * 86_400_000);
     const base = method === "Sea" ? "Send to AUS" : labelForOption(destinationOptions, row.destination);
-    return `${base} via ${method} on ${day}${suffix} ${month}`;
+    return `${base} via ${method} on ${dayMonth(d)} (ETA ${dayMonth(eta)})`;
   };
   const exportDestination = async (label: string) => {
     setOpen(false);
