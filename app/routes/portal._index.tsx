@@ -12057,7 +12057,7 @@ type StyleCostLookup = {
   // Flat list of every fabric stock entry — surfaced by the fabric
   // picker on the cost cells so staff can resolve "ambiguous fabric"
   // by picking which one to use.
-  allFabrics: () => Array<{ key: string; sheetName: string; fabricName: string; costPerMeter: number; fabricType?: string; stockMeters?: number }>;
+  allFabrics: () => Array<{ key: string; sheetName: string; fabricName: string; costPerMeter: number; fabricType?: string; stockMeters?: number; receivedMeters?: number }>;
   // Returns the manual rupees override for a title, or 0 when none.
   // Cells use this to render the value in bold and skip the right-
   // click breakdown popover (there's no fabric breakdown to show).
@@ -12129,7 +12129,7 @@ function buildStyleCostLookup(
   // Group every fabric stock entry by lowercase name so we can
   // disambiguate same-named fabrics (e.g. multiple "Black"s) using
   // each entry's per-style meters override from the Products popup.
-  type FabricCandidate = { costPerMeter: number; styleMeters?: Record<string, number>; sheetName: string; fabricType?: string; name: string; stockMeters: number };
+  type FabricCandidate = { costPerMeter: number; styleMeters?: Record<string, number>; sheetName: string; fabricType?: string; name: string; stockMeters: number; receivedMeters?: number };
   const candidatesByName = new Map<string, FabricCandidate[]>();
   // Flat list of every fabric stock entry — used by the fabric
   // picker on the cost cells AND by titleFabricOverrides lookup.
@@ -12146,7 +12146,7 @@ function buildStyleCostLookup(
     const nameLower = entry.name.trim().toLowerCase();
     if (!nameLower) continue;
     const costed = isFilled(entry.costPerMeter);
-    const cand: FabricCandidate = { costPerMeter: costed ? entry.costPerMeter! : 0, styleMeters: entry.styleMeters, sheetName: entry.sheetName, fabricType: entry.fabricType, name: nameLower, stockMeters: Number(entry.meters) || 0 };
+    const cand: FabricCandidate = { costPerMeter: costed ? entry.costPerMeter! : 0, styleMeters: entry.styleMeters, sheetName: entry.sheetName, fabricType: entry.fabricType, name: nameLower, stockMeters: Number(entry.meters) || 0, receivedMeters: entry.receivedMeters ?? 0 };
     // Only COSTED fabrics take part in automatic title matching — a fabric
     // with no Cost per Meter can't produce a cost, so it must never silently
     // win the auto-match. But it DOES go into allFabrics / fabricByKey so it's
@@ -12367,7 +12367,7 @@ function buildStyleCostLookup(
       const r = resolveOverride(title, styleId);
       return r ? breakdownFromResolved(r) : null;
     },
-    allFabrics: () => allFabrics.map((f) => ({ key: f.key, sheetName: f.sheetName, fabricName: f.name, costPerMeter: f.costPerMeter, fabricType: f.fabricType, stockMeters: f.stockMeters })),
+    allFabrics: () => allFabrics.map((f) => ({ key: f.key, sheetName: f.sheetName, fabricName: f.name, costPerMeter: f.costPerMeter, fabricType: f.fabricType, stockMeters: f.stockMeters, receivedMeters: f.receivedMeters ?? 0 })),
     stockMetersForName: (name) => {
       const n = (name ?? "").trim().toLowerCase();
       if (!n) return 0;
@@ -13425,7 +13425,33 @@ type FabricStockEntry = {
   // when made in this fabric. Used in preference to a style's own
   // averageMeters when present and > 0.
   styleMeters?: Record<string, number>;
+  // Total meters ever received for this fabric row, summed from the meter
+  // amounts written in its "Received / Date" cell (dates ignored), e.g.
+  // "4991.90 on 2/10/26, 2781 on 20/11/26" → 7772.9. 0 when none written.
+  receivedMeters?: number;
 };
+
+// Sum the meter amounts in a "Received / Date" cell, ignoring the dates
+// (Koku 17 Dec 2026: Indigo Thread 40x40 came in twice, 4991.90 + 2781).
+function parseReceivedMeters(cell: unknown): number {
+  let t = String(cell ?? "").toLowerCase();
+  if (!t.trim()) return 0;
+  const months = "jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec";
+  // Dates written with month names: "12 Oct 2026", "Oct 12, 2026", "Oct 2026".
+  t = t.replace(new RegExp(`\\b\\d{1,2}(st|nd|rd|th)?\\s*(${months})[a-z]*\\.?,?\\s*(\\d{2,4})?`, "g"), " ");
+  t = t.replace(new RegExp(`\\b(${months})[a-z]*\\.?\\s*(\\d{1,2}(st|nd|rd|th)?,?)?\\s*(\\d{4}|\\d{2}\\b)?`, "g"), " ");
+  // Numeric dates: 2/10/26, 02-10-2026, 2.10.26, 2026-10-02, 2/10.
+  t = t.replace(/(?<![\d.])\d{4}[\/\-.]\d{1,2}[\/\-.]\d{1,2}(?![\d])/g, " ");
+  t = t.replace(/(?<![\d.])\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}(?![\d])/g, " ");
+  t = t.replace(/(?<![\d.])\d{1,2}\/\d{1,2}(?![\d.\/])/g, " ");
+  let sum = 0;
+  // A minus amount is fabric returned / rejected (Received popup writes "-250").
+  for (const m of t.matchAll(/(?<![\d.])-?\s?\d+(?:\.\d+)?(?![\d])/g)) {
+    const v = Number(m[0].replace(/\s/g, ""));
+    if (Number.isFinite(v) && v !== 0) sum += v;
+  }
+  return Math.round(sum * 100) / 100;
+}
 
 // The same combined + padded fabric sheets the Fabric-in-stock page renders.
 // Costing must index THESE (not the raw manual sheets) so what you see on the
@@ -13470,6 +13496,7 @@ function buildFabricStockIndex(sheets: Array<{ gid: string; kind: string; name: 
       ? heads.findIndex((h) => /^products?$/i.test(h))
       : -1;
     const fabricTypeIdx = heads.findIndex((h) => /^fabric\s*type$/i.test(h) || /^type$/i.test(h));
+    const receivedIdx = isStock ? heads.findIndex((h) => /^received/i.test(h)) : -1;
     // Only a Name column is required. A missing stock-quantity column no longer
     // drops the whole sheet — the quantity just defaults to 0 (cost matching
     // depends on cost + style meters, not on the on-hand quantity).
@@ -13509,7 +13536,8 @@ function buildFabricStockIndex(sheets: Array<{ gid: string; kind: string; name: 
         }
       }
       const fabricType = fabricTypeIdx >= 0 ? (row[fabricTypeIdx] ?? "").toString().trim() : "";
-      out.push({ name, meters: m, sheetName: sheet.name, fabricType: fabricType || undefined, kind: isStock ? "stock" : "order", costPerMeter, styleMeters });
+      const receivedMeters = receivedIdx >= 0 ? parseReceivedMeters(row[receivedIdx]) : 0;
+      out.push({ name, meters: m, sheetName: sheet.name, fabricType: fabricType || undefined, kind: isStock ? "stock" : "order", costPerMeter, styleMeters, ...(receivedMeters > 0 ? { receivedMeters } : {}) });
     }
   }
   return out;
@@ -27579,7 +27607,7 @@ function CollectionSpreadsheetPage({
   const fabricLinks = listItem.fabricLinks ?? EMPTY_FABRIC_LINKS;
   const fabricBreakdown = useMemo(() => {
     const attachedNames = Object.keys(fabricLinks);
-    if (attachedNames.length === 0) return { entries: [] as Array<{ name: string; fabricType?: string; inStock: number; used: number; left: number }> };
+    if (attachedNames.length === 0) return { entries: [] as Array<{ name: string; fabricType?: string; inStock: number; received: number; used: number; left: number }> };
     // Sum meters used per attached fabric: for each row with quantities, resolve
     // it against the attached fabrics (metersDiag uses the attachment to pick the
     // exact entry, so ambiguous names like "Indigo Thread" resolve). Rows whose
@@ -27594,11 +27622,17 @@ function CollectionSpreadsheetPage({
         usedByName.set(diag.fabricName, (usedByName.get(diag.fabricName) ?? 0) + diag.metersPerPiece * qty);
       }
     }
+    // Koku 17 Dec 2026: the stock on Fabric in Stock is what's left AFTER
+    // cutting, so "stock − every row" counted cut pieces twice (Indigo Thread
+    // 40x40 showed −606). Compare the TOTAL RECEIVED (sum of the "Received /
+    // Date" entries, e.g. 4991.9 + 2781) with what all rows use instead. With
+    // no received entries, fall back to stock now.
     const entries = attachedNames.map((name) => {
       const fab = allFabrics.find((f) => f.key === fabricLinks[name]);
       const inStock = fab?.stockMeters ?? 0;
+      const received = fab?.receivedMeters ?? 0;
       const used = usedByName.get(name) ?? 0;
-      return { name, fabricType: fab?.fabricType, inStock, used, left: inStock - used };
+      return { name, fabricType: fab?.fabricType, inStock, received, used, left: (received > 0 ? received : inStock) - used };
     });
     entries.sort((a, b) => b.used - a.used);
     return { entries };
@@ -29679,13 +29713,19 @@ function CollectionSpreadsheetPage({
             <span style={{ fontSize: 12, fontWeight: 700, color: "#111827", textTransform: "capitalize" }}>
               {fb.name}{fb.fabricType ? <span style={{ fontWeight: 500, color: "#6b7280" }}> · {fb.fabricType}</span> : null}
             </span>
-            <span title="On-hand meters from the attached Fabric in stock entry" style={{ fontSize: 12, fontWeight: 700, background: "#dcfce7", color: "#166534", borderRadius: 6, padding: "3px 8px" }}>
-              {Math.round(fb.inStock).toLocaleString()}m in stock
-            </span>
+            {fb.received > 0 ? (
+              <span title={`Total received (from the Received / Date column on Fabric in Stock). In stock right now: ${Math.round(fb.inStock).toLocaleString()}m`} style={{ fontSize: 12, fontWeight: 700, background: "#dcfce7", color: "#166534", borderRadius: 6, padding: "3px 8px" }}>
+                {Math.round(fb.received).toLocaleString()}m received
+              </span>
+            ) : (
+              <span title="On-hand meters from the attached Fabric in stock entry (no Received entries yet)" style={{ fontSize: 12, fontWeight: 700, background: "#dcfce7", color: "#166534", borderRadius: 6, padding: "3px 8px" }}>
+                {Math.round(fb.inStock).toLocaleString()}m in stock
+              </span>
+            )}
             <span title="Meters used by the quantities on rows whose Name contains this fabric (meters/piece × qty)" style={{ fontSize: 12, fontWeight: 700, background: "#fef3c7", color: "#92400e", borderRadius: 6, padding: "3px 8px" }}>
               {Math.round(fb.used).toLocaleString()}m used
             </span>
-            <span title="In stock minus used" style={{ fontSize: 12, fontWeight: 700, background: fb.left < 0 ? "#fee2e2" : "#e0f2fe", color: fb.left < 0 ? "#991b1b" : "#075985", borderRadius: 6, padding: "3px 8px" }}>
+            <span title={fb.received > 0 ? "Received minus used" : "In stock minus used"} style={{ fontSize: 12, fontWeight: 700, background: fb.left < 0 ? "#fee2e2" : "#e0f2fe", color: fb.left < 0 ? "#991b1b" : "#075985", borderRadius: 6, padding: "3px 8px" }}>
               {Math.round(fb.left).toLocaleString()}m left
             </span>
             <button
@@ -35433,6 +35473,10 @@ function FabricCell({
     });
   };
 
+  if (/^received/i.test(normalizedHeader)) {
+    return <FabricReceivedCell value={draft} fabricName={fabricName} onSave={(v) => { setDraft(v); save(v); }} />;
+  }
+
   if (/^products?$/i.test(normalizedHeader)) {
     return (
       <FabricProductsCell
@@ -36492,6 +36536,124 @@ function applyFabricProductAutofill(fabricSheets: FabricStockSheet[], productInf
     }
   }
   return changed;
+}
+
+// ─── Fabric "Received / Date" (Koku 17 Dec 2026) ─────────────────────────────
+// The cell kept growing ("18.07.2026 / 4991.9 / 14.09.2026 / 2781 …"). It now
+// shows one clean line (total received, deliveries, returns) and opens a popup
+// where staff type only the meters — today's date is added by itself — for
+// fabric RECEIVED or RETURNED / rejected. Stored in the same text format
+// ("dd.mm.yyyy" line, then the meters; returns as a minus amount), so the
+// totals everywhere (Collections fabric bar) keep reading it.
+type FabricReceiptEntry = { date: string; meters: number };
+function parseFabricReceipts(text: string): { entries: FabricReceiptEntry[]; leftovers: string[] } {
+  const entries: FabricReceiptEntry[] = [];
+  const leftovers: string[] = [];
+  let pendingDate = "";
+  const dateRe = /(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/;
+  for (const raw of String(text ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const dm = line.match(dateRe);
+    const rest = dm ? line.replace(dm[0], " ").trim() : line;
+    const nm = rest.match(/^-?\s?\d+(?:\.\d+)?\s*m?$/i);
+    if (dm) {
+      const y = dm[3].length === 2 ? `20${dm[3]}` : dm[3];
+      pendingDate = `${dm[1].padStart(2, "0")}.${dm[2].padStart(2, "0")}.${y}`;
+    }
+    if (nm) {
+      entries.push({ date: pendingDate, meters: Number(nm[0].replace(/[\sm]/gi, "")) });
+      pendingDate = "";
+    } else if (!dm) {
+      leftovers.push(line);
+    }
+  }
+  return { entries, leftovers };
+}
+function serializeFabricReceipts(entries: FabricReceiptEntry[], leftovers: string[]): string {
+  const lines: string[] = [];
+  for (const e of entries) { if (e.date) lines.push(e.date); lines.push(String(e.meters)); }
+  return [...lines, ...leftovers].join("\n");
+}
+function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabricName: string; onSave: (v: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState("");
+  const [kind, setKind] = useState<"in" | "out">("in");
+  const { entries, leftovers } = parseFabricReceipts(value);
+  const received = entries.filter((e) => e.meters > 0).reduce((a, e) => a + e.meters, 0);
+  const returned = entries.filter((e) => e.meters < 0).reduce((a, e) => a - e.meters, 0);
+  const deliveries = entries.filter((e) => e.meters > 0).length;
+  const fmt = (n: number) => (Math.round(n * 10) / 10).toLocaleString();
+  const today = () => { const d = new Date(); return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`; };
+  const add = () => {
+    const m = Number(amount.replace(/[^0-9.]/g, ""));
+    if (!(m > 0)) return;
+    onSave(serializeFabricReceipts([...entries, { date: today(), meters: kind === "out" ? -m : m }], leftovers));
+    setAmount("");
+  };
+  const remove = (i: number) => {
+    if (!window.confirm("Remove this entry?")) return;
+    onSave(serializeFabricReceipts(entries.filter((_, j) => j !== i), leftovers));
+  };
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} title="Click to see / add fabric received or returned"
+        style={{ width: "100%", border: "none", background: "transparent", cursor: "pointer", textAlign: "center", padding: 4, font: "inherit" }}>
+        {entries.length ? (
+          <span style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
+            <strong style={{ fontSize: 14, color: "#065f46" }}>{fmt(received - returned)}m</strong>
+            <span style={{ fontSize: 11, color: "#6b7280" }}>{deliveries} deliver{deliveries === 1 ? "y" : "ies"}{returned > 0 ? ` · ${fmt(returned)}m returned` : ""}</span>
+          </span>
+        ) : <span style={{ fontSize: 12, color: "#0f766e", fontWeight: 700 }}>+ Add received</span>}
+      </button>
+      {open && typeof document !== "undefined" && createPortal(
+        <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={() => setOpen(false)}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 14, width: 420, maxWidth: "100%", maxHeight: "85vh", overflow: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)", padding: 18 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+              <div>
+                <div style={{ fontSize: 17, fontWeight: 800, color: "#111827" }}>{fabricName || "Fabric"} — received</div>
+                <div style={{ fontSize: 12.5, color: "#6b7280", marginTop: 2 }}>Total <strong style={{ color: "#065f46" }}>{fmt(received - returned)}m</strong> · received {fmt(received)}m{returned > 0 ? ` · returned ${fmt(returned)}m` : ""}</div>
+              </div>
+              <button type="button" onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "4px 10px", cursor: "pointer", fontWeight: 700 }}>Close</button>
+            </div>
+            <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+              {(["in", "out"] as const).map((k) => (
+                <button key={k} type="button" onClick={() => setKind(k)}
+                  style={{ flex: 1, borderRadius: 8, padding: "8px 0", fontWeight: 800, fontSize: 13, cursor: "pointer", border: `2px solid ${kind === k ? (k === "in" ? "#059669" : "#dc2626") : "#e5e7eb"}`, background: kind === k ? (k === "in" ? "#ecfdf5" : "#fef2f2") : "#fff", color: k === "in" ? "#065f46" : "#991b1b" }}>
+                  {k === "in" ? "＋ Received" : "− Returned / rejected"}
+                </button>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+              <input type="text" inputMode="decimal" autoFocus value={amount} onChange={(e) => setAmount(e.currentTarget.value.replace(/[^0-9.]/g, ""))}
+                onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="Meters" style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
+              <button type="button" onClick={add} disabled={!(Number(amount) > 0)}
+                style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 ? (kind === "in" ? "#059669" : "#dc2626") : "#cbd5e1", cursor: Number(amount) > 0 ? "pointer" : "default" }}>
+                Add · {today()}
+              </button>
+            </div>
+            {entries.length === 0 ? <div style={{ fontSize: 13, color: "#9ca3af", textAlign: "center", padding: 12 }}>Nothing recorded yet.</div> : (
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13.5 }}>
+                <thead><tr style={{ color: "#6b7280", fontSize: 11.5, textAlign: "left" }}><th style={{ padding: "4px 6px" }}>Date</th><th style={{ padding: "4px 6px" }}>What</th><th style={{ padding: "4px 6px", textAlign: "right" }}>Meters</th><th /></tr></thead>
+                <tbody>
+                  {entries.map((e, i) => (
+                    <tr key={i} style={{ borderTop: "1px solid #f1f5f9" }}>
+                      <td style={{ padding: "6px" }}>{e.date || "—"}</td>
+                      <td style={{ padding: "6px", color: e.meters < 0 ? "#991b1b" : "#065f46", fontWeight: 700 }}>{e.meters < 0 ? "Returned" : "Received"}</td>
+                      <td style={{ padding: "6px", textAlign: "right", fontWeight: 800 }}>{fmt(Math.abs(e.meters))}</td>
+                      <td style={{ padding: "6px", textAlign: "right" }}><button type="button" onClick={() => remove(i)} title="Remove" style={{ border: "none", background: "transparent", color: "#9ca3af", cursor: "pointer", fontSize: 15 }}>×</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {leftovers.length > 0 && <div style={{ marginTop: 10, fontSize: 11.5, color: "#6b7280" }}>Other notes kept: {leftovers.join(" · ")}</div>}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
+  );
 }
 
 function FabricProductsCell({
