@@ -20,3 +20,19 @@ export async function pSet(key: string, value: unknown) {
 // "Holy Fashion", "holy fashion ", "HOLY FASHION" all match.
 export const partnerNameMatches = (supplier: string | null | undefined, name: string) =>
   String(supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ") === name.trim().toLowerCase().replace(/\s+/g, " ");
+
+// Phase 2 (Koku 17 Dec 2026).
+// Whole collections (prints) given to a partner: { [collectionId]: { partner, at, by } }.
+// Only the super admin gives / takes back. All the collection's orders go there.
+export const PARTNER_COLLECTIONS_KEY = "partner-collections-v1";
+export type PartnerCollections = Record<string, { partner: string; at: string; by?: string }>;
+// Collection-sheet orders of each partner, saved whenever FO builds its list,
+// so the partner page can show them (those rows only exist inside FO's build).
+export const PARTNER_SNAPSHOT_KEY = "partner-orders-snapshot-v1";
+export type PartnerSnapOrder = { key: string; title: string; image: string | null; sizes: Array<{ size: string; qty: number }>; total: number; due: string; collection: string };
+export type PartnerSnapshot = Record<string, { at: string; orders: PartnerSnapOrder[] }>; // by partner name, lower-case
+// Fabric we hand to a partner: { [partnerLower]: [{ id, at, fabric, meters, by, note }] }.
+export const PARTNER_FABRIC_KEY = "partner-fabric-v1";
+export type PartnerFabricEntry = { id: string; at: string; fabric: string; meters: number; by?: string; note?: string };
+export type PartnerFabric = Record<string, PartnerFabricEntry[]>;
+export const partnerKey = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");

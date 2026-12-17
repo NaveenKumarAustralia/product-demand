@@ -6,7 +6,8 @@ import type { ActionFunctionArgs, LoaderFunctionArgs, MetaFunction } from "react
 import { useFetcher, useLoaderData } from "react-router";
 import { useState } from "react";
 import prisma from "../db.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, partnerNameMatches, pGet, pSet, type PartnerProgress } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, partnerKey, partnerNameMatches, pGet, pSet, type PartnerProgress, type PartnerSnapshot, type PartnerSnapOrder, type PartnerFabric } from "../partner.server";
+import { loader as reorderFabricLoader } from "./api.reorder-fabric";
 import { PARTNER_STAGES, type PartnerStage } from "../partner-stages";
 
 export const meta: MetaFunction = () => [{ title: "Orders" }, { name: "viewport", content: "width=device-width, initial-scale=1" }];
@@ -27,23 +28,57 @@ async function ordersFor(name: string) {
   return rows.filter((r: { supplier: string | null }) => partnerNameMatches(r.supplier, name));
 }
 
+// Fabric + meters per piece for each product title (same planner as FO).
+async function metersByTitle(): Promise<Map<string, { fabric: string; mpp: number }>> {
+  const out = new Map<string, { fabric: string; mpp: number }>();
+  try {
+    const res = await reorderFabricLoader({ request: new Request("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
+    const body = (res instanceof Response ? await res.json() : res) as { byKey?: Record<string, { name?: string; items?: Array<{ title?: string; qty?: number; meters?: number }> }> };
+    for (const [k, f] of Object.entries(body?.byKey ?? {})) for (const it of f.items ?? []) {
+      const t = String(it.title ?? "").trim().toLowerCase();
+      const q = Number(it.qty) || 0, m = Number(it.meters) || 0;
+      if (t && q > 0 && m > 0 && !out.has(t)) out.set(t, { fabric: String(f.name ?? "").trim() || k, mpp: m / q });
+    }
+  } catch { /* fabric meters are a nice-to-have */ }
+  return out;
+}
+
 export async function loader({ params }: LoaderFunctionArgs) {
   const p = await partnerFor(params.token);
   if (!p) throw new Response("This link is not valid any more.", { status: 404 });
-  const [orders, progress] = await Promise.all([ordersFor(p.name), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {})]);
-  const list = orders.map((o: { id: number; productTitle: string; productImageUrl: string | null; fabricName: string | null; departureDate: Date | null; eta: Date | null; lines: Array<{ variantTitle: string; qtyOrdered: number }> }) => {
+  const [orders, progress, snap, fabricLog, mpp] = await Promise.all([ordersFor(p.name), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {}), pGet<PartnerSnapshot>(PARTNER_SNAPSHOT_KEY, {}), pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {}), metersByTitle()]);
+  const restockList = orders.map((o: { id: number; productTitle: string; productImageUrl: string | null; fabricName: string | null; departureDate: Date | null; eta: Date | null; lines: Array<{ variantTitle: string; qtyOrdered: number }> }) => {
     const sizes = o.lines.filter((l) => l.qtyOrdered > 0).map((l) => ({ size: l.variantTitle, qty: l.qtyOrdered }));
     return {
       key: `r:${o.id}`, title: o.productTitle, image: o.productImageUrl, fabric: o.fabricName ?? "",
       due: (o.departureDate ?? o.eta)?.toISOString().slice(0, 10) ?? "",
       sizes, total: sizes.reduce((a, s) => a + s.qty, 0),
       stage: (progress?.[`r:${o.id}`]?.stage ?? "waiting") as PartnerStage,
+      collection: "",
     };
   });
-  // Fabric these orders need (by fabric name) — pieces per fabric.
-  const fabric = new Map<string, number>();
-  for (const o of list) if (o.fabric) fabric.set(o.fabric, (fabric.get(o.fabric) ?? 0) + o.total);
-  return { name: p.name, orders: list, fabric: [...fabric.entries()].map(([name, pcs]) => ({ name, pcs })) };
+  // Collection-sheet orders of collections given to them (saved by FO).
+  const snapOrders = (snap?.[partnerKey(p.name)]?.orders ?? []).map((o: PartnerSnapOrder) => ({ ...o, fabric: "", stage: (progress?.[o.key]?.stage ?? "waiting") as PartnerStage }));
+  const list = [...restockList, ...snapOrders].map((o) => {
+    const m = mpp.get(o.title.trim().toLowerCase());
+    return { ...o, fabric: o.fabric || m?.fabric || "", meters: m ? Math.round(o.total * m.mpp * 10) / 10 : null };
+  });
+  // Per fabric: given (our entries), used (orders past cutting), still to cut.
+  const PAST_CUT = new Set<PartnerStage>(PARTNER_STAGES.slice(PARTNER_STAGES.indexOf("stitching")));
+  const fab = new Map<string, { name: string; pcs: number; given: number; used: number; toCut: number; unknown: number }>();
+  const row = (name: string) => { const k = name.trim().toLowerCase(); let r = fab.get(k); if (!r) { r = { name: name.trim(), pcs: 0, given: 0, used: 0, toCut: 0, unknown: 0 }; fab.set(k, r); } return r; };
+  for (const o of list) {
+    if (!o.fabric) continue;
+    const r = row(o.fabric);
+    if (o.stage === "ready") continue;
+    r.pcs += o.total;
+    if (o.meters == null) { r.unknown += o.total; continue; }
+    if (PAST_CUT.has(o.stage)) r.used += o.meters; else r.toCut += o.meters;
+  }
+  for (const e of fabricLog?.[partnerKey(p.name)] ?? []) row(e.fabric).given += e.meters;
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+  const fabric = [...fab.values()].map((f) => ({ ...f, given: r1(f.given), used: r1(f.used), toCut: r1(f.toCut), left: r1(f.given - f.used) }));
+  return { name: p.name, orders: list, fabric };
 }
 
 export async function action({ request, params }: ActionFunctionArgs) {
@@ -52,15 +87,20 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const form = await request.formData();
   const key = String(form.get("key") ?? "");
   const stage = String(form.get("stage") ?? "") as PartnerStage;
-  if (!PARTNER_STAGES.includes(stage) || !/^r:\d+$/.test(key)) return Response.json({ ok: false, error: "Bad request" }, { status: 400 });
-  const mine = await ordersFor(p.name);
-  if (!mine.some((o: { id: number }) => `r:${o.id}` === key)) return Response.json({ ok: false, error: "Not your order" }, { status: 403 });
+  if (!PARTNER_STAGES.includes(stage) || !/^(r:\d+|c:\d+:[\w-]+)$/.test(key)) return Response.json({ ok: false, error: "Bad request" }, { status: 400 });
+  if (key.startsWith("r:")) {
+    const mine = await ordersFor(p.name);
+    if (!mine.some((o: { id: number }) => `r:${o.id}` === key)) return Response.json({ ok: false, error: "Not your order" }, { status: 403 });
+  } else {
+    const snap = await pGet<PartnerSnapshot>(PARTNER_SNAPSHOT_KEY, {});
+    if (!(snap?.[partnerKey(p.name)]?.orders ?? []).some((o) => o.key === key)) return Response.json({ ok: false, error: "Not your order" }, { status: 403 });
+  }
   const progress = await pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {});
   await pSet(PARTNER_PROGRESS_KEY, { ...(progress ?? {}), [key]: { stage, at: new Date().toISOString(), by: p.name } });
   return Response.json({ ok: true });
 }
 
-function OrderCard({ o }: { o: { key: string; title: string; image: string | null; fabric: string; due: string; sizes: Array<{ size: string; qty: number }>; total: number; stage: PartnerStage } }) {
+function OrderCard({ o }: { o: { key: string; title: string; image: string | null; fabric: string; meters: number | null; collection: string; due: string; sizes: Array<{ size: string; qty: number }>; total: number; stage: PartnerStage } }) {
   const f = useFetcher<{ ok: boolean; error?: string }>();
   const stage = (f.formData?.get("stage") as PartnerStage | null) ?? o.stage;
   const idx = PARTNER_STAGES.indexOf(stage);
@@ -70,7 +110,7 @@ function OrderCard({ o }: { o: { key: string; title: string; image: string | nul
       {o.image ? <img src={o.image} alt="" style={{ width: 90, height: 120, objectFit: "cover", borderRadius: 10 }} /> : null}
       <div style={{ flex: 1, minWidth: 220 }}>
         <div style={{ fontSize: 18, fontWeight: 800 }}>{o.title}</div>
-        <div style={{ fontSize: 13, color: "#6b7280", margin: "2px 0 8px" }}>{o.fabric ? `Fabric: ${o.fabric} · ` : ""}{o.due ? `Send by ${new Date(o.due + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" })}` : "No date yet"}</div>
+        <div style={{ fontSize: 13, color: "#6b7280", margin: "2px 0 8px" }}>{o.collection ? `${o.collection} · ` : ""}{o.fabric ? `Fabric: ${o.fabric}${o.meters != null ? ` (~${o.meters} m)` : ""} · ` : ""}{o.due ? `Send by ${new Date(o.due + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" })}` : "No date yet"}</div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
           {o.sizes.map((s) => <span key={s.size} style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: "4px 8px", fontSize: 14 }}><strong>{s.size}</strong> {s.qty}</span>)}
           <span style={{ background: "#0f766e", color: "#fff", borderRadius: 8, padding: "4px 10px", fontSize: 14, fontWeight: 800 }}>Total {o.total}</span>
@@ -98,9 +138,27 @@ export default function PartnerPage() {
       <div style={{ fontSize: 24, fontWeight: 900, color: "#0f172a" }}>{d.name}</div>
       <div style={{ fontSize: 14, color: "#475569", marginBottom: 12 }}>Orders from Aisling / Karma East · {pcs.toLocaleString()} pieces to make</div>
       {d.fabric.length > 0 && (
-        <div style={{ background: "#fff", borderRadius: 12, padding: 12, marginBottom: 12 }}>
-          <div style={{ fontSize: 13, fontWeight: 800, color: "#0f766e", marginBottom: 6 }}>🧵 Fabric for these orders</div>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{d.fabric.map((f: { name: string; pcs: number }) => <span key={f.name} style={{ background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 8, padding: "4px 10px", fontSize: 13 }}>{f.name} · {f.pcs} pcs</span>)}</div>
+        <div style={{ background: "#fff", borderRadius: 12, padding: 12, marginBottom: 12, overflowX: "auto" }}>
+          <div style={{ fontSize: 13, fontWeight: 800, color: "#0f766e", marginBottom: 6 }}>🧵 Fabric (meters)</div>
+          <table style={{ borderCollapse: "collapse", fontSize: 13.5, width: "100%" }}>
+            <thead><tr style={{ color: "#64748b", textAlign: "right" }}><th style={{ textAlign: "left", padding: "4px 6px" }}>Fabric</th><th style={{ padding: "4px 6px" }}>Pieces</th><th style={{ padding: "4px 6px" }}>Given</th><th style={{ padding: "4px 6px" }}>Used</th><th style={{ padding: "4px 6px" }}>Left</th><th style={{ padding: "4px 6px" }}>Still to cut</th><th style={{ padding: "4px 6px" }}></th></tr></thead>
+            <tbody>
+              {d.fabric.map((f: { name: string; pcs: number; given: number; used: number; left: number; toCut: number; unknown: number }) => {
+                const short = Math.round((f.toCut - f.left) * 10) / 10;
+                return (
+                  <tr key={f.name} style={{ borderTop: "1px solid #f1f5f9", textAlign: "right" }}>
+                    <td style={{ textAlign: "left", padding: "5px 6px", fontWeight: 700 }}>{f.name}</td>
+                    <td style={{ padding: "5px 6px" }}>{f.pcs}</td>
+                    <td style={{ padding: "5px 6px" }}>{f.given}</td>
+                    <td style={{ padding: "5px 6px" }}>{f.used}</td>
+                    <td style={{ padding: "5px 6px", fontWeight: 800 }}>{f.left}</td>
+                    <td style={{ padding: "5px 6px" }}>{f.toCut}{f.unknown ? ` + ${f.unknown} pcs` : ""}</td>
+                    <td style={{ padding: "5px 6px", textAlign: "left" }}>{f.toCut > 0 ? (short > 0 ? <span style={{ color: "#b91c1c", fontWeight: 800 }}>Short ~{short} m</span> : <span style={{ color: "#166534", fontWeight: 700 }}>Enough ✓</span>) : null}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
       <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>

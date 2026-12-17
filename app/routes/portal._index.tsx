@@ -30,7 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, pGet, pSet, type PartnerProgress } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric } from "../partner.server";
 import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_PINS_KEY, ATT_SHIFTS_KEY, attMakePins, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
@@ -202,6 +202,9 @@ type FactoryOpsOrder = {
   key: string;
   source: "restock" | "collection";
   collectionId: number | null;
+  // Restock orders: the collection their product belongs to (for "give a whole
+  // collection to an outside factory"). Collection rows use collectionId.
+  partnerColId?: number | null;
   collectionName: string | null;
   productId: string;
   // Cutting can't be given while this is set (Koku 17 Dec 2026): the cost
@@ -600,7 +603,7 @@ type FactoryOpsData = {
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
-  partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress };
+  partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress; collections?: PartnerCollections; fabric?: PartnerFabric };
   attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out"; pin?: boolean }>; shifts: Record<string, { start: string; end: string }>; pins: Record<string, string> };
 };
 
@@ -701,9 +704,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
   // Outside factories (Holy Fashion…): links + the stage each of their orders is at.
-  const partnersPromise = Promise.all([pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {})])
-    .then(([links, progress]) => ({ links: Object.entries(links && typeof links === "object" ? links : {}).map(([token, l]) => ({ token, name: l.name })), progress: progress && typeof progress === "object" ? progress : {} }))
-    .catch(() => ({ links: [] as Array<{ token: string; name: string }>, progress: {} as PartnerProgress }));
+  const partnersPromise = Promise.all([pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {}), pGet<PartnerCollections>(PARTNER_COLLECTIONS_KEY, {}), pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {})])
+    .then(([links, progress, cols, fabric]) => ({ links: Object.entries(links && typeof links === "object" ? links : {}).map(([token, l]) => ({ token, name: l.name })), progress: progress && typeof progress === "object" ? progress : {}, collections: cols && typeof cols === "object" ? cols : {}, fabric: fabric && typeof fabric === "object" ? fabric : {} }))
+    .catch(() => ({ links: [] as Array<{ token: string; name: string }>, progress: {} as PartnerProgress, collections: {} as PartnerCollections, fabric: {} as PartnerFabric }));
   // Face attendance (iPad at the gate): link, PIN, who's registered, today's punches.
   const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches(), attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {}), attGet<Record<string, string>>(ATT_PINS_KEY, {})])
     .then(([k, faces, today, shifts, pins]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind, pin: p.by === "PIN" })), shifts: shifts && typeof shifts === "object" ? shifts : {}, pins: pins && typeof pins === "object" ? pins : {} }))
@@ -885,6 +888,36 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     const lookup = await factoryCostLookup();
     for (const o of orders) if (o.supplierStatus === "on_order" || o.supplierStatus === "on_cutting" || o.source === "collection") o.costBlocker = factoryCostBlockerFor(o.productTitle, lookup);
   } catch (e) { console.warn("[factory cost check] skipped:", e); }
+  // Whole collections given to an outside factory (Koku 17 Dec 2026): tag each
+  // restock order with its collection, show the collection's sheet rows as the
+  // partner's (greyed + locked here), and save those rows for the partner page.
+  try {
+    const colByPid = new Map<string, number>();
+    const colByTitle = new Map<string, number>();
+    for (const c of collections) for (const row of normalizeCollectionRows(c.rows)) {
+      const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/[^0-9]/g, "");
+      if (pid && !colByPid.has(pid)) colByPid.set(pid, c.id);
+      const t = (row.name ?? "").trim().toLowerCase();
+      if (t && !colByTitle.has(t)) { colByTitle.set(t, c.id); colByTitle.set(foLooseTitle(t), c.id); }
+    }
+    for (const o of orders) {
+      if (o.source !== "restock") continue;
+      const pid = String(o.productId ?? "").replace(/[^0-9]/g, "");
+      const t = o.productTitle.trim().toLowerCase();
+      o.partnerColId = (pid && colByPid.get(pid)) || colByTitle.get(t) || colByTitle.get(foLooseTitle(t)) || null;
+    }
+    const given = (await pGet<PartnerCollections>(PARTNER_COLLECTIONS_KEY, {})) ?? {};
+    const snap: PartnerSnapshot = {};
+    for (const g of Object.values(given)) snap[partnerKey(g.partner)] = { at: new Date().toISOString(), orders: [] };
+    for (const o of orders) {
+      if (o.source !== "collection" || o.collectionId == null || o.total <= 0) continue;
+      const g = given[String(o.collectionId)];
+      if (!g) continue;
+      o.supplier = g.partner;
+      snap[partnerKey(g.partner)].orders.push({ key: o.key, title: o.productTitle, image: o.productImageUrl, sizes: Object.entries(o.bySize).filter(([, n]) => n > 0).map(([size, qty]) => ({ size, qty })), total: o.total, due: (o.departureDate ?? o.eta ?? "").slice(0, 10), collection: o.collectionName ?? "" });
+    }
+    pSet(PARTNER_SNAPSHOT_KEY, snap).catch(() => {});
+  } catch (e) { console.warn("[partner collections] skipped:", e); }
   // Orders with no quantities at all are empty rows — leave them out.
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
@@ -6029,6 +6062,66 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     for (const [t, l] of Object.entries(links ?? {})) if (l.name.toLowerCase() !== name.toLowerCase()) next[t] = l; // one link per partner
     next[randomBytes(18).toString("base64url")] = { name, createdAt: new Date().toISOString() };
     await pSet(PARTNER_LINKS_KEY, next);
+    return Response.json({ ok: true });
+  }
+
+  if (intent === "partner_collection_give") {
+    // Give a whole collection (print) to an outside factory, or take it back
+    // (Koku 17 Dec 2026). Super admin only. Its sheet rows show as theirs; its
+    // restock orders move to them — except JJ orders, orders already given for
+    // cutting, and orders past On Cutting. Running it again moves new orders too.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const cid = Number(form.get("collectionId"));
+    const partner = String(form.get("partner") ?? "").trim();
+    const links = await pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {});
+    const names = Object.values(links ?? {}).map((l) => l.name);
+    if (!cid || (partner && !names.includes(partner))) return Response.json({ ok: false, error: "Pick a collection and a factory" }, { status: 400 });
+    const cols = { ...((await pGet<PartnerCollections>(PARTNER_COLLECTIONS_KEY, {})) ?? {}) };
+    const prev = cols[String(cid)]?.partner ?? "";
+    if (partner) cols[String(cid)] = { partner, at: new Date().toISOString(), by: currentUser?.name ?? "" };
+    else delete cols[String(cid)];
+    await pSet(PARTNER_COLLECTIONS_KEY, cols);
+    const data = await buildFactoryOpsData();
+    const cut = await loadFactoryCutting("cutting");
+    const from = partner ? null : prev; // taking back: only orders that are with that factory
+    let moved = 0;
+    for (const o of data.orders) {
+      if (o.source !== "restock" || o.partnerColId !== cid) continue;
+      const sup = (o.supplier ?? "").trim();
+      if (sup.toUpperCase() === "JJ") continue;
+      if (!["on_order", "on_cutting"].includes(o.supplierStatus)) continue;
+      if (Object.values(cut[o.key] ?? {}).some((l) => l.length)) continue;
+      const target = partner || "Karma East";
+      if (sup === target) continue;
+      if (from && sup.toLowerCase() !== from.toLowerCase()) continue;
+      if (!from && names.some((n) => n.toLowerCase() === sup.toLowerCase())) continue; // already with another partner
+      await prisma.supplierOrder.update({ where: { id: o.id }, data: { supplier: target } });
+      await prisma.activityLog.create({ data: { userName: currentUser?.name ?? "Portal", action: "Updated", entity: "Restock Order", entityId: String(o.id), entityName: o.productTitle, field: "Made by", fromValue: sup, toValue: target } }).catch(() => {});
+      moved++;
+    }
+    return Response.json({ ok: true, moved });
+  }
+
+  if (intent === "partner_fabric_add" || intent === "partner_fabric_remove") {
+    // Fabric handed to an outside factory (meters). Super admin only.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const partner = String(form.get("partner") ?? "").trim();
+    if (!partner) return Response.json({ ok: false, error: "Pick a factory" }, { status: 400 });
+    const all = { ...((await pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {})) ?? {}) };
+    const k = partnerKey(partner);
+    const list = Array.isArray(all[k]) ? [...all[k]] : [];
+    if (intent === "partner_fabric_remove") {
+      const id = String(form.get("id") ?? "");
+      all[k] = list.filter((e) => e.id !== id);
+    } else {
+      const fabric = String(form.get("fabric") ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
+      const meters = Number(form.get("meters"));
+      if (!fabric || !(meters > 0)) return Response.json({ ok: false, error: "Write the fabric and meters" }, { status: 400 });
+      const { randomBytes } = await import("node:crypto");
+      list.push({ id: randomBytes(6).toString("hex"), at: new Date().toISOString(), fabric, meters: Math.round(meters * 10) / 10, by: currentUser?.name ?? "", note: String(form.get("note") ?? "").trim().slice(0, 120) || undefined });
+      all[k] = list;
+    }
+    await pSet(PARTNER_FABRIC_KEY, all);
     return Response.json({ ok: true });
   }
 
@@ -44558,7 +44651,105 @@ function FactoryPartnerPanel({ partners, orders }: { partners: NonNullable<Facto
         <button type="button" style={btn} disabled={fetcher.state !== "idle"} onClick={() => { if (!partners.links.some((l) => l.name.toLowerCase() === name.trim().toLowerCase()) || window.confirm(`Make a new link for ${name}? The old one stops working.`)) submitPortalCell(fetcher, { intent: "partner_link_make", name }); }}>{partners.links.some((l) => l.name.toLowerCase() === name.trim().toLowerCase()) ? "New link" : "Make link"}</button>
         {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
       </div>
-      <p style={{ ...fo.sectionNote, margin: "6px 0 0" }}>Give an order to them by setting its <strong>Supplier</strong> to their exact name on Existing Products Restock. Here it shows greyed and locked with their stage; they move it on their link.</p>
+      <p style={{ ...fo.sectionNote, margin: "6px 0 0" }}>Give one order with <strong>Made by</strong> on Cutting, or a whole collection below. Their orders show greyed and locked here with their stage; they move them on their link.</p>
+      {partners.links.length ? <FactoryPartnerCollections partners={partners} orders={orders} /> : null}
+      {partners.links.length ? <FactoryPartnerFabric partners={partners} orders={orders} /> : null}
+    </div>
+  );
+}
+
+// Give a whole collection (print) to an outside factory — Koku 17 Dec 2026.
+function FactoryPartnerCollections({ partners, orders }: { partners: NonNullable<FactoryOpsData["partners"]>; orders: FactoryOpsOrder[] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; moved?: number }>();
+  const names = partners.links.map((l) => l.name);
+  const [partner, setPartner] = useState(names[0] ?? "");
+  const [cid, setCid] = useState("");
+  const given = partners.collections ?? {};
+  const cols = new Map<number, { name: string; pcs: number; rows: number; waiting: number }>();
+  for (const o of orders) {
+    const id = o.source === "collection" ? o.collectionId : o.partnerColId ?? null;
+    if (id == null) continue;
+    const c = cols.get(id) ?? { name: o.collectionName ?? "", pcs: 0, rows: 0, waiting: 0 };
+    if (!c.name && o.collectionName) c.name = o.collectionName;
+    c.pcs += o.total; c.rows++;
+    // A restock order of a given collection that is still with our factory.
+    const g = given[String(id)];
+    if (g && o.source === "restock" && String(o.supplier ?? "").trim().toLowerCase() !== g.partner.toLowerCase() && String(o.supplier ?? "").trim().toUpperCase() !== "JJ" && ["on_order", "on_cutting"].includes(o.supplierStatus)) c.waiting++;
+    cols.set(id, c);
+  }
+  const nameOf = (id: number) => cols.get(id)?.name || `Collection ${id}`;
+  const list = [...cols.entries()].filter(([id]) => !given[String(id)]).sort((a, b) => a[1].name.localeCompare(b[1].name));
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" };
+  const busy = fetcher.state !== "idle";
+  return (
+    <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed #cbd5e1" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 13, fontWeight: 800, color: "#334155" }}>🎨 Give a whole collection</span>
+        <select value={cid} onChange={(e) => setCid(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 6px", fontSize: 13, maxWidth: 260 }}>
+          <option value="">Pick a collection…</option>
+          {list.map(([id, c]) => <option key={id} value={id}>{c.name || `Collection ${id}`} · {c.pcs} pcs</option>)}
+        </select>
+        {names.length > 1 ? <select value={partner} onChange={(e) => setPartner(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 6px", fontSize: 13 }}>{names.map((n) => <option key={n}>{n}</option>)}</select> : <span style={{ fontSize: 13 }}>to <strong>{partner}</strong></span>}
+        <button type="button" style={btn} disabled={!cid || !partner || busy} onClick={() => { if (window.confirm(`Give all of ${nameOf(Number(cid))} to ${partner}? Its orders go to them (not ones already given for cutting).`)) { submitPortalCell(fetcher, { intent: "partner_collection_give", collectionId: cid, partner }); setCid(""); } }}>Give</button>
+        {busy ? <span style={{ fontSize: 12, color: "#64748b" }}>Moving orders…</span> : fetcher.data?.ok ? <span style={{ fontSize: 12, color: "#166534" }}>✓ Done{typeof fetcher.data.moved === "number" ? ` · ${fetcher.data.moved} restock orders moved` : ""}</span> : null}
+        {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
+      </div>
+      {Object.keys(given).length ? (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+          {Object.entries(given).map(([id, g]) => {
+            const c = cols.get(Number(id));
+            return (
+              <span key={id} style={{ display: "inline-flex", alignItems: "center", gap: 6, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 8, padding: "3px 8px", fontSize: 12.5 }}>
+                <strong>{nameOf(Number(id))}</strong> → 🤝 {g.partner}{c ? ` · ${c.pcs} pcs` : ""}
+                {c && c.waiting > 0 ? <button type="button" style={btn} disabled={busy} title="New orders of this collection still with our factory" onClick={() => submitPortalCell(fetcher, { intent: "partner_collection_give", collectionId: id, partner: g.partner })}>Move {c.waiting} new</button> : null}
+                <button type="button" style={{ ...btn, borderColor: "#cbd5e1", color: "#475569" }} disabled={busy} onClick={() => { if (window.confirm(`Take ${nameOf(Number(id))} back to our factory? Orders ${g.partner} hasn't started cutting come back.`)) submitPortalCell(fetcher, { intent: "partner_collection_give", collectionId: id, partner: "" }); }}>Take back</button>
+              </span>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// Fabric handed to an outside factory, in meters — Koku 17 Dec 2026.
+function FactoryPartnerFabric({ partners, orders }: { partners: NonNullable<FactoryOpsData["partners"]>; orders: FactoryOpsOrder[] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const names = partners.links.map((l) => l.name);
+  const [partner, setPartner] = useState(names[0] ?? "");
+  const [fabric, setFabric] = useState("");
+  const [meters, setMeters] = useState("");
+  const [open, setOpen] = useState(false);
+  const entries = (partners.fabric ?? {})[partner.trim().toLowerCase().replace(/\s+/g, " ")] ?? [];
+  const totals = new Map<string, number>();
+  for (const e of entries) totals.set(e.fabric, (totals.get(e.fabric) ?? 0) + e.meters);
+  const fabricNames = [...new Set(orders.map((o) => String(o.fabricName ?? "").trim()).filter(Boolean))].sort();
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" };
+  return (
+    <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed #cbd5e1" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 13, fontWeight: 800, color: "#334155" }}>🧵 Fabric given</span>
+        {names.length > 1 ? <select value={partner} onChange={(e) => setPartner(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 6px", fontSize: 13 }}>{names.map((n) => <option key={n}>{n}</option>)}</select> : <span style={{ fontSize: 13 }}>to <strong>{partner}</strong></span>}
+        <input list="partner-fabric-names" placeholder="Fabric / print" value={fabric} onChange={(e) => setFabric(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 170 }} />
+        <datalist id="partner-fabric-names">{[...new Set([...fabricNames, ...totals.keys()])].map((n) => <option key={n} value={n} />)}</datalist>
+        <input type="number" min={0} step="0.1" placeholder="Meters" value={meters} onChange={(e) => setMeters(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 8px", fontSize: 13, width: 90 }} />
+        <button type="button" style={btn} disabled={!fabric.trim() || !(Number(meters) > 0) || fetcher.state !== "idle"} onClick={() => { submitPortalCell(fetcher, { intent: "partner_fabric_add", partner, fabric, meters }); setMeters(""); }}>+ Add</button>
+        {[...totals.entries()].map(([f, m]) => <span key={f} style={{ background: "#fff", border: "1px solid #e5e7eb", borderRadius: 8, padding: "3px 8px", fontSize: 12.5 }}>{f} · <strong>{Math.round(m * 10) / 10} m</strong></span>)}
+        {entries.length ? <button type="button" style={{ ...btn, borderColor: "#cbd5e1", color: "#475569" }} onClick={() => setOpen((v) => !v)}>{open ? "Hide" : "History"} ({entries.length})</button> : null}
+        {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
+      </div>
+      {open ? (
+        <div style={{ marginTop: 6, fontSize: 12.5, display: "flex", flexDirection: "column", gap: 3 }}>
+          {[...entries].reverse().map((e) => (
+            <div key={e.id} style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <span style={{ color: "#64748b", width: 90 }}>{new Date(e.at).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}</span>
+              <span style={{ minWidth: 160 }}>{e.fabric}</span><strong>{e.meters} m</strong><span style={{ color: "#94a3b8" }}>{e.by ?? ""}</span>
+              <button type="button" style={{ border: "none", background: "none", color: "#b91c1c", cursor: "pointer", fontSize: 12 }} onClick={() => { if (window.confirm("Remove this entry?")) submitPortalCell(fetcher, { intent: "partner_fabric_remove", partner, id: e.id }); }}>✕</button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <p style={{ ...fo.sectionNote, margin: "4px 0 0" }}>Their page shows each fabric: given, used (orders past cutting), still to cut, and what's left or short.</p>
     </div>
   );
 }
