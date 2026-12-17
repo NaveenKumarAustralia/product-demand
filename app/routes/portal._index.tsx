@@ -13944,6 +13944,16 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
   destinationOptions: RestockOption[];
 }) {
   const [open, setOpen] = useState(false);
+  // The list is drawn on document.body under the button: the filter bar sits
+  // below the table's sticky header, so a list inside it was hidden under the
+  // table (user, 2026-12-17).
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<{ top: number; right: number } | null>(null);
+  const toggle = () => {
+    const rect = buttonRef.current?.getBoundingClientRect();
+    if (rect) setAnchor({ top: rect.bottom + 6, right: window.innerWidth - rect.right });
+    setOpen((v) => !v);
+  };
   const stampOf = (row: WsRestockRow) =>
     destinationStampStyle(row.destination, destinationOptions, row.departureDate)?.label ?? labelForOption(destinationOptions, row.destination);
   const counts = new Map<string, number>();
@@ -13979,14 +13989,16 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
   return (
     <div style={{ position: "relative" }}>
       <button
+        ref={buttonRef}
         type="button"
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
         title="Download a shipment's products as an alphabetical list to print"
         style={{ border: "1px solid #d1d5db", borderRadius: 8, padding: "7px 12px", background: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer", whiteSpace: "nowrap" }}
       >WS ALPHABETICAL LIST ▾</button>
-      {open && <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 199 }} />}
-      {open && (
-        <div style={{ position: "absolute", right: 0, top: "calc(100% + 6px)", zIndex: 200, background: "#fff", border: "1px solid #e5e7eb", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12)", padding: 8, minWidth: 260 }}>
+      {open && anchor && typeof document !== "undefined" && createPortal(
+        <>
+        <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 9999 }} />
+        <div style={{ position: "fixed", right: anchor.right, top: anchor.top, zIndex: 10000, background: "#fff", border: "1px solid #e5e7eb", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12)", padding: 8, minWidth: 260, maxHeight: `calc(100vh - ${anchor.top + 16}px)`, overflowY: "auto" }}>
           <div style={{ fontSize: 12, color: "#6b7280", padding: "4px 8px 8px" }}>Pick a destination to download</div>
           {destinations.length === 0 && <div style={{ padding: "6px 8px", fontSize: 13, color: "#6b7280" }}>No products have a destination yet.</div>}
           {destinations.map((destination) => (
@@ -14003,6 +14015,8 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
             </button>
           ))}
         </div>
+        </>,
+        document.body,
       )}
     </div>
   );
