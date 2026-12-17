@@ -30,6 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
+import { ATT_FACES_KEY, ATT_KIOSK_KEY, attGet, attKiosk, attSet, attTodayPunches, type AttFaces } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
 
@@ -598,6 +599,7 @@ type FactoryOpsData = {
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
+  attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }> };
 };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
@@ -696,6 +698,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     return out;
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
+  // Face attendance (iPad at the gate): link, PIN, who's registered, today's punches.
+  const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches()])
+    .then(([k, faces, today]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind })) }))
+    .catch(() => ({ token: "", pin: "", registered: [] as number[], today: [] as Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }> }));
   const notesPromise = loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const qtyChangesPromise = loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
@@ -874,7 +880,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     for (const o of orders) if (o.supplierStatus === "on_order" || o.supplierStatus === "on_cutting" || o.source === "collection") o.costBlocker = factoryCostBlockerFor(o.productTitle, lookup);
   } catch (e) { console.warn("[factory cost check] skipped:", e); }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
+  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise };
 }
 
 // "Remi Pant Evening Blue - Tall" → "Remi Pant Evening Blue"; "" when the name
@@ -5985,6 +5991,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const plan = await buildFactoryPlan();
     return jsonResponse({ ok: true, builtAt: plan.builtAt, forDate: plan.forDate });
+  }
+
+  if (intent === "attendance_kiosk_make") {
+    // New iPad link + 4-digit PIN for registering faces. Super admin only.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const { randomBytes } = await import("node:crypto");
+    const token = randomBytes(18).toString("base64url");
+    const pin = String(1000 + Math.floor(Math.random() * 9000));
+    await attSet(ATT_KIOSK_KEY, { token, pin, createdAt: new Date().toISOString() });
+    return Response.json({ ok: true });
   }
 
   if (intent === "factory_link_make") {
@@ -44363,7 +44379,52 @@ function FactoryAddStaffPopup({ defaultType, onClose, onAdded }: { defaultType: 
   );
 }
 
-function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs, tasks, links }: { search?: string; result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string> }) {
+// FO → Staff: the iPad attendance link (face recognition at the gate) and
+// who's in today. Koku, 17 Dec 2026.
+function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsData["attendance"]>; staff: FactoryStaffMember[] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const url = att.token && typeof window !== "undefined" ? `${window.location.origin}/attendance/${att.token}` : "";
+  const byPerson = new Map<number, { name: string; first: string; last: string; kind: "in" | "out" }>();
+  for (const p of att.today) { const c = byPerson.get(p.staffId); byPerson.set(p.staffId, { name: p.name, first: c?.first ?? p.at, last: p.at, kind: p.kind }); }
+  const inNow = [...byPerson.values()].filter((p) => p.kind === "in").length;
+  const t = (iso: string) => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" });
+  const active = staff.filter((m) => (m.status || "Active") === "Active");
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "5px 11px", fontSize: 13, fontWeight: 700, cursor: "pointer" };
+  return (
+    <div style={{ border: "1px solid #e5e7eb", borderRadius: 10, padding: "8px 12px", background: "#f8fafc", marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" onClick={() => setOpen((v) => !v)} style={{ border: "none", background: "transparent", fontSize: 14, fontWeight: 800, color: "#0f766e", cursor: "pointer" }}>{open ? "▾" : "▸"} 📷 Attendance (iPad) · today {inNow} in, {byPerson.size} came · {att.registered.length}/{active.length} faces registered</button>
+        {url ? (
+          <>
+            <button type="button" style={btn} onClick={() => { navigator.clipboard?.writeText(url).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }).catch(() => {}); }}>{copied ? "Copied ✓" : "Copy iPad link"}</button>
+            <a style={{ ...btn, textDecoration: "none" }} href={url} target="_blank" rel="noreferrer">Open</a>
+            <span style={{ fontSize: 13, color: "#374151" }}>Register PIN: <strong style={{ fontFamily: "monospace", fontSize: 15 }}>{att.pin}</strong></span>
+            <button type="button" style={{ ...btn, borderColor: "#cbd5e1", color: "#6b7280" }} disabled={fetcher.state !== "idle"} onClick={() => { if (window.confirm("Make a new iPad link and PIN? The old link stops working (registered faces stay).")) submitPortalCell(fetcher, { intent: "attendance_kiosk_make" }); }}>New link</button>
+          </>
+        ) : (
+          <button type="button" style={btn} disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "attendance_kiosk_make" })}>{fetcher.state !== "idle" ? "Making…" : "Make iPad link"}</button>
+        )}
+        {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
+      </div>
+      {open && (
+        <div style={{ marginTop: 8 }}>
+          <p style={fo.sectionNote}>Open the iPad link on the iPad at the gate and leave it open. Staff press <strong>IN / OUT</strong> and look at the camera: ✓ + &ldquo;ting&rdquo; = logged. To register faces: ⚙ on the iPad → PIN → tap a name → the person looks at the camera. Only face numbers are stored, never photos.</p>
+          {byPerson.size === 0 ? <div style={{ fontSize: 13, color: "#6b7280" }}>Nobody has signed in today yet.</div> : (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {[...byPerson.values()].sort((a, b) => a.first.localeCompare(b.first)).map((p) => (
+                <span key={p.name} style={{ fontSize: 13, border: "1px solid #e5e7eb", borderRadius: 999, padding: "3px 10px", background: p.kind === "in" ? "#ecfdf5" : "#fff", color: p.kind === "in" ? "#065f46" : "#6b7280" }}>{p.kind === "in" ? "🟢" : "⚪"} {p.name} · {t(p.first)}{p.kind === "out" ? `–${t(p.last)}` : ""}</span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs, tasks, links, attendance }: { search?: string; result: FactoryStaffResult; stages: Record<FactoryStage, FactoryCutMap>; mistakes: FactoryMistake[]; orders: FactoryOpsOrder[]; logs: FactoryWorkLog[]; tasks: string[]; links: Record<string, string>; attendance?: FactoryOpsData["attendance"] }) {
   const [editTasks, setEditTasks] = useState(false);
   const [adding, setAdding] = useState(false);
   const [justAdded, setJustAdded] = useState<string | null>(null);
@@ -44398,6 +44459,7 @@ function FactoryStaffPage({ search = "", result, stages, mistakes, orders, logs,
         </label>
       </div>
       {editTasks ? <FactoryTaskListEditor tasks={tasks} onClose={() => setEditTasks(false)} /> : null}
+      {attendance ? <FactoryAttendancePanel att={attendance} staff={result.staff} /> : null}
       {adding ? <FactoryAddStaffPopup defaultType="Tailor" onClose={() => setAdding(false)} onAdded={(n) => { setAdding(false); setJustAdded(n); }} /> : null}
       {justAdded ? <div style={{ padding: "10px 12px", borderRadius: 8, background: "#ecfdf5", color: "#065f46", fontSize: 14, fontWeight: 700, marginBottom: 10 }}>✓ {justAdded} added — saved in Aisling Equation too.</div> : null}
       <p style={fo.sectionNote}>From Aisling Equation &middot; press <strong>➕ Add Staff</strong> to add a new person (it goes into Aisling automatically); change other details in Aisling. Click a name to see their work report and write their daily work.</p>
@@ -45924,7 +45986,7 @@ function FactoryOperationsPanel({
       ) : tab === "styles" ? (
         <FactoryStyleSpeedPage search={q} stages={data.stages} orders={data.orders} />
       ) : tab === "staff" ? (
-        <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
+        <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} attendance={data.attendance} />
       ) : tab === "ready" ? (
         <div>
           <div style={fo.sectionTitle}>Ready — packing done</div>
