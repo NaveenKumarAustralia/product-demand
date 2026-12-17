@@ -731,6 +731,30 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       });
     });
   }
+  // Koku (17 Dec 2026): FO's Fabric column was blank for restock orders — the
+  // fabric photo lives on the product's Collections row ("Fabric Image").
+  // Match each restock order to its collection row (Shopify product id, else
+  // the product name) and show that photo.
+  {
+    const fabricByPid = new Map<string, string>();
+    const fabricByTitle = new Map<string, string>();
+    for (const c of collections) {
+      for (const row of normalizeCollectionRows(c.rows)) {
+        const fab = parseMultiImageValue(row.fabric ?? "").find((e) => !entryIsVideo(e));
+        const img = fab ? (fab.key ? `/portal/collection-image/${fab.key}` : (fab.thumb || null)) : null;
+        if (!img) continue;
+        const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/[^0-9]/g, "");
+        if (pid && !fabricByPid.has(pid)) fabricByPid.set(pid, img);
+        const t = (row.name ?? "").trim().toLowerCase();
+        if (t && !fabricByTitle.has(t)) fabricByTitle.set(t, img);
+      }
+    }
+    for (const o of orders) {
+      if (o.fabricImageUrl) continue;
+      const pid = String(o.productId ?? "").replace(/[^0-9]/g, "");
+      o.fabricImageUrl = (pid && fabricByPid.get(pid)) || fabricByTitle.get(o.productTitle.trim().toLowerCase()) || null;
+    }
+  }
   // Orders with no quantities at all are empty rows — leave them out.
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
