@@ -9759,7 +9759,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Persist the merged values so the portal row matches what's now in Shopify.
     // Then re-pull Shopify so the row mirrors exactly what Shopify now has
     // (keep the row's pictures if we just pushed them — media is still processing).
-    let after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    let after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId).catch(() => null);
     // After a picture push Shopify re-hosts every image under NEW file names
     // and deletes the old ones, so the row's saved links go dead. Wait (up to
     // ~16s) for Shopify to finish processing, then keep Shopify's new links.
@@ -9770,7 +9770,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         const n = parseMultiImageValue(after?.modelPicture ?? "").length;
         if (after?.modelPicture && n >= want) { freshPics = true; break; }
         await new Promise((r) => setTimeout(r, 2000));
-        after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => after);
+        after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId).catch(() => after);
       }
     }
     const afterPatch: Record<string, string> = { ...(after ?? {}) };
@@ -9804,8 +9804,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       for (let i = 0; i < rows.length; i++) {
         if (!all && i !== idx) continue;
         const row = rows[i];
-        const numId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").replace(/\D/g, "");
-        if (!numId) continue;
+        const numId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
+        if (!numId.replace(/\D/g, "")) continue;
         let fields = cache.get(numId);
         if (fields === undefined) { fields = await pullShopifyProductFields(session.shop, session.accessToken, numId).catch(() => null); cache.set(numId, fields); }
         if (!fields) { failed += 1; continue; }
@@ -9888,7 +9888,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // barcode, description, type, vendor, tags, SEO, HS/country, colour,
     // categories, category metafields, images, status) so the portal row is an
     // exact mirror of Shopify before any edit — unlock never pushes anything.
-    const shopifyValues = await pullShopifyProductFields(session.shop, session.accessToken, linkedId.replace(/\D/g, "")).catch(() => null);
+    const shopifyValues = await pullShopifyProductFields(session.shop, session.accessToken, linkedId).catch(() => null);
     if (!shopifyValues) return jsonResponse({ ok: false, error: "verify_failed" });
     // Preserve the user's in-progress edits: pull from Shopify ONLY for fields the
     // user did NOT edit while locked; leave edited fields as they are in the row.

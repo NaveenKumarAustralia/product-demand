@@ -1,4 +1,5 @@
 import prisma from "./db.server";
+import { parseVirtualProductId, rowVariantNodes } from "./variant-group";
 
 // Shopify → Collections one-way sync. When a product is saved in Shopify
 // (products/update webhook), its linked collection rows pull the latest from
@@ -65,8 +66,14 @@ function buildCategoryBlob(product: any): { categoryId: string; categoryName: st
 // countryOfOrigin, tags, modelPicture (image URLs) and __categoryMetafields.
 // Returns null if the product can't be read / doesn't exist. Shared by the
 // products/update webhook sync AND the "Match Shopify & lock" reconciliation.
+// Pass the row's own product id: a Length row ("…#length=Tall") gets only its
+// own variants' SKU/barcode and its own name ("X - Tall"); the Regular row gets
+// only the Regular variants (Koku 17 Dec 2026 — the Regular row was showing the
+// Tall SKUs too). A bare numeric id behaves as before for products without Length.
 export async function pullShopifyProductFields(shop: string, accessToken: string, productIdNumeric: string): Promise<Record<string, string> | null> {
-  const num = numeric(productIdNumeric);
+  const rowId = String(productIdNumeric ?? "");
+  const group = parseVirtualProductId(rowId).group;
+  const num = numeric(parseVirtualProductId(rowId).realId);
   if (!num) return null;
   const json = await gql(shop, accessToken, `
     query CollectionsSyncPull($id: ID!) {
@@ -83,14 +90,17 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
             reference { __typename ... on Metaobject { id displayName type } }
           }
         }
-        variants(first: 100) { nodes { price compareAtPrice sku barcode inventoryItem { harmonizedSystemCode countryCodeOfOrigin } } }
+        options { name optionValues { name } }
+        variants(first: 100) { nodes { title price compareAtPrice sku barcode selectedOptions { name value } inventoryItem { harmonizedSystemCode countryCodeOfOrigin } } }
       }
     }
   `, { id: `gid://shopify/Product/${num}` }).catch(() => null);
   const product = json?.data?.product;
   if (!product?.id) return null;
 
-  const v0 = product.variants?.nodes?.[0] ?? {};
+  // Only this row's length (all variants for products with no Length option).
+  const rowNodes: any[] = rowVariantNodes(group ? rowId : `gid://shopify/Product/${num}`, product.options, product.variants?.nodes ?? []);
+  const v0 = rowNodes[0] ?? product.variants?.nodes?.[0] ?? {};
   const shopTags = Array.isArray(product.tags) ? product.tags.map((t: unknown) => String(t).trim()).filter(Boolean) : [];
   const pulled: Record<string, string> = {
     description: String(product.descriptionHtml ?? ""),
@@ -111,9 +121,9 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
   // Only set when Shopify actually has a value, so an odd/partial read never
   // blanks a portal cell. SKU + barcode are one line per variant, in Shopify's
   // variant order (same multi-line format the portal's SKU/Barcode cells use).
-  const vNodes: Array<{ price?: string; sku?: string | null; barcode?: string | null }> = product.variants?.nodes ?? [];
+  const vNodes: Array<{ price?: string; sku?: string | null; barcode?: string | null }> = rowNodes;
   const title = String(product.title ?? "").trim();
-  if (title) pulled.name = title;
+  if (title) pulled.name = group ? `${title} - ${group}` : title;
   // Theme template ("" = Default product).
   if (product.templateSuffix !== undefined) pulled.templateSuffix = String(product.templateSuffix ?? "");
   if (v0.price != null && String(v0.price).trim() !== "") pulled.price = String(Number(v0.price));
@@ -196,9 +206,14 @@ export async function syncCollectionRowsForProduct(shop: string, productId: unkn
   const session = await prisma.session.findFirst({ where: { shop, accessToken: { not: "" } }, orderBy: { isOnline: "asc" }, select: { accessToken: true } }).catch(() => null);
   if (!session?.accessToken) return { updated: 0 };
 
-  // 2) Pull the current fields for this product.
-  const pulled = await pullShopifyProductFields(shop, session.accessToken, num);
-  if (!pulled) return { updated: 0 };
+  // 2) Pull the current fields per row id (Regular row and "#length=Tall" row
+  //    get their own variants).
+  const pulledById = new Map<string, Record<string, string> | null>();
+  for (const c of matched) for (const r of (Array.isArray(c.rows) ? (c.rows as Array<Record<string, unknown>>) : [])) {
+    if (numeric(r?.[K_PRODUCT_ID]) !== num) continue;
+    const rid = String(r?.[K_PRODUCT_ID] ?? "").trim();
+    if (!pulledById.has(rid)) pulledById.set(rid, await pullShopifyProductFields(shop, session.accessToken, rid).catch(() => null));
+  }
 
   // 3) Update the linked rows in each matched collection.
   let updated = 0;
@@ -207,6 +222,8 @@ export async function syncCollectionRowsForProduct(shop: string, productId: unkn
     let changed = false;
     const next = rows.map((row) => {
       if (numeric(row?.[K_PRODUCT_ID]) !== num) return row;
+      const pulled = pulledById.get(String(row?.[K_PRODUCT_ID] ?? "").trim());
+      if (!pulled) return row;
       const locked = String(row?.[K_LOCKED] ?? "") === "1";
       // Fields the user has edited in the portal but not yet pushed — never
       // clobber these from Shopify.
