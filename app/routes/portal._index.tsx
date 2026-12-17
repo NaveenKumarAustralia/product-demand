@@ -43868,8 +43868,10 @@ function factoryWorkHours(fromIso: string, toIso: string): number {
 }
 // Style = the start of the product title shared by several prints
 // ("Vivien Dress Peacock" → "Vivien Dress").
-function factoryStyleNamer(titles: string[]): (title: string) => string {
+function factoryStyleNamer(titles: string[], known: string[] = []): (title: string) => string {
   const norm = (t: string) => t.trim().replace(/\s+/g, " ");
+  // Product Information's style names first (longest match wins).
+  const knownSorted = [...known].sort((a, b) => b.length - a.length);
   const suffixes = new Map<string, Set<string>>();
   for (const t of new Set(titles.map(norm))) {
     const w = t.split(" ");
@@ -43879,20 +43881,33 @@ function factoryStyleNamer(titles: string[]): (title: string) => string {
     }
   }
   return (title: string) => {
+    const tl = norm(title).toLowerCase();
+    const hit = knownSorted.find((n) => styleNameMatchesTitle(tl, n.toLowerCase()));
+    if (hit) return hit;
     const w = norm(title).split(" ");
     for (let k = w.length - 1; k >= 1; k--) if ((suffixes.get(w.slice(0, k).join(" ").toLowerCase())?.size ?? 0) >= 2) return w.slice(0, k).join(" ");
     return w.length > 2 ? w.slice(0, w.length - 1).join(" ") : norm(title);
   };
 }
 type FactorySpeedRow = { stage: FactoryStage; style: string; staffId: number; name: string; pcs: number; hours: number; at: string };
-function factorySpeedRows(stages: Record<FactoryStage, FactoryCutMap>, orders: FactoryOpsOrder[]): FactorySpeedRow[] {
+// Product Information style names, loaded once for the FO speed views.
+let factoryStyleNamesCache: string[] | null = null;
+function useFactoryStyleNames(): string[] {
+  const [names, setNames] = useState<string[]>(factoryStyleNamesCache ?? []);
+  useEffect(() => {
+    if (factoryStyleNamesCache) return;
+    fetch("/api/style-names").then((r) => r.json()).then((d: { names?: string[] }) => { factoryStyleNamesCache = d.names ?? []; setNames(factoryStyleNamesCache); }).catch(() => {});
+  }, []);
+  return names;
+}
+function factorySpeedRows(stages: Record<FactoryStage, FactoryCutMap>, orders: FactoryOpsOrder[], known: string[] = []): FactorySpeedRow[] {
   const titles = new Map(orders.map((o) => [o.key, o.productTitle]));
   const all: Array<{ e: FactoryCutEntry; st: FactoryStage; title: string }> = [];
   for (const st of FACTORY_STAGES) for (const [orderKey, bySize] of Object.entries(stages[st] ?? {})) for (const list of Object.values(bySize)) for (const e of list) {
     if (!e.returnedAt || !(e.qty > 0)) continue;
     all.push({ e, st, title: e.productTitle || titles.get(orderKey) || orderKey });
   }
-  const styleOf = factoryStyleNamer([...all.map((x) => x.title), ...orders.map((o) => o.productTitle)]);
+  const styleOf = factoryStyleNamer([...all.map((x) => x.title), ...orders.map((o) => o.productTitle)], known);
   return all.map(({ e, st, title }) => ({ stage: st, style: styleOf(title), staffId: e.staffId, name: e.name, pcs: e.qty, hours: factoryWorkHours(e.at, e.returnedAt!), at: e.returnedAt! }))
     .filter((r) => r.hours > 0);
 }
@@ -43912,10 +43927,14 @@ function factorySpeedAgg(rows: FactorySpeedRow[], key: (r: FactorySpeedRow) => s
 // FO → 📊 Styles: how long each style takes per piece at every stage, from
 // the Give → Done times; click a style for who did it and how fast.
 function FactoryStyleSpeedPage({ search = "", stages, orders }: { search?: string; stages: Record<FactoryStage, FactoryCutMap>; orders: FactoryOpsOrder[] }) {
-  const rows = useMemo(() => factorySpeedRows(stages, orders), [stages, orders]);
+  const known = useFactoryStyleNames();
+  const rows = useMemo(() => factorySpeedRows(stages, orders, known), [stages, orders, known]);
+  const [showAll, setShowAll] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const byStyleStage = factorySpeedAgg(rows, (r) => `${r.style}\u0001${r.stage}`);
-  const styles = Array.from(new Set(rows.map((r) => r.style)))
+  // Every style in Product Information can be listed (Show all); by default
+  // only styles that already have timings.
+  const styles = Array.from(new Set([...rows.map((r) => r.style), ...(showAll ? known : [])]))
     .filter((st) => !search || st.toLowerCase().includes(search))
     .map((st) => ({ st, pcs: rows.filter((r) => r.style === st).reduce((a, r) => a + r.pcs, 0) }))
     .sort((a, b) => b.pcs - a.pcs);
@@ -43923,6 +43942,7 @@ function FactoryStyleSpeedPage({ search = "", stages, orders }: { search?: strin
   return (
     <div>
       <div style={fo.sectionTitle}>📊 Styles — time per piece at each stage</div>
+      <label style={{ fontSize: 13, display: "inline-flex", gap: 6, alignItems: "center", cursor: "pointer", marginBottom: 6 }}><input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.currentTarget.checked)} /> Show every style from Product Information ({known.length})</label>
       <p style={fo.sectionNote}>From the FO times: when pieces were <strong>given</strong> and when they came back <strong>Done</strong>, counting only factory hours (9 am–6 pm India, max 8 h a day). Each cell = average time for ONE piece. Click a style to see each person&rsquo;s speed.</p>
       {styles.length === 0 ? <div style={fo.empty}>{search ? `No style matches “${search}”.` : "No finished batches yet. Times appear once pieces are given and marked Done."}</div> : (
         <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 300px - var(--portal-bottom-gap, 0px))", overflow: "auto", border: "1px solid #cbd5e1" }}>
@@ -43989,7 +44009,8 @@ function FactoryStyleSpeedPage({ search = "", stages, orders }: { search?: strin
 // Inside a person's report: their speed by stage + style, against everyone's
 // average for the same work, and pieces done month by month.
 function FactoryPersonSpeed({ member, stages, orders }: { member: FactoryStaffMember; stages: Record<FactoryStage, FactoryCutMap>; orders: FactoryOpsOrder[] }) {
-  const rows = useMemo(() => factorySpeedRows(stages, orders), [stages, orders]);
+  const known = useFactoryStyleNames();
+  const rows = useMemo(() => factorySpeedRows(stages, orders, known), [stages, orders, known]);
   const mine = rows.filter((r) => (r.staffId ? r.staffId === member.id : r.name === member.full_name));
   const all = factorySpeedAgg(rows, (r) => `${r.stage}\u0001${r.style}`);
   const my = [...factorySpeedAgg(mine, (r) => `${r.stage}\u0001${r.style}`).values()].sort((a, b) => b.sample.at.localeCompare(a.sample.at));
