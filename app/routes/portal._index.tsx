@@ -375,6 +375,85 @@ async function factoryReconcileStatus(orderKey: string, userName: string, mapsIn
     console.warn("[factory status reconcile] skipped:", e);
   }
 }
+// Koku 17 Dec 2026: only part of an order was cut (150 ordered, 70 cut) and
+// the cut pieces were given on to Stitching. The whole order then showed
+// "On Stitching" and the 80 uncut pieces vanished from Cutting — they'd never
+// get made. So the moment pieces move past Cutting, the UNCUT remainder is
+// split off into its own order that stays On Order (back on the Cutting tab),
+// and this order keeps only what was cut. Restock page and FO then match.
+async function factorySplitUncutRemainder(orderKey: string, userName: string): Promise<number | null> {
+  try {
+    if (!orderKey.startsWith("r:")) return null;
+    const orderId = Number(orderKey.slice(2));
+    if (!orderId) return null;
+    const cutMap = await loadFactoryCutting("cutting");
+    const cutFor = cutMap[orderKey] ?? {};
+    const cutBySize: Record<string, number> = {};
+    for (const [sz, list] of Object.entries(cutFor)) {
+      const n = (list ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+      if (n > 0) cutBySize[factoryNormalizeSize(sz)] = (cutBySize[factoryNormalizeSize(sz)] ?? 0) + n;
+    }
+    // Never split an order nobody cut through FO.
+    if (!Object.keys(cutBySize).length) return null;
+    const order = await prisma.supplierOrder.findUnique({ where: { id: orderId }, include: { lines: { orderBy: { id: "asc" } } } });
+    if (!order || order.status !== "open") return null;
+    const rank = factoryStatusRank(order.supplierStatus ?? "");
+    if (rank === null || rank < 2) return null; // only once pieces are past Cutting
+    // Uncut remainder per size (ordered − given for cutting).
+    const orderedBySize = new Map<string, number>();
+    for (const l of order.lines) {
+      const sz = factoryNormalizeSize(l.variantTitle ?? "");
+      if (sz) orderedBySize.set(sz, (orderedBySize.get(sz) ?? 0) + (l.qtyOrdered || 0));
+    }
+    const rest = new Map<string, number>();
+    for (const [sz, q] of orderedBySize) {
+      const r = q - (cutBySize[sz] ?? 0);
+      if (r > 0) rest.set(sz, r);
+    }
+    if (!rest.size) return null;
+    const linesToCreate: Array<{ variantId: string; variantTitle: string; sku: string | null; barcode: string | null; qtyOrdered: number; costPrice: number | null }> = [];
+    for (const [sz, q] of rest) {
+      const src = order.lines.find((l) => factoryNormalizeSize(l.variantTitle ?? "") === sz);
+      linesToCreate.push({ variantId: src?.variantId ?? `${orderId}:${sz}`, variantTitle: src?.variantTitle ?? sz, sku: src?.sku ?? null, barcode: src?.barcode ?? null, qtyOrdered: q, costPrice: src?.costPrice ?? null });
+    }
+    let newId = 0;
+    await prisma.$transaction(async (tx) => {
+      const created = await tx.supplierOrder.create({
+        data: {
+          shop: order.shop, poNumber: order.poNumber, supplier: order.supplier,
+          productId: order.productId, productTitle: order.productTitle, productType: order.productType,
+          status: "open", supplierStatus: "on_order", priority: order.priority,
+          productImageUrl: order.productImageUrl, eta: order.eta,
+          departureDate: order.departureDate, destination: order.destination,
+          fabricKey: order.fabricKey, fabricName: order.fabricName, metersPerPiece: order.metersPerPiece,
+          createdAt: order.createdAt,
+          factoryNotes: `Not cut yet — split from order #${orderId} when its cut pieces went to stitching.`,
+          totalQty: linesToCreate.reduce((a, l) => a + l.qtyOrdered, 0),
+          lines: { create: linesToCreate },
+        },
+        select: { id: true },
+      });
+      newId = created.id;
+      for (const [sz, q] of rest) {
+        let remaining = q;
+        for (const l of order.lines.filter((x) => factoryNormalizeSize(x.variantTitle ?? "") === sz).reverse()) {
+          if (remaining <= 0) break;
+          const take = Math.min(remaining, l.qtyOrdered);
+          if (take > 0) { await tx.orderLine.update({ where: { id: l.id }, data: { qtyOrdered: l.qtyOrdered - take } }); remaining -= take; }
+        }
+      }
+      const srcLines = await tx.orderLine.findMany({ where: { orderId }, select: { qtyOrdered: true } });
+      await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: srcLines.reduce((a, l) => a + l.qtyOrdered, 0) } });
+    });
+    await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+    const moved = [...rest].map(([sz, q]) => `${sz} ${q}`).join(", ");
+    await prisma.activityLog.create({ data: { userName, action: "Split", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Uncut pieces split off (Factory Operations)", toValue: `#${newId} On Order: ${moved}` } }).catch(() => {});
+    return newId;
+  } catch (e) {
+    console.warn("[factory split uncut] skipped:", e);
+    return null;
+  }
+}
 // Mistakes caught inside the factory (Cutting → Packing): who is responsible,
 // how many pieces, what kind. Kept separately so they survive the order moving on.
 type FactoryMistake = {
@@ -1030,6 +1109,12 @@ async function factoryApplyLowFabricNotes(cutting: FactoryPlanItem[], byTitle: M
 }
 const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
 async function buildFactoryPlan(): Promise<FactoryPlan> {
+  // Orders whose cut pieces already moved past Cutting but weren't fully cut:
+  // split the uncut rest off to its own On Order order first (Koku 17 Dec 2026).
+  try {
+    const stitchMap = await loadFactoryCutting("stitching");
+    for (const key of Object.keys(stitchMap)) if (key.startsWith("r:")) await factorySplitUncutRemainder(key, "Factory Operations");
+  } catch (e) { console.warn("[factory split uncut sweep] skipped:", e); }
   const [data, prioRes, reasonsRaw, fabricInfo, pinTimesRaw] = await Promise.all([
     buildFactoryOpsData(), computeFactoryPriority().catch(() => null),
     loadFactoryJson<Array<{ title: string; move: string; reason: string; at: string }>>(FACTORY_PRIO_REASONS_KEY, []),
@@ -6244,6 +6329,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     if (Object.values(sizes).some((v) => Math.floor(Number(v)) > 0)) await factoryMarkStage(orderKey, stage, currentUser.name);
     await factoryReconcileStatus(orderKey, currentUser.name);
+    if (stage !== "cutting") await factorySplitUncutRemainder(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -6284,6 +6370,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (intent === "factory_cut_assign") await factoryMarkStage(orderKey, stage, currentUser.name);
     if (intent === "factory_cut_remove" && !map[orderKey]) await factoryUndoStage(orderKey, stage);
     await factoryReconcileStatus(orderKey, currentUser.name);
+    if (intent === "factory_cut_assign" && stage !== "cutting") await factorySplitUncutRemainder(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
