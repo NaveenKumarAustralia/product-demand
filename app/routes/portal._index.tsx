@@ -30,7 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
-import { ATT_FACES_KEY, ATT_KIOSK_KEY, attGet, attKiosk, attSet, attTodayPunches, type AttFaces } from "../attendance.server";
+import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_SHIFTS_KEY, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
 
@@ -599,7 +599,7 @@ type FactoryOpsData = {
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
-  attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }> };
+  attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }>; shifts: Record<string, { start: string; end: string }> };
 };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
@@ -699,9 +699,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
   // Face attendance (iPad at the gate): link, PIN, who's registered, today's punches.
-  const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches()])
-    .then(([k, faces, today]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind })) }))
-    .catch(() => ({ token: "", pin: "", registered: [] as number[], today: [] as Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }> }));
+  const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches(), attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {})])
+    .then(([k, faces, today, shifts]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind })), shifts: shifts && typeof shifts === "object" ? shifts : {} }))
+    .catch(() => ({ token: "", pin: "", registered: [] as number[], today: [] as Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }>, shifts: {} as Record<string, AttShift> }));
   const notesPromise = loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const qtyChangesPromise = loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
@@ -5991,6 +5991,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const plan = await buildFactoryPlan();
     return jsonResponse({ ok: true, builtAt: plan.builtAt, forDate: plan.forDate });
+  }
+
+  if (intent === "attendance_shift_set") {
+    // Each person's shift times (India time), used for late / half day.
+    const staffId = Number(form.get("staffId"));
+    const start = String(form.get("start") ?? ""), end = String(form.get("end") ?? "");
+    if (!staffId || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) return Response.json({ ok: false, error: "Pick both times" }, { status: 400 });
+    const cur = await attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {});
+    await attSet(ATT_SHIFTS_KEY, { ...(cur && typeof cur === "object" ? cur : {}), [String(staffId)]: { start, end } });
+    return Response.json({ ok: true });
   }
 
   if (intent === "attendance_kiosk_make") {
@@ -44385,6 +44395,8 @@ function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsDat
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showShifts, setShowShifts] = useState(false);
+  const [sheetMonth, setSheetMonth] = useState(() => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 7));
   const url = att.token && typeof window !== "undefined" ? `${window.location.origin}/attendance/${att.token}` : "";
   const byPerson = new Map<number, { name: string; first: string; last: string; kind: "in" | "out" }>();
   for (const p of att.today) { const c = byPerson.get(p.staffId); byPerson.set(p.staffId, { name: p.name, first: c?.first ?? p.at, last: p.at, kind: p.kind }); }
@@ -44411,6 +44423,31 @@ function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsDat
       {open && (
         <div style={{ marginTop: 8 }}>
           <p style={fo.sectionNote}>Open the iPad link on the iPad at the gate and leave it open. Staff press <strong>IN / OUT</strong> and look at the camera: ✓ + &ldquo;ting&rdquo; = logged. To register faces: ⚙ on the iPad → PIN → tap a name → the person looks at the camera. Only face numbers are stored, never photos.</p>
+          {url && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "6px 0 10px", flexWrap: "wrap" }}>
+              <span style={{ fontSize: 13, fontWeight: 700 }}>📥 Monthly sheet (Attendance P/A/H · Times · Late · Work):</span>
+              <input type="month" value={sheetMonth} onChange={(e) => setSheetMonth(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "3px 6px", fontSize: 13 }} />
+              <a style={{ ...btn, textDecoration: "none" }} href={`/attendance/${att.token}/sheet?month=${sheetMonth}`}>Download Excel</a>
+              <button type="button" style={{ ...btn, borderColor: "#cbd5e1", color: "#374151" }} onClick={() => setShowShifts((v) => !v)}>⏰ Shift times</button>
+            </div>
+          )}
+          {showShifts && (
+            <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, background: "#fff", padding: 8, marginBottom: 10, maxHeight: 320, overflowY: "auto" }}>
+              <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 6 }}>Each person&rsquo;s start and finish (India time). Default 9:00–18:00. Used for late minutes and half days.</div>
+              {active.filter((m) => m.employee_type !== "Fabricator").sort((a, b) => a.full_name.localeCompare(b.full_name)).map((m) => {
+                const sh = att.shifts[String(m.id)] ?? { start: "09:00", end: "18:00" };
+                const save = (start: string, end: string) => submitPortalCell(fetcher, { intent: "attendance_shift_set", staffId: m.id, start, end });
+                return (
+                  <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "3px 0", fontSize: 13 }}>
+                    <span style={{ width: 200, fontWeight: 700 }}>{m.full_name}</span>
+                    <input type="time" defaultValue={sh.start} onBlur={(e) => { if (e.currentTarget.value && e.currentTarget.value !== sh.start) save(e.currentTarget.value, sh.end); }} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "2px 6px" }} />
+                    <span>to</span>
+                    <input type="time" defaultValue={sh.end} onBlur={(e) => { if (e.currentTarget.value && e.currentTarget.value !== sh.end) save(sh.start, e.currentTarget.value); }} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "2px 6px" }} />
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {byPerson.size === 0 ? <div style={{ fontSize: 13, color: "#6b7280" }}>Nobody has signed in today yet.</div> : (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               {[...byPerson.values()].sort((a, b) => a.first.localeCompare(b.first)).map((p) => (
@@ -44922,10 +44959,17 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                   // Others only show when you search (Stitching: tailors + fabricators
                   // first; type a name to find any other staff). Other stages keep
                   // showing their own fixed staff; tailors only when searched.
-                  const others = people.filter((m) => !isPrimary(m) && !isFabricatorGroup(m) && match(m) && (!!q || (!stitching && !isContractor(m))));
+                  const others = people.filter((m) => !isPrimary(m) && !isFabricatorGroup(m) && match(m) && (!!q || (!stitching && !isContractor(m))) && !factoryIsAbsent(m));
+                  // Not in today (no IN scan): at the end, greyed, can't be picked.
+                  const absent = [...people.filter((m) => isPrimary(m) && match(m)), ...people.filter((m) => !isPrimary(m) && !isFabricatorGroup(m) && match(m) && (!!q || (!stitching && !isContractor(m))))].filter(factoryIsAbsent);
                   const pill = (m: FactoryStaffMember) => {
                     const on = String(m.id) === staffId;
                     const n = inHand[m.id] ?? 0;
+                    if (factoryIsAbsent(m)) return (
+                      <button key={m.id} type="button" disabled title="Not in today — no IN scan on the attendance iPad" style={{ minHeight: 56, padding: "0 20px", borderRadius: 999, border: "2px dashed #e5e7eb", background: "#f3f4f6", color: "#9ca3af", fontSize: 18, fontWeight: 700, cursor: "not-allowed", display: "flex", alignItems: "center", gap: 8 }}>
+                        {m.full_name}<span style={{ fontSize: 12, fontWeight: 600 }}>not in</span>
+                      </button>
+                    );
                     return (
                       <button key={m.id} type="button" onClick={() => setStaffId(on ? "" : String(m.id))} title={m.position || ""} style={{ minHeight: 56, padding: "0 20px", borderRadius: 999, border: `2px solid ${on ? "#0f766e" : "#cbd5e1"}`, background: on ? "#0f766e" : "#fff", color: on ? "#fff" : "#111827", fontSize: 18, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}>
                         {m.full_name}{n ? <span style={{ fontSize: 12, fontWeight: 600, opacity: 0.85 }}>{n} in hand</span> : null}
@@ -44937,7 +44981,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                       {primary.length > 0 && (
                         <div>
                           <div style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", marginBottom: 6 }}>{primaryLabel}</div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{primary.map(pill)}</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{primary.filter((m) => !factoryIsAbsent(m)).map(pill)}</div>
                         </div>
                       )}
                       {fabricators.length > 0 && (
@@ -44950,6 +44994,12 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                         <div>
                           <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 6 }}>{otherLabel}</div>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{others.map(pill)}</div>
+                        </div>
+                      )}
+                      {absent.length > 0 && (
+                        <div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: "#9ca3af", textTransform: "uppercase", marginBottom: 6 }}>Not in today</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>{absent.map(pill)}</div>
                         </div>
                       )}
                       {!primary.length && !fabricators.length && !others.length && <div style={{ fontSize: 13, color: "#9ca3af" }}>Nobody matches “{search}”.</div>}
@@ -45691,6 +45741,13 @@ function applyFactoryManualOrder(auto: FactoryOpsOrder[], saved: string[] | unde
   return out;
 }
 
+// Koku 17 Dec 2026: staff who didn't scan IN today go to the end of the
+// "Who gets it" list, greyed out, and can't be given work. Fabricators work
+// outside and never scan, so they're never greyed. null = attendance not used
+// today yet (nobody scanned) → everyone works as before.
+let factoryPresentToday: Set<number> | null = null;
+const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && !factoryPresentToday.has(m.id);
+
 function FactoryOperationsPanel({
   data, restockSettings, shopDomain, search = "", users = [], isSuperAdmin = false,
 }: {
@@ -45941,6 +45998,14 @@ function FactoryOperationsPanel({
     return <div style={fo.empty}>Factory Operations is available to the Super Admin only.</div>;
   }
 
+  // Who's IN today from the iPad attendance (used by the Give popups).
+  factoryPresentToday = (() => {
+    const t = data.attendance?.today ?? [];
+    if (!t.length) return null; // attendance not in use today → nobody greyed
+    const last = new Map<number, "in" | "out">();
+    for (const p of t) last.set(p.staffId, p.kind);
+    return new Set([...last.entries()].filter(([, k]) => k === "in").map(([id]) => id));
+  })();
   return (
     <div style={fo.wrap}>
       {titleCountNode}

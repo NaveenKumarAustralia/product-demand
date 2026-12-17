@@ -60,3 +60,45 @@ export async function attStaff(): Promise<Array<{ id: number; full_name: string;
     return (Array.isArray(body.staff) ? body.staff : []).filter((m) => (m.status || "Active") === "Active");
   } catch { return []; }
 }
+
+// ── Shifts + monthly sheet (Koku, 17 Dec 2026) ──
+// Each person's shift (start / end, India time). Default 09:00–18:00.
+export const ATT_SHIFTS_KEY = "attendance-shifts-v1"; // { [staffId]: { start: "HH:MM", end: "HH:MM" } }
+export type AttShift = { start: string; end: string };
+export const ATT_DEFAULT_SHIFT: AttShift = { start: "09:00", end: "18:00" };
+const mins = (hhmm: string) => { const [h, m] = hhmm.split(":").map(Number); return (h || 0) * 60 + (m || 0); };
+const indiaMinutesOf = (iso: string) => { const d = new Date(new Date(iso).getTime() + 5.5 * 3600 * 1000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
+const hhmm = (iso: string) => { const d = new Date(new Date(iso).getTime() + 5.5 * 3600 * 1000); return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`; };
+
+// One day for one person, the way the factory already marks it (Manoj's
+// sheets): P / H / A, plus minutes late (in after shift start) and left early.
+export function attDay(punches: AttPunch[], shift: AttShift) {
+  const ins = punches.filter((p) => p.kind === "in"), outs = punches.filter((p) => p.kind === "out");
+  if (!ins.length) return { status: "A" as const, inAt: "", outAt: "", hours: 0, late: 0, early: 0 };
+  const first = ins[0].at, last = outs.length ? outs[outs.length - 1].at : "";
+  // Worked time = sum of each IN → next OUT (breaks taken out by scanning).
+  let worked = 0;
+  let open: string | null = null;
+  for (const p of punches) {
+    if (p.kind === "in") open = p.at;
+    else if (open) { worked += (new Date(p.at).getTime() - new Date(open).getTime()) / 60000; open = null; }
+  }
+  const shiftMins = Math.max(60, mins(shift.end) - mins(shift.start));
+  if (open && !last) worked = Math.max(worked, mins(shift.end) - indiaMinutesOf(open)); // never scanned out: count to shift end
+  const late = Math.max(0, indiaMinutesOf(first) - mins(shift.start));
+  const early = last ? Math.max(0, mins(shift.end) - indiaMinutesOf(last)) : 0;
+  const short = Math.max(0, shiftMins - worked);
+  // Up to 2 h short = P (lateness is cut separately on the Late sheet);
+  // at least 3 h worked = H (half day); less = A.
+  const status = short <= 120 ? "P" : worked >= 180 ? "H" : "A";
+  return { status: status as "P" | "H" | "A", inAt: hhmm(first), outAt: last ? hhmm(last) : "", hours: Math.round((worked / 60) * 10) / 10, late, early };
+}
+
+// Manoj's late rule: count the late days, first 4 are free, each one after that
+// costs half an hour; the total decides quarter / half / full day cut.
+export function attLateCut(lateDays: number) {
+  const extra = Math.max(0, lateDays - 4);
+  const hours = extra * 0.5;
+  const remark = hours === 0 ? "" : hours <= 2 ? "QUARTER DAY" : hours <= 4.5 ? "HALF DAY" : "FULL DAY";
+  return { extra, hours, remark };
+}
