@@ -14151,6 +14151,19 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
     if (!da && db) return 1;
     return a.localeCompare(b);
   });
+  // The sheet's heading in words, e.g. "Send to AUS via Sea on 25th December"
+  // (user, 2026-12-17); an undated destination keeps its plain name.
+  const headingFor = (label: string) => {
+    const row = rows.find((r) => stampOf(r) === label);
+    const method = row ? destinationShipMethod(row.destination) : null;
+    const d = row?.departureDate ? new Date(row.departureDate) : null;
+    if (!row || !method || !d || !Number.isFinite(d.getTime())) return label;
+    const day = d.getUTCDate();
+    const suffix = day % 10 === 1 && day !== 11 ? "st" : day % 10 === 2 && day !== 12 ? "nd" : day % 10 === 3 && day !== 13 ? "rd" : "th";
+    const month = d.toLocaleDateString("en-AU", { month: "long", timeZone: "UTC" });
+    const base = method === "Sea" ? "Send to AUS" : labelForOption(destinationOptions, row.destination);
+    return `${base} via ${method} on ${day}${suffix} ${month}`;
+  };
   const exportDestination = async (label: string) => {
     setOpen(false);
     const lines = rows
@@ -14176,7 +14189,7 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
     const totalQty = lines.reduce((acc, line) => acc + packingTotal(line.qtys), 0);
     const totalsRow: (string | number)[] = ["TOTAL", "", ...usedSizes.map(() => ""), totalQty || "", ""];
     const fileName = label.replace(/[^a-z0-9-]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase() || "restock";
-    await downloadWsListXlsx({ headers, rows: dataRows, totalsRow, fileName: `${fileName}-ws-alphabetical.xlsx`, firstColumnIsBox: false, title: `${label} – WS Alphabetical List` });
+    await downloadWsListXlsx({ headers, rows: dataRows, totalsRow, fileName: `${fileName}-ws-alphabetical.xlsx`, firstColumnIsBox: false, title: headingFor(label) });
   };
   return (
     <div style={{ position: "relative" }}>
