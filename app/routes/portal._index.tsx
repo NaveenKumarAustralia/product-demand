@@ -36628,7 +36628,6 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState("");
   const [kind, setKind] = useState<"in" | "returned" | "rejected">("in");
-  const [otherMode, setOtherMode] = useState(false);
   const [reason, setReason] = useState("");
   const { entries, leftovers } = parseFabricReceipts(value);
   const received = entries.filter((e) => e.meters > 0).reduce((a, e) => a + e.meters, 0);
@@ -36649,7 +36648,6 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
     onSave(serializeFabricReceipts([...entries, entry], leftovers), signed);
     setAmount("");
     setReason("");
-    setOtherMode(false);
   };
   const remove = (i: number) => {
     const e = entries[i];
@@ -36679,38 +36677,26 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
             </div>
             <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
               {(["in", "returned", "rejected"] as const).map((k) => (
-                <button key={k} type="button" onClick={() => { if (k !== kind) { setReason(""); setOtherMode(false); } setKind(k); }}
+                <button key={k} type="button" onClick={() => { if (k !== kind) setReason(""); setKind(k); }}
                   style={{ flex: 1, borderRadius: 8, padding: "8px 0", fontWeight: 800, fontSize: 13, cursor: "pointer", border: `2px solid ${kind === k ? (k === "in" ? "#059669" : k === "returned" ? "#d97706" : "#dc2626") : "#e5e7eb"}`, background: kind === k ? (k === "in" ? "#ecfdf5" : k === "returned" ? "#fffbeb" : "#fef2f2") : "#fff", color: k === "in" ? "#065f46" : k === "returned" ? "#92400e" : "#991b1b" }}>
                   {k === "in" ? "＋ Received" : k === "returned" ? "↩ Returned" : "✕ Rejected"}
                 </button>
               ))}
             </div>
             {kind !== "in" && (() => {
-              // Reasons are picked, not typed (Koku 17 Dec 2026: just three each); "Other" lets staff type one.
-              const presets = kind === "rejected"
-                ? ["Holes / torn", "Shade / colour difference", "Print defect"]
-                : ["Wrong colour", "Wrong fabric", "Extra / not needed"];
-              const isPreset = presets.includes(reason);
-              const otherOpen = otherMode || (reason !== "" && !isPreset);
+              // Reasons are picked, not typed. Koku 17 Dec 2026: just these four, same for Returned and Rejected.
+              const presets = ["Fabric quality", "Print defect", "Colour fastness", "Shrinkage"];
               return (
                 <div style={{ marginBottom: 8 }}>
                   <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 5 }}>Reason (required)</div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                     {presets.map((r) => (
-                      <button key={r} type="button" onClick={() => { setOtherMode(false); setReason(r); }}
+                      <button key={r} type="button" onClick={() => setReason(r)}
                         style={{ borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", border: `1.5px solid ${reason === r ? (kind === "rejected" ? "#dc2626" : "#d97706") : "#e5e7eb"}`, background: reason === r ? (kind === "rejected" ? "#fef2f2" : "#fffbeb") : "#fff", color: "#374151" }}>
                         {r}
                       </button>
                     ))}
-                    <button type="button" onClick={() => { setOtherMode(true); if (isPreset) setReason(""); }}
-                      style={{ borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", border: `1.5px solid ${otherOpen ? "#475569" : "#e5e7eb"}`, background: otherOpen ? "#f1f5f9" : "#fff", color: "#374151" }}>
-                      Other…
-                    </button>
                   </div>
-                  {otherOpen && (
-                    <input type="text" autoFocus value={isPreset ? "" : reason} onChange={(e) => setReason(e.currentTarget.value)} placeholder="Type the reason"
-                      style={{ width: "100%", boxSizing: "border-box", border: `1px solid ${reason.trim() ? "#cbd5e1" : "#fca5a5"}`, borderRadius: 8, padding: "8px 12px", fontSize: 14, marginTop: 6 }} />
-                  )}
                 </div>
               );
             })()}
@@ -36718,7 +36704,7 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
               <input type="text" inputMode="decimal" autoFocus value={amount} onChange={(e) => setAmount(e.currentTarget.value.replace(/[^0-9.]/g, ""))}
                 onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="Meters" style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
               <button type="button" onClick={add} disabled={!(Number(amount) > 0) || (kind !== "in" && !reason.trim())}
-                title={kind !== "in" && !reason.trim() ? "Write the reason first" : undefined}
+                title={kind !== "in" && !reason.trim() ? "Pick a reason first" : undefined}
                 style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 && (kind === "in" || reason.trim()) ? (kind === "in" ? "#059669" : kind === "returned" ? "#d97706" : "#dc2626") : "#cbd5e1", cursor: Number(amount) > 0 && (kind === "in" || reason.trim()) ? "pointer" : "default" }}>
                 Add · {today()}
               </button>
