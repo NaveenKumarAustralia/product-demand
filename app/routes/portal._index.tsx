@@ -14028,17 +14028,20 @@ function wsBaseSku(sku: string | null | undefined) {
 // Packing Lists WS buttons and the Existing Products Restock one (2026-12-17).
 // xlsx rather than CSV: the warehouse prints these, and a CSV can't carry
 // the 20pt font, fitted widths or the header repeated on every page.
-async function downloadWsListXlsx({ headers, rows, totalsRow, fileName, firstColumnIsBox }: {
+async function downloadWsListXlsx({ headers, rows, totalsRow, fileName, firstColumnIsBox, title }: {
   headers: string[];
   rows: (string | number)[][];
   totalsRow: (string | number)[];
   fileName: string;
   firstColumnIsBox: boolean;
+  // A title row above the column headings, repeated on every printed page —
+  // a cell rather than an Excel print header, which Google Sheets drops.
+  title?: string;
 }) {
   const ExcelJS = (await import("exceljs")).default;
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("WS list", {
-    views: [{ state: "frozen", ySplit: 1 }],
+    views: [{ state: "frozen", ySplit: title ? 2 : 1 }],
     pageSetup: {
       paperSize: 9,
       orientation: "landscape",
@@ -14048,7 +14051,13 @@ async function downloadWsListXlsx({ headers, rows, totalsRow, fileName, firstCol
       margins: { left: 0.25, right: 0.25, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 },
     },
   });
-  sheet.pageSetup.printTitlesRow = "1:1";
+  sheet.pageSetup.printTitlesRow = title ? "1:2" : "1:1";
+  if (title) {
+    const titleRow = sheet.addRow([title]);
+    titleRow.height = 36;
+    titleRow.getCell(1).font = { name: "Arial", size: 24, bold: true };
+    sheet.mergeCells(1, 1, 1, headers.length);
+  }
   const allRows = [headers, ...rows, totalsRow];
   allRows.forEach((values, rowIndex) => {
     const row = sheet.addRow(values);
@@ -14167,7 +14176,7 @@ function WsDestinationListButton({ rows, sizes, destinationOptions }: {
     const totalQty = lines.reduce((acc, line) => acc + packingTotal(line.qtys), 0);
     const totalsRow: (string | number)[] = ["TOTAL", "", ...usedSizes.map(() => ""), totalQty || "", ""];
     const fileName = label.replace(/[^a-z0-9-]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase() || "restock";
-    await downloadWsListXlsx({ headers, rows: dataRows, totalsRow, fileName: `${fileName}-ws-alphabetical.xlsx`, firstColumnIsBox: false });
+    await downloadWsListXlsx({ headers, rows: dataRows, totalsRow, fileName: `${fileName}-ws-alphabetical.xlsx`, firstColumnIsBox: false, title: `${label} – WS Alphabetical List` });
   };
   return (
     <div style={{ position: "relative" }}>
