@@ -28,7 +28,7 @@ import { releaseArrivedPreorders } from "../preorder/preorder-release.server";
 import { deactivatePreorderForDeletedBatch, reconcilePreorderForProduct } from "../preorder/preorder-reconcile.server";
 import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorder-inventory-policy.server";
 import { unauthenticated } from "../shopify.server";
-import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions } from "../variant-group";
+import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
@@ -759,6 +759,12 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
 
+// "Remi Pant Evening Blue - Tall" → "Remi Pant Evening Blue"; "" when the name
+// isn't a Tall row (Koku 17 Dec 2026).
+function tallRowBaseName(name: string): string {
+  const m = String(name ?? "").trim().match(/^(.*\S)\s*-\s*tall$/i);
+  return m ? m[1].trim() : "";
+}
 // Loose product-name match for FO de-duplication (Koku 17 Dec 2026): the sheet
 // said "Remi Pants Evening Blue - Tall" while the order is "Remi Pant Evening
 // Blue - Tall" — same product, so it must not show twice. Lower-case, "pants"
@@ -9060,7 +9066,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const idxByGid = new Map<string, number[]>();
     rows.forEach((row, i) => {
       const pid = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
-      if (!pid) return;
+      // Tall-variant rows share the Regular product; never back-fill them from it.
+      if (!pid || pid.includes("#length=")) return;
       const numeric = pid.replace(/[^0-9]/g, "");
       const gid = pid.startsWith("gid://") ? pid : (numeric ? `gid://shopify/Product/${numeric}` : "");
       if (!gid) return;
@@ -9347,6 +9354,156 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true, categories });
   }
 
+  if (intent === "add_tall_to_existing_product") {
+    // Koku (17 Dec 2026): a Collections row named "<product> - Tall" becomes a
+    // Tall VARIANT of the existing Regular product (Size + Length option), not a
+    // separate product. Adds Length (Regular/Tall) to the product if missing,
+    // creates one Tall variant per size, seeds the Tall restock order
+    // ("<id>#length=Tall") and links the row to it.
+    const id = Number(form.get("collectionId"));
+    const idx = Number(form.get("rowIndex"));
+    if (!id) return jsonResponse({ ok: false, error: "No collection." });
+    const collection = await prisma.collection.findUnique({ where: { id } }).catch(() => null);
+    if (!collection) return jsonResponse({ ok: false, error: "Collection not found." });
+    const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+    if (!session?.shop || !session.accessToken) return jsonResponse({ ok: false, error: "No Shopify session." });
+    const rows = normalizeCollectionRows(collection.rows);
+    if (!Number.isFinite(idx) || idx < 0 || idx >= rows.length) return jsonResponse({ ok: false, error: "Row not found." });
+    const row = { ...rows[idx] };
+    if ((row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return jsonResponse({ ok: false, error: "This row is already linked to Shopify." });
+    const name = (row.name ?? "").trim();
+    const baseName = tallRowBaseName(name);
+    if (!baseName) return jsonResponse({ ok: false, error: `The name must end with "- Tall" (e.g. "Remi Pant Evening Blue - Tall").` });
+    const shop = session.shop, token = session.accessToken;
+
+    // 1) Find the Regular product: a Collections row with that name that is in
+    //    Shopify, else a Shopify title search. "Pants"/"Pant" count as the same.
+    const want = foLooseTitle(baseName);
+    let productGid = "";
+    const allCols = await prisma.collection.findMany({ select: { rows: true } }).catch(() => [] as Array<{ rows: unknown }>);
+    for (const c of allCols) {
+      for (const r of normalizeCollectionRows(c.rows)) {
+        const pid = (r[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
+        if (pid && !pid.includes("#length=") && foLooseTitle(r.name ?? "") === want) { productGid = realProductGid(pid); break; }
+      }
+      if (productGid) break;
+    }
+    if (!productGid) {
+      const firstWord = baseName.split(/\s+/)[0] ?? baseName;
+      const found = await shopifyGraphql<{ data?: { products?: { nodes?: Array<{ id: string; title: string }> } } }>(shop, token,
+        `query($q:String!){ products(first: 100, query: $q) { nodes { id title } } }`, { q: `title:${firstWord}*` }).catch(() => null);
+      const hit = (found?.data?.products?.nodes ?? []).find((n) => foLooseTitle(n.title) === want);
+      if (hit) productGid = hit.id;
+    }
+    if (!productGid) return jsonResponse({ ok: false, error: `Couldn't find the Regular product "${baseName}" in Shopify. Create the Regular row first, then add Tall.` });
+
+    type PV = { id: string; title: string; sku: string | null; price: string; compareAtPrice: string | null; taxable: boolean; selectedOptions: Array<{ name: string; value: string }>; inventoryItem: { tracked: boolean; requiresShipping: boolean; countryCodeOfOrigin: string | null; harmonizedSystemCode: string | null; unitCost: { amount: string } | null } };
+    const prodRes = await shopifyGraphql<{ data?: { product?: { id: string; title: string; handle: string; status: string; options: Array<{ name: string; optionValues: Array<{ name: string }> }>; variants: { nodes: PV[] } } | null } }>(shop, token,
+      `query($id:ID!){ product(id:$id){ id title handle status options { name optionValues { name } } variants(first:100){ nodes { id title sku price compareAtPrice taxable selectedOptions { name value } inventoryItem { tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode unitCost { amount } } } } } }`,
+      { id: productGid }).catch(() => null);
+    const product = prodRes?.data?.product;
+    if (!product) return jsonResponse({ ok: false, error: "Couldn't read the Regular product from Shopify." });
+    const lengthOpt = product.options.find((o) => isGroupOptionName(o.name));
+    // Tall already in Shopify (e.g. added by hand) → don't add it again; just
+    // link this row to it (and to its open Tall order if there is one).
+    const tallExists = Boolean(lengthOpt && lengthOpt.optionValues.some((v) => /^tall$/i.test(v.name)));
+    const sizeOf = (v: PV) => v.selectedOptions.find((o) => /^size$/i.test(o.name))?.value ?? "";
+    const lengthOf = (v: PV) => v.selectedOptions.find((o) => isGroupOptionName(o.name))?.value ?? "";
+    const regular = product.variants.nodes.filter((v) => sizeOf(v) && !/^tall$/i.test(lengthOf(v)));
+    if (!regular.length) return jsonResponse({ ok: false, error: `"${product.title}" has no Size option to copy.` });
+
+    if (tallExists) {
+      const tallId = `${product.id}#length=Tall`;
+      const tallVariants = product.variants.nodes.filter((v) => /^tall$/i.test(lengthOf(v)));
+      let restockOrderId = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
+      if (!restockOrderId) {
+        const existing = await prisma.supplierOrder.findFirst({ where: { productId: tallId, status: "open" }, orderBy: { createdAt: "desc" }, select: { id: true } }).catch(() => null);
+        if (existing) restockOrderId = String(existing.id);
+        else {
+          const rid = await seedRestockOrderFromCollectionRow(shop, token, tallId, { ...row, name: `${product.title} - Tall` }, currentUser?.name ?? null).catch(() => null);
+          if (rid) restockOrderId = String(rid);
+        }
+      }
+      rows[idx] = {
+        ...row,
+        ...(tallVariants.length ? { sku: tallVariants.map((v) => v.sku ?? "").join("\n") } : {}),
+        [COL_ROW_SHOPIFY_PRODUCT_ID]: tallId,
+        [COL_ROW_SHOPIFY_HANDLE]: product.handle ?? "",
+        [COL_ROW_SHOPIFY_CREATED_AT]: new Date().toISOString(),
+        [COL_ROW_SHOPIFY_STATUS]: product.status ?? "DRAFT",
+        [COL_ROW_SHOPIFY_LOCKED]: "1",
+        [COL_ROW_SHOPIFY_EDITED]: "",
+        ...(restockOrderId ? { [COL_ROW_RESTOCK_ORDER_ID]: restockOrderId } : {}),
+      };
+      await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
+      return jsonResponse({ ok: true, index: idx, row: rows[idx], productTitle: product.title, variants: 0, linkedOnly: true, restockOrderId });
+    }
+
+    // 2) Tall SKUs/barcodes: the row's SKU number, else the next auto number.
+    let base = deriveCollectionSkuBase(row.sku ?? "");
+    if (!base) base = String(await allocateNextAutoSku());
+
+    // 3) Add the Length option (existing variants become Regular) if missing.
+    if (!lengthOpt) {
+      const optRes = await shopifyGraphql<{ data?: { productOptionsCreate?: { userErrors?: Array<{ message: string }> } } }>(shop, token,
+        `mutation($pid:ID!){ productOptionsCreate(productId:$pid, variantStrategy: LEAVE_AS_IS, options:[{ name: "Length", values:[{ name: "Regular" }] }]) { userErrors { field message } } }`,
+        { pid: product.id }).catch(() => null);
+      const errs = optRes?.data?.productOptionsCreate?.userErrors ?? [];
+      if (!optRes || errs.length) return jsonResponse({ ok: false, error: `Shopify refused the Length option: ${errs.map((e) => e.message).join("; ") || "no response"}` });
+    }
+    const lengthName = lengthOpt?.name ?? "Length";
+    const price = String(Number(row.price) > 0 ? Number(row.price).toFixed(2) : regular[0].price);
+    const compareAt = Number(row.compareAtPrice) > 0 ? Number(row.compareAtPrice).toFixed(2) : (regular[0].compareAtPrice ?? null);
+    const variantsInput = regular.map((v) => {
+      const size = sizeOf(v);
+      const sfx = collectionSizeSfx(size);
+      const ii = v.inventoryItem;
+      return {
+        optionValues: [{ optionName: "Size", name: size }, { optionName: lengthName, name: "Tall" }],
+        price, ...(compareAt ? { compareAtPrice: compareAt } : {}),
+        inventoryPolicy: "DENY", taxable: v.taxable,
+        barcode: `${base}${sfx}`, // API 2025-10 takes a single barcode string
+        inventoryItem: {
+          sku: `K${base}${sfx}`, tracked: ii.tracked, requiresShipping: ii.requiresShipping,
+          ...(ii.countryCodeOfOrigin ? { countryCodeOfOrigin: ii.countryCodeOfOrigin } : {}),
+          ...(ii.harmonizedSystemCode ? { harmonizedSystemCode: ii.harmonizedSystemCode } : {}),
+          ...(ii.unitCost?.amount ? { cost: ii.unitCost.amount } : {}),
+        },
+      };
+    });
+    const createRes = await shopifyGraphql<{ data?: { productVariantsBulkCreate?: { productVariants?: Array<{ id: string }>; userErrors?: Array<{ message: string }> } }; errors?: Array<{ message: string }> }>(shop, token,
+      `mutation($pid:ID!, $v:[ProductVariantsBulkInput!]!){ productVariantsBulkCreate(productId:$pid, variants:$v){ productVariants { id } userErrors { field message } } }`,
+      { pid: product.id, v: variantsInput }).catch(() => null);
+    const vErrs = [...(createRes?.data?.productVariantsBulkCreate?.userErrors ?? []), ...(createRes?.errors ?? [])];
+    const made = createRes?.data?.productVariantsBulkCreate?.productVariants?.length ?? 0;
+    if (!createRes || vErrs.length || !made) return jsonResponse({ ok: false, error: `Shopify refused the Tall variants: ${vErrs.map((e) => e.message).join("; ") || "no response"}` });
+
+    // 4) Tall restock order (once) + link the row.
+    const tallId = `${product.id}#length=Tall`;
+    let restockOrderId = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
+    if (!restockOrderId) {
+      const rid = await seedRestockOrderFromCollectionRow(shop, token, tallId, { ...row, name: `${product.title} - Tall` }, currentUser?.name ?? null).catch((e) => { console.warn("[add tall] restock seed failed:", e); return null; });
+      if (rid) restockOrderId = String(rid);
+    }
+    const now = new Date().toISOString();
+    const skuLines = regular.map((v) => `K${base}${collectionSizeSfx(sizeOf(v))}`).join("\n");
+    const barcodeLines = regular.map((v) => `${base}${collectionSizeSfx(sizeOf(v))}`).join("\n");
+    rows[idx] = {
+      ...row,
+      sku: skuLines,
+      barcode: barcodeLines,
+      [COL_ROW_SHOPIFY_PRODUCT_ID]: tallId,
+      [COL_ROW_SHOPIFY_HANDLE]: product.handle ?? "",
+      [COL_ROW_SHOPIFY_CREATED_AT]: now,
+      [COL_ROW_SHOPIFY_STATUS]: product.status ?? "DRAFT",
+      [COL_ROW_SHOPIFY_LOCKED]: "1",
+      [COL_ROW_SHOPIFY_EDITED]: "",
+      ...(restockOrderId ? { [COL_ROW_RESTOCK_ORDER_ID]: restockOrderId } : {}),
+      ...(currentUser?.name ? { createdBy: currentUser.name } : {}),
+    };
+    await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
+    return jsonResponse({ ok: true, index: idx, row: rows[idx], productTitle: product.title, variants: made, restockOrderId });
+  }
   if (intent === "push_collection_row_to_shopify" || intent === "push_collection_rows_to_shopify") {
     // Collections → Shopify: turn one row (single intent) or every
     // unsynced row (batch intent) into a Shopify product. Successful
@@ -9383,6 +9540,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       targetIndexes = rows
         .map((row, i) => ({ row, i }))
         .filter(({ row }) => !(row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim())
+        // "- Tall" rows are added to their Regular product with their own button.
+        .filter(({ row }) => !tallRowBaseName(row.name ?? ""))
         .map(({ i }) => i);
     }
 
@@ -9522,6 +9681,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const row = rows[idx];
     const linkedId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
     if (!linkedId) return jsonResponse({ ok: false, error: "not_linked" });
+    // A Tall-variant row shares the Regular product — never push its content over it.
+    if (linkedId.includes("#length=")) return jsonResponse({ ok: false, error: "This row is the Tall variant of another product — edit the Regular product's row instead." });
     // Locked = Shopify is the source of truth; refuse to push over it.
     if ((row[COL_ROW_SHOPIFY_LOCKED] ?? "") === "1") return jsonResponse({ ok: false, error: "locked" });
 
@@ -9709,6 +9870,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const row = rows[idx];
     const linkedId = (row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim();
     if (!linkedId) return jsonResponse({ ok: false, error: "not_linked" });
+    if (linkedId.includes("#length=")) return jsonResponse({ ok: false, error: "This row is the Tall variant of another product — edit the Regular product's row instead." });
     const gid = linkedId.startsWith("gid://shopify/Product/") ? linkedId : `gid://shopify/Product/${linkedId.replace(/\D/g, "")}`;
     // Existence check first (null product = deleted in Shopify).
     const resp = await shopifyGraphql<{ data?: { product?: { id?: string } | null }; errors?: unknown }>(session.shop, session.accessToken, `
@@ -28022,6 +28184,33 @@ function CollectionSpreadsheetPage({
   // Which single row's "Create in Shopify" is in flight, so only that button spins.
   const [pushingRowIdx, setPushingRowIdx] = useState<number | null>(null);
   useEffect(() => { if (pushFetcher.state === "idle") setPushingRowIdx(null); }, [pushFetcher.state]);
+  // "- Tall" rows: add as a Tall variant of the existing Regular product
+  // (Koku 17 Dec 2026), instead of creating a separate product.
+  const addTallFetcher = useFetcher<{ ok?: boolean; error?: string; index?: number; row?: Record<string, string>; productTitle?: string; variants?: number; restockOrderId?: string }>();
+  const [addTallIdx, setAddTallIdx] = useState<number | null>(null);
+  const addTallRow = (idx: number) => {
+    const row = rows[idx];
+    const base = tallRowBaseName(row.name ?? "");
+    if (!base) return;
+    if (!window.confirm(`Add "${(row.name ?? "").trim()}" as TALL sizes inside the existing Shopify product "${base}"?\n\nNo new product is created: the product gets a Length option (Regular / Tall), the Tall sizes are added with this row's SKU number, and the Tall order goes on the restock page.`)) return;
+    setPushStatus(null);
+    setAddTallIdx(idx);
+    addTallFetcher.submit({ intent: "add_tall_to_existing_product", collectionId: String(listItem.id), rowIndex: String(idx) }, { method: "post" });
+  };
+  useEffect(() => {
+    if (addTallFetcher.state !== "idle" || !addTallFetcher.data) return;
+    const d = addTallFetcher.data;
+    setAddTallIdx(null);
+    if (!d.ok) { setPushStatus({ msg: d.error ?? "Couldn't add Tall.", tone: "err" }); return; }
+    if (typeof d.index === "number" && d.row) {
+      const i = d.index; const r = d.row;
+      setRows((prev) => { const next = [...prev]; if (next[i]) next[i] = { ...next[i], ...r }; return next; });
+    }
+    setPushStatus({ msg: (d as { linkedOnly?: boolean }).linkedOnly
+      ? `"${d.productTitle ?? ""}" already had Tall sizes in Shopify — linked this row to them${d.restockOrderId ? ` and to Tall order #${d.restockOrderId}` : ""}.`
+      : `Added ${d.variants ?? 0} Tall size${d.variants === 1 ? "" : "s"} to "${d.productTitle ?? ""}" in Shopify${d.restockOrderId ? ` · Tall order #${d.restockOrderId} on the restock page` : ""}.`, tone: "ok" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addTallFetcher.state, addTallFetcher.data]);
   const pushRow = (idx: number) => {
     const row = rows[idx];
     if ((row[COL_ROW_SHOPIFY_PRODUCT_ID] ?? "").trim()) return;
@@ -28764,7 +28953,16 @@ function CollectionSpreadsheetPage({
                         busy ? <span style={{ display: "inline-flex", alignItems: "center", gap: 6, justifyContent: "center" }}><ButtonSpinner size={13} />{spinning}</span> : idle;
                       // The Shopify action (Create / Linked status + Update) used to
                       // be its own column; it now sits at the TOP of the Name cell.
-                      const shopifyContent = linked ? (
+                      const shopifyContent = linked && linkedProductId.includes("#length=") ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "stretch" }}>
+                          <a
+                            href={shopDomain ? `https://${shopDomain}/admin/products/${realProductGid(linkedProductId).replace(/\D/g, "")}` : undefined}
+                            target="_blank" rel="noreferrer"
+                            title="This row is the Tall sizes inside the Regular product. Edit the product from the Regular row or in Shopify."
+                            style={{ display: "block", textAlign: "center", background: "#ede9fe", color: "#5b21b6", border: "1px solid #c4b5fd", borderRadius: 5, padding: "5px 8px", fontSize: 12, fontWeight: 700, textDecoration: "none" }}
+                          >📏 Tall variant in Shopify ↗</a>
+                        </div>
+                      ) : linked ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "stretch" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <button
@@ -28803,6 +29001,15 @@ function CollectionSpreadsheetPage({
                           title="Edit this product in a Shopify-style page"
                           style={{ background: "#fff", color: "#0f766e", border: "1px solid #0d9488", borderRadius: 5, padding: "4px 8px", fontSize: 12.5, fontWeight: 700, cursor: "pointer", width: "100%" }}
                         >✏️ Edit</button>
+                        {tallRowBaseName(row.name ?? "") ? (
+                        <button
+                          type="button"
+                          onClick={() => addTallRow(rIdx)}
+                          disabled={addTallIdx !== null}
+                          style={{ background: "#7c3aed", color: "#fff", border: "none", borderRadius: 5, padding: "5px 10px", fontSize: 12, fontWeight: 700, cursor: addTallIdx !== null ? "wait" : "pointer", width: "100%" }}
+                          title={`Adds Tall sizes inside the existing Shopify product "${tallRowBaseName(row.name ?? "")}" — no new product is created`}
+                        >{btnLabel(addTallIdx === rIdx, "Adding Tall…", "📏 Add Tall to existing product")}</button>
+                        ) : (
                         <button
                           type="button"
                           onClick={() => pushRow(rIdx)}
@@ -28810,6 +29017,7 @@ function CollectionSpreadsheetPage({
                           style={{ background: "#0d9488", color: "#fff", border: "none", borderRadius: 5, padding: "5px 10px", fontSize: 12, fontWeight: 600, cursor: isPushing ? "wait" : "pointer", width: "100%", opacity: isPushing && pushingRowIdx !== rIdx ? 0.7 : 1 }}
                           title="Create a Shopify draft product from this row"
                         >{btnLabel(isPushing && pushingRowIdx === rIdx, "Creating…", "Create in Shopify")}</button>
+                        )}
                         </div>
                       );
                       // Cell-renderer that wraps all the special-case
