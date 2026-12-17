@@ -34843,7 +34843,9 @@ function CombinedFabricStockPanel({
       if (at >= 0) ordered.splice(at + 1, 0, column);
       else ordered.push(column);
     }
-    return ordered;
+    // Koku 17 Dec 2026: no Order Date column — order dates live only in the
+    // On Order popup.
+    return ordered.filter((c) => c.key !== "orderDate");
   }, [fabricSettings.combinedColumnOrder]);
 
   const [localColumns, setLocalColumns] = useState(orderedColumns);
