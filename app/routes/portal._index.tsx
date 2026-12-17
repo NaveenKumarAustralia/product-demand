@@ -9397,9 +9397,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (!productGid) return jsonResponse({ ok: false, error: `Couldn't find the Regular product "${baseName}" in Shopify. Create the Regular row first, then add Tall.` });
 
-    type PV = { id: string; title: string; sku: string | null; price: string; compareAtPrice: string | null; taxable: boolean; selectedOptions: Array<{ name: string; value: string }>; inventoryItem: { tracked: boolean; requiresShipping: boolean; countryCodeOfOrigin: string | null; harmonizedSystemCode: string | null; unitCost: { amount: string } | null } };
+    type PV = { id: string; title: string; sku: string | null; barcode?: string | null; price: string; compareAtPrice: string | null; taxable: boolean; selectedOptions: Array<{ name: string; value: string }>; inventoryItem: { tracked: boolean; requiresShipping: boolean; countryCodeOfOrigin: string | null; harmonizedSystemCode: string | null; unitCost: { amount: string } | null } };
     const prodRes = await shopifyGraphql<{ data?: { product?: { id: string; title: string; handle: string; status: string; options: Array<{ name: string; optionValues: Array<{ name: string }> }>; variants: { nodes: PV[] } } | null } }>(shop, token,
-      `query($id:ID!){ product(id:$id){ id title handle status options { name optionValues { name } } variants(first:100){ nodes { id title sku price compareAtPrice taxable selectedOptions { name value } inventoryItem { tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode unitCost { amount } } } } } }`,
+      `query($id:ID!){ product(id:$id){ id title handle status options { name optionValues { name } } variants(first:100){ nodes { id title sku barcode price compareAtPrice taxable selectedOptions { name value } inventoryItem { tracked requiresShipping countryCodeOfOrigin harmonizedSystemCode unitCost { amount } } } } } }`,
       { id: productGid }).catch(() => null);
     const product = prodRes?.data?.product;
     if (!product) return jsonResponse({ ok: false, error: "Couldn't read the Regular product from Shopify." });
@@ -9426,7 +9426,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       }
       rows[idx] = {
         ...row,
-        ...(tallVariants.length ? { sku: tallVariants.map((v) => v.sku ?? "").join("\n") } : {}),
+        ...(tallVariants.length ? { sku: tallVariants.map((v) => v.sku ?? "").join("\n"), barcode: tallVariants.map((v) => v.barcode ?? "").join("\n") } : {}),
         [COL_ROW_SHOPIFY_PRODUCT_ID]: tallId,
         [COL_ROW_SHOPIFY_HANDLE]: product.handle ?? "",
         [COL_ROW_SHOPIFY_CREATED_AT]: new Date().toISOString(),
