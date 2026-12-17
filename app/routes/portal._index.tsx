@@ -648,7 +648,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   for (const o of factoryRows) {
     openOrderIds.add(String(o.id));
     const t = String(o.productTitle ?? "").trim().toLowerCase();
-    if (t) openOrderTitles.add(t);
+    if (t) { openOrderTitles.add(t); openOrderTitles.add(foLooseTitle(t)); }
   }
   for (const o of rows) {
     const pid = String(o.productId ?? "").trim();
@@ -689,7 +689,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       const linkedOrderId = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
       if (linkedOrderId && openOrderIds.has(linkedOrderId)) return;
       const rowTitle = (row.name ?? "").trim().toLowerCase();
-      if (rowTitle && openOrderTitles.has(rowTitle)) return;
+      if (rowTitle && (openOrderTitles.has(rowTitle) || openOrderTitles.has(foLooseTitle(rowTitle)))) return;
       const bySize: Record<string, number> = {};
       for (const [col, label] of FACTORY_COLLECTION_SIZE_COLS) {
         const qty = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
@@ -759,6 +759,13 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
 
+// Loose product-name match for FO de-duplication (Koku 17 Dec 2026): the sheet
+// said "Remi Pants Evening Blue - Tall" while the order is "Remi Pant Evening
+// Blue - Tall" — same product, so it must not show twice. Lower-case, "pants"
+// → "pant", spaces around "-" and runs of spaces folded.
+function foLooseTitle(t: string): string {
+  return String(t ?? "").toLowerCase().replace(/\bpants\b/g, "pant").replace(/\s*-\s*/g, " - ").replace(/\s+/g, " ").trim();
+}
 type FactoryPrio = { stock: number; perDay: number; days: number | null; perDay3?: number; perDay7: number; perDay30: number; perDay90?: number; sale: boolean; sizeStock?: Record<string, number> };
 // Who may open and use Factory Operations: the Super Admin, or any user whose
 // "Factory Operations" box is ticked in Settings → Users → Page access.
