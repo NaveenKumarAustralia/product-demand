@@ -202,6 +202,9 @@ type FactoryOpsOrder = {
   collectionId: number | null;
   collectionName: string | null;
   productId: string;
+  // Cutting can't be given while this is set (Koku 17 Dec 2026): the cost
+  // info Aisling's daily cut record needs is missing. Says what's missing.
+  costBlocker?: string | null;
   productTitle: string;
   productImageUrl: string | null;
   supplier: string;
@@ -638,6 +641,37 @@ function factoryNormalizeSize(raw: string): string {
   return v;
 }
 
+// Koku 17 Dec 2026: a cut only counts in Aisling (daily cut record / costing)
+// when the product has both a price and a fabric + stitching cost breakdown.
+// Returns what's missing, or null when it's all there.
+function factoryCostBlockerFor(title: string, lookup: ReturnType<typeof buildStyleCostLookup>): string | null {
+  const t = String(title ?? "").trim();
+  if (!t || NON_GARMENT_RE.test(t)) return null;
+  const price = lookup.costForTitle(t);
+  const b = lookup.fabricBreakdownForTitle(t);
+  const variable = b ? b.fabricCost + b.stitching + b.zipButtons + b.liningTrim : 0;
+  if (price > 0 && variable > 0) return null;
+  if (price > 0) return "It has a price but no fabric / stitching cost breakdown (manual price, or the style or fabric isn't set).";
+  return lookup.blockerForTitle(t).detail || "No price could be worked out for this product.";
+}
+async function factoryCutBlockerForKey(orderKey: string, fallbackTitle: string): Promise<string | null> {
+  try {
+    let title = fallbackTitle;
+    if (orderKey.startsWith("r:")) {
+      const o = await prisma.supplierOrder.findUnique({ where: { id: Number(orderKey.slice(2)) || 0 }, select: { productTitle: true } });
+      title = o?.productTitle ?? title;
+    }
+    return factoryCostBlockerFor(title, await factoryCostLookup());
+  } catch (e) {
+    console.warn("[factory cut cost check] skipped:", e);
+    return null;
+  }
+}
+async function factoryCostLookup() {
+  const productInfo = await loadProductInfoForAction();
+  const sheets = await loadManualFabricSheetsForAction();
+  return buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(sheets)));
+}
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
@@ -834,6 +868,11 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       o.fabricImageUrl = (pid && fabricByPid.get(pid)) || fabricByTitle.get(o.productTitle.trim().toLowerCase()) || null;
     }
   }
+  // Missing cost info → can't be given for cutting (shown on the row + popup).
+  try {
+    const lookup = await factoryCostLookup();
+    for (const o of orders) if (o.supplierStatus === "on_order" || o.supplierStatus === "on_cutting" || o.source === "collection") o.costBlocker = factoryCostBlockerFor(o.productTitle, lookup);
+  } catch (e) { console.warn("[factory cost check] skipped:", e); }
   // Orders with no quantities at all are empty rows — leave them out.
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise };
 }
@@ -6313,6 +6352,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     try { sizes = JSON.parse(String(form.get("sizes") ?? "{}")); } catch { sizes = {}; }
     if (!orderKey || !name) return Response.json({ ok: false, error: "Pick a master" }, { status: 400 });
     const stage = factoryStageOf(form.get("stage"));
+    if (stage === "cutting") {
+      const blocker = await factoryCutBlockerForKey(orderKey, String(form.get("productTitle") ?? ""));
+      if (blocker) return Response.json({ ok: false, error: `Information missing — can't give for cutting: ${blocker}` }, { status: 400 });
+    }
     const map = await loadFactoryCutting(stage);
     const at = new Date().toISOString();
     const byOrder = { ...(map[orderKey] ?? {}) };
@@ -6344,6 +6387,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const map = await loadFactoryCutting(stage);
     const list = [...(map[orderKey]?.[size] ?? [])];
     if (intent === "factory_cut_assign") {
+      if (stage === "cutting") {
+        const blocker = await factoryCutBlockerForKey(orderKey, String(form.get("productTitle") ?? ""));
+        if (blocker) return Response.json({ ok: false, error: `Information missing — can't give for cutting: ${blocker}` }, { status: 400 });
+      }
       const qty = Math.floor(Number(form.get("qty")));
       const name = String(form.get("name") ?? "").trim();
       const staffId = Number(form.get("staffId")) || 0;
@@ -44372,8 +44419,11 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
   }, [stitching, order.productTitle]);
   const rateOf = (w: "inhouse" | "outside") => rateFetcher.data?.[w] ?? null;
   const busy = fetcher.state !== "idle";
+  // Koku 17 Dec 2026: cutting can't be given while cost info is missing —
+  // the cut wouldn't count in Aisling's daily cut record.
+  const costBlocked = stage === "cutting" ? (order.costBlocker ?? null) : null;
   const give = () => {
-    if (!chosen || !givePcs || needWhere) return;
+    if (!chosen || !givePcs || needWhere || costBlocked) return;
     submitPortalCell(fetcher, { intent: "factory_cut_assign_all", stage, orderKey: order.key, productTitle: order.productTitle, staffId: chosen.id, name: chosen.full_name, sizes: JSON.stringify(giveMap), ...(stitching ? { where } : {}) });
     setStaffId("");
   };
@@ -44632,17 +44682,26 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                       : <span style={{ fontSize: 13, color: "#b91c1c" }}>{rateFetcher.state !== "idle" ? "Loading rate…" : "No stitching rate set in Product Information"}</span>)}
                   </div>
                 )}
+                {costBlocked ? (
+                  <div style={{ background: "#fef2f2", border: "2px solid #dc2626", borderRadius: 12, padding: "12px 14px", color: "#7f1d1d" }}>
+                    <div style={{ fontSize: 16, fontWeight: 900 }}>⚠ Information missing — can't give for cutting yet</div>
+                    <div style={{ fontSize: 14, marginTop: 4 }}>{costBlocked}</div>
+                    <div style={{ fontSize: 13, marginTop: 6, color: "#991b1b" }}>
+                      Fill it in first, otherwise this cut won't be recorded in Aisling: set the style / fabric on the <strong>Price ₹</strong> cell of this order (Existing Products Restock or Collections), or the stitching cost and average meters in <a href="/portal?page=productinfo" style={{ color: "#991b1b", fontWeight: 800 }}>Product Information</a>.
+                    </div>
+                  </div>
+                ) : null}
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, paddingTop: 4, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 14, color: "#4b5563" }}>
                     {givePcs ? <>Giving <strong style={{ color: "#111827" }}>{Object.entries(giveMap).map(([sz, n]) => `${sz} ${n}`).join(" · ")}</strong> = <strong style={{ color: "#111827" }}>{givePcs} pcs</strong></> : "Tap a size above"}
                   </span>
-                  <button type="button" disabled={busy || !chosen || !givePcs || needWhere} onClick={give} style={{ minHeight: 60, padding: "0 28px", border: "none", borderRadius: 12, background: chosen && givePcs && !needWhere ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 19, fontWeight: 800, cursor: chosen && givePcs && !needWhere ? "pointer" : "default" }}>
-                    {busy ? "Saving…" : !givePcs ? "Tap the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : needWhere ? "Pick In-house or Outside" : `Give ${givePcs} pcs to ${chosen.full_name}`}
+                  <button type="button" disabled={busy || !chosen || !givePcs || needWhere || !!costBlocked} onClick={give} style={{ minHeight: 60, padding: "0 28px", border: "none", borderRadius: 12, background: chosen && givePcs && !needWhere && !costBlocked ? "#0f766e" : "#9ca3af", color: "#fff", fontSize: 19, fontWeight: 800, cursor: chosen && givePcs && !needWhere ? "pointer" : "default" }}>
+                    {busy ? "Saving…" : costBlocked ? "Fill the missing info first" : !givePcs ? "Tap the sizes to give" : !chosen ? `Pick who gets ${givePcs} pcs` : needWhere ? "Pick In-house or Outside" : `Give ${givePcs} pcs to ${chosen.full_name}`}
                   </button>
                 </div>
               </div>
             )) : null}
-            {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{fetcher.data.error}</div> : null}
+            {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 15, fontWeight: 700 }}>{fetcher.data.error}</div> : null}
 
             {/* Already given: one tile per hand-over (like the size cards).
                 Tap a tile = that batch is back (tap again to undo). The last
@@ -45069,6 +45128,11 @@ function FactoryOrderTable({
                     <a href={`/portal?page=collections&collectionId=${o.collectionId}`} style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700, textDecoration: "none" }} title="Open this collection">
                       Collection{o.collectionName ? ` · ${o.collectionName}` : ""}
                     </a>
+                  ) : null}
+                  {cutting && (cutting.stage ?? "cutting") === "cutting" && o.costBlocker ? (
+                    <div title={o.costBlocker} style={{ marginTop: 4, fontSize: 11, fontWeight: 800, color: "#fff", background: "#dc2626", borderRadius: 6, padding: "2px 6px", display: "inline-block" }}>
+                      ⚠ Info missing
+                    </div>
                   ) : null}
                   {/* Shopify stock / sold dropdown — just the arrow in the bottom-right
                       corner, same as the Existing Products Restock SKU cell. */}
