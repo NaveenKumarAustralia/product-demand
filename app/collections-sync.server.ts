@@ -185,6 +185,13 @@ export async function pullShopifyProductFields(shop: string, accessToken: string
       pulled.publishAt = future ? new Date(future).toISOString() : "";
     }
   } catch { /* no permission yet — leave publishing untouched */ }
+  // A Length row ("…#length=Tall") shares the product with the Regular row:
+  // only its own codes / name / price / status come over — never the product's
+  // pictures, description, tags or SEO (those belong to the row itself).
+  if (group) {
+    const keep = new Set(["name", "sku", "barcode", "price", "compareAtPrice", K_STATUS]);
+    for (const k of Object.keys(pulled)) if (!keep.has(k)) delete pulled[k];
+  }
   return pulled;
 }
 
