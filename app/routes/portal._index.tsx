@@ -34723,9 +34723,10 @@ function CombinedFabricStockPanel({
   const pinAssignments = useMemo(() => computeFabricPinAssignments(productInfo), [productInfo]);
   // Pending on-order products per fabric (reserved meters + item list), fetched
   // once — powers the "N on order" click-through badge on each row.
-  const pendingFetcher = useFetcher<{ ok?: boolean; byKey?: Record<string, FabricPendingInfo> }>();
+  const pendingFetcher = useFetcher<{ ok?: boolean; byKey?: Record<string, FabricPendingInfo>; stylesByKey?: Record<string, Array<{ styleId: string; styleName: string; avg: number }>> }>();
   useEffect(() => { pendingFetcher.load("/api/reorder-fabric?pending=1"); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
   const pendingByKey = pendingFetcher.data?.byKey ?? {};
+  const madeStylesByKey = pendingFetcher.data?.stylesByKey ?? {};
 
   const totalInStock = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.inStock?.value), 0);
   const totalOnOrder = filteredRows.reduce((sum, entry) => sum + parseFabricNumberCell(entry.cells.onOrder?.value), 0);
@@ -34910,6 +34911,7 @@ function CombinedFabricStockPanel({
                   threadCounts={threadCounts}
                   pinAssignments={pinAssignments}
                   pendingByKey={pendingByKey}
+                  madeStylesByKey={madeStylesByKey}
                   onMarkDeleted={markRowDeleted}
                 />
               ))}
@@ -34974,6 +34976,7 @@ function CombinedFabricRow({
   threadCounts,
   pinAssignments,
   pendingByKey,
+  madeStylesByKey,
   onMarkDeleted,
 }: {
   entry: UnifiedFabricRowEntry;
@@ -34988,6 +34991,7 @@ function CombinedFabricRow({
   threadCounts: Map<string, { total: number; unread: number }>;
   pinAssignments: Map<string, Array<{ styleId: string; styleName: string; meters: string }>>;
   pendingByKey: Record<string, FabricPendingInfo>;
+  madeStylesByKey?: Record<string, Array<{ styleId: string; styleName: string; avg: number }>>;
   onMarkDeleted: (gid: string, rowIndex: number) => void;
 }) {
   const primaryGid = entry.primarySheet.gid;
@@ -34997,8 +35001,13 @@ function CombinedFabricRow({
   const fabricName = entry.cells.name?.value ?? "";
   // Styles the fabric picks have assigned to THIS row (for the Products popup).
   const rowFabricKey = `${(entry.primarySheet.name ?? "").trim().toLowerCase()}::${fabricName.trim().toLowerCase()}`;
-  const autoStyles = pinAssignments.get(rowFabricKey) ?? [];
-  const rowPending = pendingByKey[fabricTypedKey(entry.primarySheet.name ?? "", fabricName, entry.cells.fabricType?.value ?? "")];
+  // Koku 17 Dec 2026: the styles actually MADE in this exact fabric (print +
+  // base type, e.g. Indienne 40x40 — not its 60x60 / Rayon twin), worked out
+  // from Collections and orders. Listed automatically; staff only type meters.
+  const rowTypedKey = fabricTypedKey(entry.primarySheet.name ?? "", fabricName, entry.cells.fabricType?.value ?? "");
+  void pinAssignments; void rowFabricKey;
+  const autoStyles = (madeStylesByKey?.[rowTypedKey] ?? []).map((x) => ({ styleId: x.styleId, styleName: x.styleName, meters: "", avg: x.avg }));
+  const rowPending = pendingByKey[rowTypedKey];
   const moveTargets = sheets.filter((item) => item.gid !== primaryGid && !isHiddenFabricSheet(item.name));
   return (
     <tr style={{ ...s.row, ...(rowHeights[rowHeightKey] ? { height: rowHeights[rowHeightKey] } : {}) }}>
@@ -35343,7 +35352,7 @@ function FabricCell({
   fabricSettings: FabricSettings;
   productInfo: ProductInfo;
   users: PortalUser[];
-  autoStyles?: Array<{ styleId: string; styleName: string; meters: string }>;
+  autoStyles?: Array<{ styleId: string; styleName: string; meters: string; avg?: number }>;
   pending?: FabricPendingInfo;
 }) {
   // Each cell gets its OWN fetcher. A single shared fetcher (the old prop)
@@ -36500,14 +36509,24 @@ function FabricProductsCell({
   fabricImageUrl: string;
   fabricName: string;
   productInfo: ProductInfo;
-  autoStyles?: Array<{ styleId: string; styleName: string; meters: string }>;
+  autoStyles?: Array<{ styleId: string; styleName: string; meters: string; avg?: number }>;
   onDraftChange: (value: string) => void;
   onSave: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [items, setItems] = useState<FabricStyleUsage[]>(() => parseFabricStyleUsage(value));
-  useEffect(() => setItems(parseFabricStyleUsage(value)), [value]);
+  // Saved styles + the styles MADE in this fabric that aren't saved yet (Koku
+  // 17 Dec 2026): listed automatically with meters empty, so staff only type
+  // the meters. Nothing is saved until they press Save.
+  const withMade = (v: string): FabricStyleUsage[] => {
+    const saved = parseFabricStyleUsage(v);
+    const extra = (autoStyles ?? []).filter((a) => !saved.some((it) => it.styleId === a.styleId)).map((a) => ({ styleId: a.styleId, styleName: a.styleName, meters: "", auto: true }));
+    return [...saved, ...extra];
+  };
+  const avgFor = (styleId: string) => (autoStyles ?? []).find((a) => a.styleId === styleId)?.avg ?? 0;
+  const [items, setItems] = useState<FabricStyleUsage[]>(() => withMade(value));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => setItems(withMade(value)), [value, autoStyles?.length]);
   const options = productInfoStyleSearchOptions(productInfo);
   // Add the products assigned to this fabric (by the fabric picks) that aren't
   // already listed, defaulting meters to the style average. Never overwrites a
@@ -36531,7 +36550,7 @@ function FabricProductsCell({
         )
         .slice(0, 8)
     : [];
-  const previewItems = parseFabricStyleUsage(value);
+  const previewItems = withMade(value);
   const sortedPreviewItems = previewItems.slice().sort(compareFabricStyleUsage);
   const sortedItems = items.slice().sort(compareFabricStyleUsage);
   const hasChanges = originalValue && originalValue !== value;
@@ -36554,7 +36573,7 @@ function FabricProductsCell({
         type="button"
         style={sortedPreviewItems.length ? s.fabricProductsButton : s.fabricProductsEmptyButton}
         onClick={() => {
-          setItems(parseFabricStyleUsage(value));
+          setItems(withMade(value));
           setQuery("");
           setOpen(true);
         }}
@@ -36562,8 +36581,8 @@ function FabricProductsCell({
         {sortedPreviewItems.length ? (
           <>
             {sortedPreviewItems.slice(0, 5).map((item) => (
-              <span key={`${item.styleId}-${item.styleName}`} style={s.fabricProductChip}>
-                {item.styleName}{item.meters ? ` ${item.meters}m` : ""}
+              <span key={`${item.styleId}-${item.styleName}`} style={{ ...s.fabricProductChip, ...(!item.meters ? { background: "#fef3c7", color: "#92400e" } : {}) }} title={item.meters ? undefined : "Made in this fabric — meters not entered yet"}>
+                {item.styleName}{item.meters ? ` ${item.meters}m` : " · ? m"}
               </span>
             ))}
             {sortedPreviewItems.length > 5 && <span style={s.fabricProductMore}>Show more</span>}
@@ -36662,6 +36681,7 @@ function FabricProductsCell({
                               step="0.01"
                               className="no-number-spinner"
                               value={item.meters}
+                              placeholder={avgFor(item.styleId) ? `avg ${avgFor(item.styleId)}` : "meters"}
                               onChange={(event) => {
                                 const meters = event.currentTarget.value;
                                 setItems((current) => current.map((currentItem, currentIndex) => currentIndex === itemIndex ? { ...currentItem, meters } : currentItem));

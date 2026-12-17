@@ -13,6 +13,20 @@ import prisma from "../db.server";
 
 const FABRIC_MANUAL_SHEETS_KEY = "production-portal-fabric-manual-sheets-v1";
 const PRODUCT_INFO_KEY = "production-portal-product-info-v2";
+// Collections → which fabric each collection's print was attached to
+// ({ [collectionId]: { [fabricNameLower]: fabricPickKey } }).
+const COLLECTION_FABRIC_LINK_KEY = "collections-fabric-link-v1";
+// "Remi Pants X" vs "Remi Pant X" are the same product (same as the FO).
+const looseTitle = (t: string) => String(t ?? "").toLowerCase().replace(/\bpants\b/g, "pant").replace(/\s*-\s*/g, " - ").replace(/\s+/g, " ").trim();
+// Base-fabric words in a collection's name ("Indienne 40x40", "Verdant Rayon").
+const collectionTypeHints = (name: string): string[] => {
+  const n = String(name ?? "").toLowerCase();
+  const out: string[] = [];
+  const m = n.match(/(\d{2})\s*[x\/]\s*(\d{2})/);
+  if (m) out.push(`${m[1]}x${m[2]}`);
+  for (const w of ["rayon", "voil", "corduroy", "velvet", "twill", "seersucker", "lattha", "sheeting"]) if (n.includes(w)) out.push(w);
+  return out;
+};
 const COMBINED_FABRIC_ON_ORDER_GID = "759049382";
 const HIDDEN_FABRIC_SHEET_NAMES = new Set(["new fabric on order", "fabric on order"]);
 const normName = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
@@ -175,7 +189,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   try {
     // Fabric sheets (small blob). Product-info: pull ONLY style id/name + the two
     // override maps via jsonb, so the 33MB image blob never crosses into JS.
-    const [fabricRow, piRows, openOrders] = await Promise.all([
+    const [fabricRow, piRows, openOrders, collTitleRows, linkRow] = await Promise.all([
       prisma.portalSetting.findUnique({ where: { key: FABRIC_MANUAL_SHEETS_KEY }, select: { value: true } }),
       prisma.$queryRawUnsafe<Array<{ categories: unknown; tfo: unknown; tso: unknown }>>(
         `SELECT
@@ -195,6 +209,15 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         where: { status: "open", supplierStatus: "on_order", fabricConsumed: false },
         select: { productTitle: true, totalQty: true, lines: { select: { qtyOrdered: true } } },
       }).catch(() => [] as Array<{ productTitle: string; totalQty: number; lines: Array<{ qtyOrdered: number }> }>),
+      // Every product name in every Collections sheet, with its collection — the
+      // system already knows "Demi Top Indienne" was made in "Indienne 40x40".
+      prisma.$queryRawUnsafe<Array<{ cid: number; cname: string; title: string }>>(
+        `SELECT c.id AS cid, c.name AS cname, r->>'name' AS title
+           FROM "Collection" c
+           CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c.rows::jsonb) = 'array' THEN c.rows::jsonb ELSE '[]'::jsonb END) r
+          WHERE c.kind = 'collection' AND COALESCE(r->>'name', '') <> ''`,
+      ).catch(() => [] as Array<{ cid: number; cname: string; title: string }>),
+      prisma.portalSetting.findUnique({ where: { key: COLLECTION_FABRIC_LINK_KEY }, select: { value: true } }).catch(() => null),
     ]);
 
     const sheets = normalizeSheets(fabricRow?.value);
@@ -272,8 +295,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // Resolve the product's style from its title (longest style-name prefix wins).
     const pi = piRows[0] ?? { categories: [], tfo: {}, tso: {} };
     const cats = (Array.isArray(pi.categories) ? pi.categories : []) as Array<{ styles?: Array<{ id?: string; name?: string }> }>;
-    const styleList: Array<{ n: string; id: string }> = [];
-    for (const cat of cats) for (const st of cat.styles ?? []) { const n = String(st?.name ?? "").trim().toLowerCase(); if (n) styleList.push({ n, id: String(st?.id ?? "") }); }
+    const styleList: Array<{ n: string; id: string; name: string }> = [];
+    for (const cat of cats) for (const st of cat.styles ?? []) { const n = String(st?.name ?? "").trim().toLowerCase(); if (n) styleList.push({ n, id: String(st?.id ?? ""), name: String(st?.name ?? "").trim() }); }
     styleList.sort((a, b) => b.n.length - a.n.length);
     const tso = (pi.tso ?? {}) as Record<string, string>;
     const tfo = (pi.tfo ?? {}) as Record<string, string>;
@@ -308,12 +331,51 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     // AND whose Products list has this product's style; then name-only; then
     // style-only. Within the best tier: the single match, or the single one
     // that has stock. Otherwise leave it for a manual pick.
+    // Collections knowledge (Koku 17 Dec 2026): the collection(s) a product is
+    // in, the fabric attached to that collection's print, and the base fabric in
+    // the collection's name ("Indienne 40x40" → 40x40).
+    const collsByTitle = new Map<string, Array<{ cid: number; cname: string }>>();
+    for (const r of collTitleRows ?? []) {
+      const k = looseTitle(r.title);
+      if (!k) continue;
+      const arr = collsByTitle.get(k) ?? [];
+      if (!arr.some((x) => x.cid === r.cid)) arr.push({ cid: Number(r.cid), cname: String(r.cname ?? "") });
+      collsByTitle.set(k, arr);
+    }
+    const linkMap = (linkRow?.value && typeof linkRow.value === "object" && !Array.isArray(linkRow.value)) ? linkRow.value as Record<string, Record<string, string>> : {};
+    const resolvePickKey = (raw: string): string => {
+      const k = String(raw ?? "").trim().toLowerCase();
+      if (!k) return "";
+      if (merged.has(k)) return k;
+      return pickKeyToKey.get(k) ?? pickKeyToKey.get(mergeKeyOf(k)) ?? "";
+    };
+    const fromCollections = (tl: string, tier: Merged[]): string => {
+      const colls = collsByTitle.get(looseTitle(tl)) ?? [];
+      if (!colls.length) return "";
+      // 1) The fabric attached to the collection for the print in this title.
+      for (const c of colls) {
+        for (const [fname, fkey] of Object.entries(linkMap[String(c.cid)] ?? {})) {
+          if (!nameInTitle(fname, tl)) continue;
+          const key = resolvePickKey(fkey);
+          if (key) return key;
+        }
+      }
+      // 2) The base fabric in the collection's name, among this print's fabrics.
+      const hints = [...new Set(colls.flatMap((c) => collectionTypeHints(c.cname)))];
+      if (hints.length && tier.length) {
+        const hit = tier.filter((c) => { const t = c.fabricType.toLowerCase().replace(/\s+/g, ""); return hints.some((h) => t.includes(h)); });
+        if (hit.length === 1) return hit[0].key;
+      }
+      return "";
+    };
     const autoPick = (sid: string | null, tl: string): string => {
       const all = [...merged.values()];
       const both = all.filter((c) => !!sid && c.styleIds.has(sid) && nameInTitle(c.name, tl));
       const nameOnly = all.filter((c) => nameInTitle(c.name, tl));
       const styleOnly = all.filter((c) => !!sid && c.styleIds.has(sid));
       const tier = both.length ? both : nameOnly.length ? nameOnly : styleOnly;
+      const known = fromCollections(tl, nameOnly.length ? nameOnly : tier);
+      if (known) return known;
       if (tier.length === 1) return tier[0].key;
       const withStock = tier.filter((c) => c.inStock > 0);
       return withStock.length === 1 ? withStock[0].key : "";
@@ -354,6 +416,28 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
 
     if (pendingMode) {
+      // Styles made in each fabric (Koku 17 Dec 2026): every Collections product
+      // whose fabric resolves to it, so the Fabric-in-Stock "Products" list fills
+      // itself and staff only type the meters.
+      const stylesByKey: Record<string, Array<{ styleId: string; styleName: string; avg: number }>> = {};
+      const styleOf = (tl: string) => {
+        const ovId = tso[tl];
+        return (ovId ? styleList.find((s) => s.id === ovId) : null) ?? styleList.find((s) => tl === s.n || tl.startsWith(s.n + " ")) ?? styleList.find((s) => styleNameMatchesTitle(tl, s.n)) ?? null;
+      };
+      const seenTitle = new Set<string>();
+      for (const t of [...(collTitleRows ?? []).map((r) => r.title), ...openOrders.map((o) => o.productTitle ?? "")]) {
+        const tl = String(t ?? "").trim().toLowerCase();
+        if (!tl || seenTitle.has(tl)) continue;
+        seenTitle.add(tl);
+        const st = styleOf(tl);
+        if (!st?.id) continue;
+        const pinRaw = String(tfo[tl] ?? "").trim().toLowerCase();
+        const pin = pickKeyToKey.get(pinRaw) ?? pickKeyToKey.get(mergeKeyOf(pinRaw)) ?? "";
+        const key = pin && merged.has(pin) ? pin : autoPick(st.id, tl);
+        if (!key) continue;
+        const arr = stylesByKey[key] ?? (stylesByKey[key] = []);
+        if (!arr.some((x) => x.styleId === st.id)) arr.push({ styleId: st.id, styleName: st.name || st.n, avg: styleAvg.get(st.id) ?? 0 });
+      }
       // One entry per fabric that has any pending on-order product.
       const byKey: Record<string, { name: string; fabricType: string; inStock: number; reserved: number; available: number; items: Array<{ title: string; qty: number; meters: number }> }> = {};
       for (const [key, items] of itemsByKey) {
@@ -367,7 +451,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         const list = [...merged2.values()].sort((a, b) => b.meters - a.meters);
         byKey[key] = { name: fab.name, fabricType: fab.fabricType, inStock: Math.round(fab.inStock), reserved: Math.round(fab.reserved), available: Math.round(fab.inStock - fab.reserved), items: list };
       }
-      return Response.json({ ok: true, byKey });
+      return Response.json({ ok: true, byKey, stylesByKey });
     }
 
     const nameMatched = new Set<string>();
