@@ -9,7 +9,7 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs, MetaFunction } from "react-router";
 import { useFetcher, useLoaderData } from "react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ATT_FACES_KEY, attGet, attKiosk, attPunch, attSet, attStaff, attTodayPunches, type AttFaces } from "../attendance.server";
+import { ATT_FACES_KEY, ATT_PINS_KEY, attGet, attKiosk, attPunch, attSet, attStaff, attTodayPunches, type AttFaces } from "../attendance.server";
 
 export const meta: MetaFunction = () => [{ title: "Attendance" }, { name: "viewport", content: "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" }];
 
@@ -25,7 +25,7 @@ export async function loader({ params }: LoaderFunctionArgs) {
   return {
     faces: Object.entries(faces && typeof faces === "object" ? faces : {}).map(([id, f]) => ({ id: Number(id), name: f.name, d: f.d })),
     staff: staff.map((m) => ({ id: m.id, name: m.full_name, dept: m.department || m.employee_type || "" })).sort((a, b) => a.name.localeCompare(b.name)),
-    today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind })),
+    today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind, pin: p.by === "PIN" })),
   };
 }
 
@@ -42,6 +42,18 @@ export async function action({ request, params }: ActionFunctionArgs) {
     const dist = Number(form.get("dist"));
     const { punch, repeat } = await attPunch(staffId, f.name, Number.isFinite(dist) ? dist : undefined, "iPad");
     return Response.json({ ok: true, punch, repeat });
+  }
+  if (intent === "punch_pin") {
+    // Face not read → the person's own 4-digit PIN. Marked "PIN" in reports.
+    const pin = String(form.get("staffPin") ?? "").trim();
+    const pins = await attGet<Record<string, string>>(ATT_PINS_KEY, {});
+    const id = Object.entries(pins ?? {}).find(([, p]) => p === pin)?.[0];
+    if (!/^\d{4}$/.test(pin) || !id) return Response.json({ ok: false, error: "Wrong PIN" });
+    const staff = await attStaff();
+    const m = staff.find((x) => x.id === Number(id));
+    if (!m) return Response.json({ ok: false, error: "Wrong PIN" });
+    const { punch, repeat } = await attPunch(m.id, m.full_name, undefined, "PIN");
+    return Response.json({ ok: true, punch, repeat, pin: true });
   }
   // Registering / removing faces needs the PIN.
   if (String(form.get("pin") ?? "") !== k.pin) return Response.json({ ok: false, error: "Wrong PIN" }, { status: 403 });
@@ -106,7 +118,7 @@ function sound(ok: boolean) {
 const dist = (a: number[] | Float32Array, b: number[]) => { let s = 0; for (let i = 0; i < 128; i++) { const x = a[i] - b[i]; s += x * x; } return Math.sqrt(s); };
 const timeOf = (iso: string) => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" });
 
-type Result = { ok: true; name: string; kind: "in" | "out"; at: string; repeat?: boolean } | { ok: false; msg: string };
+type Result = { ok: true; name: string; kind: "in" | "out"; at: string; repeat?: boolean; pin?: boolean } | { ok: false; msg: string };
 
 export default function AttendanceKiosk() {
   const data = useLoaderData<typeof loader>();
@@ -124,7 +136,15 @@ export default function AttendanceKiosk() {
   const [pinText, setPinText] = useState("");
   const [enrolling, setEnrolling] = useState<{ id: number; name: string } | null>(null);
   const [q, setQ] = useState("");
-  const punchF = useFetcher<{ ok: boolean; punch?: { kind: "in" | "out"; at: string; name: string; staffId: number }; repeat?: boolean; error?: string }>();
+  const punchF = useFetcher<{ ok: boolean; punch?: { kind: "in" | "out"; at: string; name: string; staffId: number }; repeat?: boolean; pin?: boolean; error?: string }>();
+  const [pinPad, setPinPad] = useState(false);
+  const [pinDigits, setPinDigits] = useState("");
+  const pressDigit = (d: string) => {
+    unlockAudio();
+    const next = (pinDigits + d).slice(0, 4);
+    setPinDigits(next);
+    if (next.length === 4) { punchF.submit({ intent: "punch_pin", staffPin: next }, { method: "post" }); setPinPad(false); setPinDigits(""); setScanning(true); setProgress(0.6); }
+  };
   const adminF = useFetcher<{ ok: boolean; error?: string }>();
   const pinF = useFetcher<{ ok: boolean; error?: string }>();
   const pinTried = useRef("");
@@ -193,8 +213,8 @@ export default function AttendanceKiosk() {
     if (punchF.state !== "idle" || !punchF.data) return;
     const d = punchF.data;
     if (d.ok && d.punch) {
-      finish({ ok: true, name: d.punch.name, kind: d.punch.kind, at: d.punch.at, repeat: d.repeat });
-      if (!d.repeat) setToday((t) => [...t, { staffId: d.punch!.staffId, name: d.punch!.name, at: d.punch!.at, kind: d.punch!.kind }]);
+      finish({ ok: true, name: d.punch.name, kind: d.punch.kind, at: d.punch.at, repeat: d.repeat, pin: d.pin });
+      if (!d.repeat) setToday((t) => [...t, { staffId: d.punch!.staffId, name: d.punch!.name, at: d.punch!.at, kind: d.punch!.kind, pin: !!d.pin }]);
     } else finish({ ok: false, msg: d.error || "Could not save — try again" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [punchF.state, punchF.data]);
@@ -220,8 +240,8 @@ export default function AttendanceKiosk() {
 
   const R = 150, C = 2 * Math.PI * (R - 8);
   const ring = result ? (result.ok ? "#16a34a" : "#dc2626") : "#14b8a6";
-  const inNow = new Map<number, { name: string; kind: "in" | "out"; at: string; first: string }>();
-  for (const p of today) { const cur = inNow.get(p.staffId); inNow.set(p.staffId, { name: p.name, kind: p.kind, at: p.at, first: cur?.first ?? p.at }); }
+  const inNow = new Map<number, { name: string; kind: "in" | "out"; at: string; first: string; pin: boolean }>();
+  for (const p of today) { const cur = inNow.get(p.staffId); inNow.set(p.staffId, { name: p.name, kind: p.kind, at: p.at, first: cur?.first ?? p.at, pin: (cur?.pin ?? false) || !!p.pin }); }
   const present = [...inNow.values()].sort((a, b) => a.first.localeCompare(b.first));
   const registered = new Set(faces.map((f) => f.id));
 
@@ -243,7 +263,7 @@ export default function AttendanceKiosk() {
           {result?.ok ? (
             <>
               <div style={{ fontSize: 38, fontWeight: 800 }}>{result.name}</div>
-              {result.at && <div style={{ fontSize: 26, color: result.kind === "in" ? "#86efac" : "#fcd34d", fontWeight: 800 }}>{result.kind === "in" ? "IN" : "OUT"} · {timeOf(result.at)}{result.repeat ? " (already done)" : ""}</div>}
+              {result.at && <div style={{ fontSize: 26, color: result.kind === "in" ? "#86efac" : "#fcd34d", fontWeight: 800 }}>{result.kind === "in" ? "IN" : "OUT"} · {timeOf(result.at)}{result.pin ? " · by PIN" : ""}{result.repeat ? " (already done)" : ""}</div>}
             </>
           ) : result ? (
             <div style={{ fontSize: 24, color: "#fecaca", fontWeight: 700, maxWidth: 520 }}>{result.msg}</div>
@@ -261,6 +281,19 @@ export default function AttendanceKiosk() {
           style={{ width: 420, maxWidth: "90vw", height: 110, borderRadius: 30, border: "none", background: ready === "ready" && !scanning ? "#14b8a6" : "#334155", color: "#fff", fontSize: 36, fontWeight: 900, boxShadow: "0 10px 30px rgba(20,184,166,0.35)", cursor: "pointer" }}>
           {scanning ? "…" : "👆 IN / OUT"}
         </button>
+        <button type="button" onClick={() => { unlockAudio(); setPinPad((v) => !v); setPinDigits(""); }} disabled={scanning || !!admin}
+          style={{ background: "transparent", border: "1px solid #475569", color: "#cbd5e1", borderRadius: 14, padding: "10px 22px", fontSize: 18, fontWeight: 700 }}>🔢 Face not working? Use PIN</button>
+        {pinPad && (
+          <div style={{ background: "#1e293b", borderRadius: 18, padding: 16, display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+            <div style={{ display: "flex", gap: 10 }}>{[0, 1, 2, 3].map((i) => <span key={i} style={{ width: 22, height: 22, borderRadius: "50%", background: i < pinDigits.length ? "#14b8a6" : "#334155" }} />)}</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 84px)", gap: 10 }}>
+              {["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✕"].map((k) => (
+                <button key={k} type="button" onClick={() => (k === "⌫" ? setPinDigits((d) => d.slice(0, -1)) : k === "✕" ? (setPinPad(false), setPinDigits("")) : pressDigit(k))}
+                  style={{ height: 70, borderRadius: 16, border: "none", background: "#334155", color: "#fff", fontSize: 30, fontWeight: 800 }}>{k}</button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Right: today's list, or the register panel (⚙ + PIN). */}
@@ -294,7 +327,7 @@ export default function AttendanceKiosk() {
           <div style={{ overflowY: "auto", flex: 1 }}>
             {present.length === 0 ? <div style={{ color: "#6b7280", fontSize: 15 }}>Nobody yet today.</div> : present.map((p) => (
               <div key={p.name} style={{ display: "flex", justifyContent: "space-between", padding: "7px 0", borderBottom: "1px solid #1f2937", fontSize: 16 }}>
-                <span style={{ fontWeight: 700, color: p.kind === "in" ? "#fff" : "#6b7280" }}>{p.kind === "in" ? "🟢" : "⚪"} {p.name}</span>
+                <span style={{ fontWeight: 700, color: p.kind === "in" ? "#fff" : "#6b7280" }}>{p.kind === "in" ? "🟢" : "⚪"} {p.name}{p.pin ? " 🔢" : ""}</span>
                 <span style={{ color: "#9ca3af" }}>{timeOf(p.first)}{p.kind === "out" ? ` – ${timeOf(p.at)}` : ""}</span>
               </div>
             ))}

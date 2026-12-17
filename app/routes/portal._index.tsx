@@ -31,7 +31,7 @@ import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
 import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, pGet, pSet, type PartnerProgress } from "../partner.server";
-import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_SHIFTS_KEY, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
+import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_PINS_KEY, ATT_SHIFTS_KEY, attMakePins, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
 
@@ -601,7 +601,7 @@ type FactoryOpsData = {
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
   partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress };
-  attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }>; shifts: Record<string, { start: string; end: string }> };
+  attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out"; pin?: boolean }>; shifts: Record<string, { start: string; end: string }>; pins: Record<string, string> };
 };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
@@ -705,9 +705,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     .then(([links, progress]) => ({ links: Object.entries(links && typeof links === "object" ? links : {}).map(([token, l]) => ({ token, name: l.name })), progress: progress && typeof progress === "object" ? progress : {} }))
     .catch(() => ({ links: [] as Array<{ token: string; name: string }>, progress: {} as PartnerProgress }));
   // Face attendance (iPad at the gate): link, PIN, who's registered, today's punches.
-  const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches(), attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {})])
-    .then(([k, faces, today, shifts]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind })), shifts: shifts && typeof shifts === "object" ? shifts : {} }))
-    .catch(() => ({ token: "", pin: "", registered: [] as number[], today: [] as Array<{ staffId: number; name: string; at: string; kind: "in" | "out" }>, shifts: {} as Record<string, AttShift> }));
+  const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches(), attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {}), attGet<Record<string, string>>(ATT_PINS_KEY, {})])
+    .then(([k, faces, today, shifts, pins]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind, pin: p.by === "PIN" })), shifts: shifts && typeof shifts === "object" ? shifts : {}, pins: pins && typeof pins === "object" ? pins : {} }))
+    .catch(() => ({ token: "", pin: "", registered: [] as number[], today: [] as Array<{ staffId: number; name: string; at: string; kind: "in" | "out"; pin: boolean }>, shifts: {} as Record<string, AttShift>, pins: {} as Record<string, string> }));
   const notesPromise = loadFactoryJson<Record<string, string>>(FACTORY_NOTES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const qtyChangesPromise = loadFactoryJson<FactoryQtyChangeMap>(FACTORY_QTY_CHANGES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const tasksPromise = loadFactoryJson<string[]>(FACTORY_TASKS_KEY, FACTORY_DEFAULT_TASKS).then((v) => (Array.isArray(v) && v.length ? v : FACTORY_DEFAULT_TASKS));
@@ -6029,6 +6029,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     for (const [t, l] of Object.entries(links ?? {})) if (l.name.toLowerCase() !== name.toLowerCase()) next[t] = l; // one link per partner
     next[randomBytes(18).toString("base64url")] = { name, createdAt: new Date().toISOString() };
     await pSet(PARTNER_LINKS_KEY, next);
+    return Response.json({ ok: true });
+  }
+
+  if (intent === "attendance_pins_make") {
+    // A personal 4-digit PIN for everyone who doesn't have one yet.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const ids = String(form.get("ids") ?? "").split(",").map(Number).filter((n) => n > 0);
+    await attMakePins(ids);
     return Response.json({ ok: true });
   }
 
@@ -44437,8 +44445,8 @@ function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsDat
   const [showShifts, setShowShifts] = useState(false);
   const [sheetMonth, setSheetMonth] = useState(() => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 7));
   const url = att.token && typeof window !== "undefined" ? `${window.location.origin}/attendance/${att.token}` : "";
-  const byPerson = new Map<number, { name: string; first: string; last: string; kind: "in" | "out" }>();
-  for (const p of att.today) { const c = byPerson.get(p.staffId); byPerson.set(p.staffId, { name: p.name, first: c?.first ?? p.at, last: p.at, kind: p.kind }); }
+  const byPerson = new Map<number, { name: string; first: string; last: string; kind: "in" | "out"; pin: boolean }>();
+  for (const p of att.today) { const c = byPerson.get(p.staffId); byPerson.set(p.staffId, { name: p.name, first: c?.first ?? p.at, last: p.at, kind: p.kind, pin: (c?.pin ?? false) || !!p.pin }); }
   const inNow = [...byPerson.values()].filter((p) => p.kind === "in").length;
   const t = (iso: string) => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" });
   const active = staff.filter((m) => (m.status || "Active") === "Active");
@@ -44472,13 +44480,17 @@ function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsDat
           )}
           {showShifts && (
             <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, background: "#fff", padding: 8, marginBottom: 10, maxHeight: 320, overflowY: "auto" }}>
-              <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 6 }}>Each person&rsquo;s start and finish (India time). Default 9:00–18:00. Used for late minutes and half days.</div>
+              <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 6, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <span>Each person&rsquo;s start and finish (India time). Default 9:00–18:30 (factory rules; lunch 1:00–1:30 not counted). Used for late minutes and half days. 🔢 = their own PIN for when the face isn&rsquo;t read (marked PIN in reports).</span>
+                <button type="button" style={btn} disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "attendance_pins_make", ids: active.filter((m) => m.employee_type !== "Fabricator").map((m) => m.id).join(",") })}>🔢 Make PINs for everyone without one</button>
+              </div>
               {active.filter((m) => m.employee_type !== "Fabricator").sort((a, b) => a.full_name.localeCompare(b.full_name)).map((m) => {
-                const sh = att.shifts[String(m.id)] ?? { start: "09:00", end: "18:00" };
+                const sh = att.shifts[String(m.id)] ?? { start: "09:00", end: "18:30" };
                 const save = (start: string, end: string) => submitPortalCell(fetcher, { intent: "attendance_shift_set", staffId: m.id, start, end });
                 return (
                   <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "3px 0", fontSize: 13 }}>
                     <span style={{ width: 200, fontWeight: 700 }}>{m.full_name}</span>
+                    <span style={{ width: 70, fontFamily: "monospace", color: att.pins[String(m.id)] ? "#0f766e" : "#cbd5e1" }} title="Personal PIN for the iPad">🔢 {att.pins[String(m.id)] ?? "—"}</span>
                     <input type="time" defaultValue={sh.start} onBlur={(e) => { if (e.currentTarget.value && e.currentTarget.value !== sh.start) save(e.currentTarget.value, sh.end); }} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "2px 6px" }} />
                     <span>to</span>
                     <input type="time" defaultValue={sh.end} onBlur={(e) => { if (e.currentTarget.value && e.currentTarget.value !== sh.end) save(sh.start, e.currentTarget.value); }} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "2px 6px" }} />
@@ -44490,7 +44502,7 @@ function FactoryAttendancePanel({ att, staff }: { att: NonNullable<FactoryOpsDat
           {byPerson.size === 0 ? <div style={{ fontSize: 13, color: "#6b7280" }}>Nobody has signed in today yet.</div> : (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
               {[...byPerson.values()].sort((a, b) => a.first.localeCompare(b.first)).map((p) => (
-                <span key={p.name} style={{ fontSize: 13, border: "1px solid #e5e7eb", borderRadius: 999, padding: "3px 10px", background: p.kind === "in" ? "#ecfdf5" : "#fff", color: p.kind === "in" ? "#065f46" : "#6b7280" }}>{p.kind === "in" ? "🟢" : "⚪"} {p.name} · {t(p.first)}{p.kind === "out" ? `–${t(p.last)}` : ""}</span>
+                <span key={p.name} style={{ fontSize: 13, border: "1px solid #e5e7eb", borderRadius: 999, padding: "3px 10px", background: p.kind === "in" ? "#ecfdf5" : "#fff", color: p.kind === "in" ? "#065f46" : "#6b7280" }}>{p.kind === "in" ? "🟢" : "⚪"} {p.name} · {t(p.first)}{p.kind === "out" ? `–${t(p.last)}` : ""}{p.pin ? " · 🔢 PIN" : ""}</span>
               ))}
             </div>
           )}

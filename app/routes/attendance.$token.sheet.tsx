@@ -8,7 +8,7 @@
 import type { LoaderFunctionArgs } from "react-router";
 import ExcelJS from "exceljs";
 import prisma from "../db.server";
-import { ATT_DEFAULT_SHIFT, ATT_SHIFTS_KEY, attDay, attGet, attKiosk, attLateCut, attPunchKey, attStaff, indiaDayOf, indiaToday, type AttPunch, type AttShift } from "../attendance.server";
+import { ATT_DEFAULT_SHIFT, ATT_SHIFTS_KEY, attDay, attGet, attKiosk, attLateCut, attLeave, attPunchKey, attStaff, indiaDayOf, indiaToday, type AttPunch, type AttShift } from "../attendance.server";
 
 const STAGE_KEYS = ["factory-cutting-v1", "factory-stitching-v1", "factory-finishing-v1", "factory-checking-v1", "factory-ironing-v1", "factory-labelling-v1", "factory-packing-v1"];
 
@@ -49,42 +49,50 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
     for (let i = 3; i <= days + 2; i++) ws.getColumn(i).width = 6;
     ws.views = [{ state: "frozen", xSplit: 2, ySplit: 1 }];
   };
-  const sAtt = wb.addWorksheet("Attendance"); head(sAtt, ["P", "A", "H"]);
+  const sAtt = wb.addWorksheet("Attendance"); head(sAtt, ["P", "A", "H", "Leave days", "Paid (4)", "Unpaid (up to 3)", "Over 7 (cut ×2)"]);
   const sTime = wb.addWorksheet("Times"); head(sTime, ["Hours"]);
   for (let i = 3; i <= days + 2; i++) sTime.getColumn(i).width = 13;
-  const sLate = wb.addWorksheet("Late"); head(sLate, ["COUNT", "REMOVE 4", "TIME (h)", "REMARK"]);
+  const sLate = wb.addWorksheet("Late"); head(sLate, ["Late ≤10 min", "Late >10 min", "Half-day cuts"]);
   const sWork = wb.addWorksheet("Work"); head(sWork, ["Total pcs"]);
   const fill = (c: string) => ({ type: "pattern" as const, pattern: "solid" as const, fgColor: { argb: c } });
   for (const s of staff) {
     const shift = { ...ATT_DEFAULT_SHIFT, ...(shiftsRaw?.[String(s.id)] ?? {}) };
     const mine = punches.filter((p) => p.staffId === s.id).sort((a, b) => a.at.localeCompare(b.at));
-    let P = 0, A = 0, H = 0, hours = 0, lateDays = 0, pcs = 0;
+    let P = 0, A = 0, H = 0, hours = 0, pcs = 0;
+    const lateMins: number[] = [];
     const att: string[] = [], times: string[] = [], late: Array<number | string> = [], wk: Array<number | string> = [];
+    const pinDays = new Set<number>(); // days a PIN was used instead of the face
     for (let d = 1; d <= days; d++) {
       const ds = dayStr(d);
       if (ds > today) { att.push(""); times.push(""); late.push(""); wk.push(""); continue; }
-      const r = attDay(mine.filter((p) => indiaDayOf(p.at) === ds), shift);
+      const dayP = mine.filter((p) => indiaDayOf(p.at) === ds);
+      if (dayP.some((p) => p.by === "PIN")) pinDays.add(d);
+      const r = attDay(dayP, shift);
       att.push(r.status);
       if (r.status === "P") P++; else if (r.status === "H") H++; else A++;
       hours += r.hours;
-      times.push(r.inAt ? `${r.inAt}–${r.outAt || "?"}` : "");
-      if (r.late > 0) lateDays++;
+      times.push(r.inAt ? `${r.inAt}–${r.outAt || "?"}${pinDays.has(d) ? " PIN" : ""}` : "");
+      if (r.status !== "A") lateMins.push(r.late);
       late.push(r.late > 0 ? r.late : "");
       const w = work.get(`${s.id}|${ds}`) ?? 0;
       pcs += w;
       wk.push(w || "");
     }
-    const cut = attLateCut(lateDays);
+    const cut = attLateCut(lateMins);
+    const lv = attLeave(A, H);
     const shiftTxt = `${shift.start}-${shift.end}`;
-    const ra = sAtt.addRow([s.full_name, shiftTxt, ...att, P, A, H]);
-    att.forEach((v, i) => { const c = ra.getCell(i + 3); c.alignment = { horizontal: "center" }; if (v === "A") c.fill = fill("FFFECACA"); else if (v === "H") c.fill = fill("FFFEF3C7"); });
+    const ra = sAtt.addRow([s.full_name, shiftTxt, ...att, P, A, H, lv.total, lv.paid, lv.unpaid, lv.over || ""]);
+    att.forEach((v, i) => { const c = ra.getCell(i + 3); c.alignment = { horizontal: "center" }; if (v === "A") c.fill = fill("FFFECACA"); else if (v === "H") c.fill = fill("FFFEF3C7"); if (pinDays.has(i + 1)) { c.fill = fill("FFBFDBFE"); c.value = `${v}*`; } });
     sTime.addRow([s.full_name, shiftTxt, ...times, Math.round(hours * 10) / 10]);
-    sLate.addRow([s.full_name, shiftTxt, ...late, lateDays, cut.extra, cut.hours, cut.remark]);
+    sLate.addRow([s.full_name, shiftTxt, ...late, cut.small, cut.big, cut.halfDays || ""]);
     sWork.addRow([s.full_name, shiftTxt, ...wk, pcs]);
   }
   sLate.addRow([]);
-  sLate.addRow(["Rule: first 4 late days free, then ½ hour each.", "", "0–2 h = QUARTER DAY · 2–4.5 h = HALF DAY · more = FULL DAY"]);
+  sLate.addRow(["Rule (from 1 Oct 2025): up to 10 min late is free 4 times a month; a 5th small late or any late over 10 min = half a day's pay."]);
+  sLate.addRow(["Check: Code on Wages s.20 — deductions should be in proportion to the time absent. Have the half-day and ×2 rules checked."]);
   sAtt.addRow([]);
+  sAtt.addRow(["* + blue = that day the PIN was used instead of the face (check it)"]);
+  sAtt.addRow(["Leave: 4 paid a month (dates set by the company), up to 7 in all (3 unpaid); each day past 7 is cut double. Half days count ½. Annual leave (12 days after 12 months) is not counted here."]);
   sAtt.addRow(["P = present (up to 2 h short) · H = half day (3 h or more worked) · A = absent / no scan"]);
   const buf = Buffer.from(await wb.xlsx.writeBuffer());
   return new Response(buf as unknown as BodyInit, {

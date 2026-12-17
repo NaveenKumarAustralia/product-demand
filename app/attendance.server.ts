@@ -65,7 +65,10 @@ export async function attStaff(): Promise<Array<{ id: number; full_name: string;
 // Each person's shift (start / end, India time). Default 09:00–18:00.
 export const ATT_SHIFTS_KEY = "attendance-shifts-v1"; // { [staffId]: { start: "HH:MM", end: "HH:MM" } }
 export type AttShift = { start: string; end: string };
-export const ATT_DEFAULT_SHIFT: AttShift = { start: "09:00", end: "18:00" };
+// Pushkar factory rules (from 1 Oct 2025): 9:00 – 6:30, tea 11:00–11:10 and
+// 4:00–4:10 (paid), lunch 1:00–1:30 (not counted as work).
+export const ATT_DEFAULT_SHIFT: AttShift = { start: "09:00", end: "18:30" };
+const LUNCH = { start: 13 * 60, end: 13 * 60 + 30 };
 const mins = (hhmm: string) => { const [h, m] = hhmm.split(":").map(Number); return (h || 0) * 60 + (m || 0); };
 const indiaMinutesOf = (iso: string) => { const d = new Date(new Date(iso).getTime() + 5.5 * 3600 * 1000); return d.getUTCHours() * 60 + d.getUTCMinutes(); };
 const hhmm = (iso: string) => { const d = new Date(new Date(iso).getTime() + 5.5 * 3600 * 1000); return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`; };
@@ -83,8 +86,10 @@ export function attDay(punches: AttPunch[], shift: AttShift) {
     if (p.kind === "in") open = p.at;
     else if (open) { worked += (new Date(p.at).getTime() - new Date(open).getTime()) / 60000; open = null; }
   }
-  const shiftMins = Math.max(60, mins(shift.end) - mins(shift.start));
+  const lunchIn = (a: number, b: number) => Math.max(0, Math.min(b, LUNCH.end) - Math.max(a, LUNCH.start));
+  const shiftMins = Math.max(60, mins(shift.end) - mins(shift.start) - lunchIn(mins(shift.start), mins(shift.end)));
   if (open && !last) worked = Math.max(worked, mins(shift.end) - indiaMinutesOf(open)); // never scanned out: count to shift end
+  worked -= lunchIn(indiaMinutesOf(first), last ? indiaMinutesOf(last) : mins(shift.end)); // lunch isn't work
   const late = Math.max(0, indiaMinutesOf(first) - mins(shift.start));
   const early = last ? Math.max(0, mins(shift.end) - indiaMinutesOf(last)) : 0;
   const short = Math.max(0, shiftMins - worked);
@@ -94,11 +99,38 @@ export function attDay(punches: AttPunch[], shift: AttShift) {
   return { status: status as "P" | "H" | "A", inAt: hhmm(first), outAt: last ? hhmm(last) : "", hours: Math.round((worked / 60) * 10) / 10, late, early };
 }
 
-// Manoj's late rule: count the late days, first 4 are free, each one after that
-// costs half an hour; the total decides quarter / half / full day cut.
-export function attLateCut(lateDays: number) {
-  const extra = Math.max(0, lateDays - 4);
-  const hours = extra * 0.5;
-  const remark = hours === 0 ? "" : hours <= 2 ? "QUARTER DAY" : hours <= 4.5 ? "HALF DAY" : "FULL DAY";
-  return { extra, hours, remark };
+// Factory late rule (1 Oct 2025): up to 10 min late is allowed 4 times a
+// month; a 5th small late, or any late of more than 10 min = half a day's pay.
+export function attLateCut(lateMinutesByDay: number[]) {
+  const small = lateMinutesByDay.filter((m) => m > 0 && m <= 10).length;
+  const big = lateMinutesByDay.filter((m) => m > 10).length;
+  const halfDays = Math.max(0, small - 4) + big;
+  return { small, big, halfDays };
+}
+
+// Monthly leave rule: 4 paid leaves (dates set by the company), up to 7 in
+// all (the other 3 unpaid); every day past 7 is cut double. Half days count ½.
+export function attLeave(absentDays: number, halfDays: number) {
+  const total = absentDays + halfDays / 2;
+  const paid = Math.min(4, total);
+  const unpaid = Math.min(3, Math.max(0, total - 4));
+  const over = Math.max(0, total - 7);
+  return { total, paid, unpaid, over };
+}
+
+// Personal 4-digit PINs: when the face isn't read, staff type their PIN on
+// the iPad. Punches made that way are marked "PIN" in every report.
+export const ATT_PINS_KEY = "attendance-pins-v1"; // { [staffId]: "1234" }
+export async function attMakePins(staffIds: number[]): Promise<Record<string, string>> {
+  const cur = await attGet<Record<string, string>>(ATT_PINS_KEY, {});
+  const pins: Record<string, string> = { ...(cur && typeof cur === "object" ? cur : {}) };
+  const used = new Set(Object.values(pins));
+  for (const id of staffIds) {
+    if (pins[String(id)]) continue;
+    let pin = "";
+    do { pin = String(1000 + Math.floor(Math.random() * 9000)); } while (used.has(pin));
+    used.add(pin); pins[String(id)] = pin;
+  }
+  await attSet(ATT_PINS_KEY, pins);
+  return pins;
 }
