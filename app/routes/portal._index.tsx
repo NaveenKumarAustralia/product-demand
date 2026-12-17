@@ -30,7 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_BOXES_KEY, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric, type PartnerBoxes } from "../partner.server";
 import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_PINS_KEY, ATT_SHIFTS_KEY, attMakePins, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
@@ -603,7 +603,7 @@ type FactoryOpsData = {
   qtyChanges: FactoryQtyChangeMap;
   notes: Record<string, string>;
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
-  partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress; collections?: PartnerCollections; fabric?: PartnerFabric };
+  partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress; collections?: PartnerCollections; fabric?: PartnerFabric; boxes?: PartnerBoxes; packingLists?: Array<{ id: number; title: string }> };
   attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out"; pin?: boolean }>; shifts: Record<string, { start: string; end: string }>; pins: Record<string, string> };
 };
 
@@ -704,9 +704,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   });
   const logsPromise = loadFactoryJson<FactoryWorkLog[]>(FACTORY_LOG_KEY, []).then((v) => (Array.isArray(v) ? v : []));
   // Outside factories (Holy Fashion…): links + the stage each of their orders is at.
-  const partnersPromise = Promise.all([pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {}), pGet<PartnerCollections>(PARTNER_COLLECTIONS_KEY, {}), pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {})])
-    .then(([links, progress, cols, fabric]) => ({ links: Object.entries(links && typeof links === "object" ? links : {}).map(([token, l]) => ({ token, name: l.name })), progress: progress && typeof progress === "object" ? progress : {}, collections: cols && typeof cols === "object" ? cols : {}, fabric: fabric && typeof fabric === "object" ? fabric : {} }))
-    .catch(() => ({ links: [] as Array<{ token: string; name: string }>, progress: {} as PartnerProgress, collections: {} as PartnerCollections, fabric: {} as PartnerFabric }));
+  const partnersPromise = Promise.all([pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {}), pGet<PartnerCollections>(PARTNER_COLLECTIONS_KEY, {}), pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {}), pGet<PartnerBoxes>(PARTNER_BOXES_KEY, {}),
+    prisma.packingList.findMany({ where: { status: "still_packing", hiddenAt: null }, select: { id: true, title: true, invoiceNumber: true }, orderBy: { id: "desc" }, take: 15 }).catch(() => [])])
+    .then(([links, progress, cols, fabric, boxes, pls]) => ({ boxes: boxes && typeof boxes === "object" ? boxes : {}, packingLists: pls.map((l: { id: number; title: string; invoiceNumber: string | null }) => ({ id: l.id, title: l.invoiceNumber || l.title || `#${l.id}` })), links: Object.entries((links && typeof links === "object" ? links : {}) as Record<string, { name: string }>).map(([token, l]) => ({ token, name: l.name })), progress: progress && typeof progress === "object" ? progress : {}, collections: cols && typeof cols === "object" ? cols : {}, fabric: fabric && typeof fabric === "object" ? fabric : {} }))
+    .catch(() => ({ links: [] as Array<{ token: string; name: string }>, progress: {} as PartnerProgress, collections: {} as PartnerCollections, fabric: {} as PartnerFabric, boxes: {} as PartnerBoxes, packingLists: [] as Array<{ id: number; title: string }> }));
   // Face attendance (iPad at the gate): link, PIN, who's registered, today's punches.
   const attendancePromise = Promise.all([attKiosk(), attGet<AttFaces>(ATT_FACES_KEY, {}), attTodayPunches(), attGet<Record<string, AttShift>>(ATT_SHIFTS_KEY, {}), attGet<Record<string, string>>(ATT_PINS_KEY, {})])
     .then(([k, faces, today, shifts, pins]) => ({ token: k?.token ?? "", pin: k?.pin ?? "", registered: Object.keys(faces && typeof faces === "object" ? faces : {}).map(Number), today: today.map((p) => ({ staffId: p.staffId, name: p.name, at: p.at, kind: p.kind, pin: p.by === "PIN" })), shifts: shifts && typeof shifts === "object" ? shifts : {}, pins: pins && typeof pins === "object" ? pins : {} }))
@@ -914,7 +915,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       const g = given[String(o.collectionId)];
       if (!g) continue;
       o.supplier = g.partner;
-      snap[partnerKey(g.partner)].orders.push({ key: o.key, title: o.productTitle, image: o.productImageUrl, sizes: Object.entries(o.bySize).filter(([, n]) => n > 0).map(([size, qty]) => ({ size, qty })), total: o.total, due: (o.departureDate ?? o.eta ?? "").slice(0, 10), collection: o.collectionName ?? "" });
+      snap[partnerKey(g.partner)].orders.push({ key: o.key, title: o.productTitle, image: o.productImageUrl, productId: o.productId || null, sizes: Object.entries(o.bySize).filter(([, n]) => n > 0).map(([size, qty]) => ({ size, qty })), total: o.total, due: (o.departureDate ?? o.eta ?? "").slice(0, 10), collection: o.collectionName ?? "" });
     }
     pSet(PARTNER_SNAPSHOT_KEY, snap).catch(() => {});
   } catch (e) { console.warn("[partner collections] skipped:", e); }
@@ -6100,6 +6101,41 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       moved++;
     }
     return Response.json({ ok: true, moved });
+  }
+
+  if (intent === "partner_boxes_merge") {
+    // Add an outside factory's packed boxes to one of our packing lists
+    // (Koku 17 Dec 2026). Their box 1, 2… become our next numbers after the
+    // list's own boxes. Super admin only; only lists still being packed.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the super admin can do this" }, { status: 403 });
+    const partner = String(form.get("partner") ?? "").trim();
+    const packingId = Number(form.get("packingId"));
+    const list = packingId ? await prisma.packingList.findUnique({ where: { id: packingId }, select: { id: true, status: true, lines: { select: { boxNumber: true, sortOrder: true } } } }) : null;
+    if (!partner || !list) return Response.json({ ok: false, error: "Pick a packing list" }, { status: 400 });
+    if (list.status !== "still_packing") return Response.json({ ok: false, error: "That packing list is not open for packing" }, { status: 400 });
+    const all = { ...((await pGet<PartnerBoxes>(PARTNER_BOXES_KEY, {})) ?? {}) };
+    const k = partnerKey(partner);
+    const lines = Array.isArray(all[k]) ? all[k].map((l) => ({ ...l })) : [];
+    const todo = lines.filter((l) => !l.merged && Object.values(l.qtys).some((n) => n > 0));
+    if (!todo.length) return Response.json({ ok: false, error: "No new boxes from them" }, { status: 400 });
+    let maxBox = 0;
+    const plLines = list.lines as Array<{ boxNumber: string | null; sortOrder: number }>;
+    for (const l of plLines) { const n = parseInt(String(l.boxNumber ?? "").replace(/[^0-9]/g, ""), 10); if (Number.isFinite(n) && n > maxBox) maxBox = n; }
+    let sort = plLines.reduce((a: number, l) => Math.max(a, l.sortOrder), 0);
+    const theirBoxes = [...new Set(todo.map((l) => l.box))].sort((a, b) => a - b);
+    const numberOf = new Map(theirBoxes.map((b, i) => [b, String(maxBox + i + 1)]));
+    const now = new Date().toISOString();
+    for (const l of [...todo].sort((a, b) => a.box - b.box)) {
+      const boxNumber = numberOf.get(l.box)!;
+      const pid = l.productId ? (/^\d+$/.test(l.productId) ? `gid://shopify/Product/${l.productId}` : l.productId) : null;
+      await prisma.packingListLine.create({ data: { packingListId: list.id, boxNumber, productId: pid, productTitle: l.title || "Untitled product", productImageUrl: l.image, qtys: l.qtys, notes: `Made by ${partner} (their box ${l.box})`, sortOrder: ++sort } });
+      const orig = lines.find((x) => x.id === l.id);
+      if (orig) orig.merged = { packingId: list.id, boxNumber, at: now };
+    }
+    all[k] = lines;
+    await pSet(PARTNER_BOXES_KEY, all);
+    await logActivity(currentUser?.name ?? "Unknown", "Updated", "Packing List", { entityId: String(list.id), entityName: `Added ${theirBoxes.length} boxes from ${partner}` }).catch(() => {});
+    return Response.json({ ok: true, boxes: theirBoxes.length, from: maxBox + 1 });
   }
 
   if (intent === "partner_fabric_add" || intent === "partner_fabric_remove") {
@@ -44654,6 +44690,7 @@ function FactoryPartnerPanel({ partners, orders }: { partners: NonNullable<Facto
       <p style={{ ...fo.sectionNote, margin: "6px 0 0" }}>Give one order with <strong>Made by</strong> on Cutting, or a whole collection below. Their orders show greyed and locked here with their stage; they move them on their link.</p>
       {partners.links.length ? <FactoryPartnerCollections partners={partners} orders={orders} /> : null}
       {partners.links.length ? <FactoryPartnerFabric partners={partners} orders={orders} /> : null}
+      {partners.links.length ? <FactoryPartnerBoxes partners={partners} /> : null}
     </div>
   );
 }
@@ -44708,6 +44745,41 @@ function FactoryPartnerCollections({ partners, orders }: { partners: NonNullable
           })}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+// Boxes an outside factory packed → into one of our packing lists — Koku 17 Dec 2026.
+function FactoryPartnerBoxes({ partners }: { partners: NonNullable<FactoryOpsData["partners"]> }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; boxes?: number; from?: number }>();
+  const [pl, setPl] = useState("");
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "4px 10px", fontSize: 12.5, fontWeight: 700, cursor: "pointer" };
+  return (
+    <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed #cbd5e1", display: "flex", flexDirection: "column", gap: 4 }}>
+      {partners.links.map((l) => {
+        const lines = (partners.boxes ?? {})[l.name.trim().toLowerCase().replace(/\s+/g, " ")] ?? [];
+        const fresh = lines.filter((x) => !x.merged);
+        const boxes = new Set(fresh.map((x) => x.box)).size;
+        const pcs = fresh.reduce((a, x) => a + Object.values(x.qtys).reduce((b, n) => b + n, 0), 0);
+        const done = new Set(lines.filter((x) => x.merged).map((x) => `${x.merged!.packingId}:${x.merged!.boxNumber}`)).size;
+        return (
+          <div key={l.token} style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 13, fontWeight: 800, color: "#334155" }}>📦 {l.name} boxes</span>
+            <span style={{ fontSize: 13 }}>{boxes ? <><strong>{boxes}</strong> new boxes · {pcs} pcs</> : "No new boxes"}{done ? <span style={{ color: "#64748b" }}> · {done} already added</span> : null}</span>
+            {boxes ? (
+              <>
+                <select value={pl} onChange={(e) => setPl(e.currentTarget.value)} style={{ border: "1px solid #cbd5e1", borderRadius: 6, padding: "4px 6px", fontSize: 13 }}>
+                  <option value="">Packing list…</option>
+                  {(partners.packingLists ?? []).map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+                </select>
+                <button type="button" style={btn} disabled={!pl || fetcher.state !== "idle"} onClick={() => { if (window.confirm(`Add ${boxes} boxes from ${l.name} to this packing list? They get the next box numbers after ours.`)) submitPortalCell(fetcher, { intent: "partner_boxes_merge", partner: l.name, packingId: pl }); }}>Add to packing list</button>
+              </>
+            ) : null}
+            {fetcher.data?.ok ? <span style={{ fontSize: 12, color: "#166534" }}>✓ Added {fetcher.data.boxes} boxes (from box {fetcher.data.from})</span> : null}
+            {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12 }}>{fetcher.data.error}</span> : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
