@@ -5720,12 +5720,28 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "factory_reset_all_moves") {
-    // Koku (17 Dec 2026): one Reset (Super Admin only) throws away every hand
-    // move in FO — row orders, pins, follow pins and Move-to-top/later on every
-    // tab — and the AI re-sorts the whole list by its own priority straight away.
+    // Koku (17 Dec 2026): Reset (Super Admin only) throws away his hand moves on
+    // ONE tab — that stage's row order and pins, plus the follow pins and
+    // Move-to-top/later of the orders on that tab — and the AI re-sorts it by
+    // its own priority straight away. Other tabs are left as they are.
     if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Only the Super Admin can reset." }, { status: 403 });
-    for (const key of [FACTORY_MANUAL_ORDER_KEY, FACTORY_MANUAL_PINS_KEY, FACTORY_FOLLOW_PINS_KEY, FACTORY_PRIO_OVERRIDES_KEY]) {
-      await prisma.portalSetting.upsert({ where: { key }, create: { key, value: {} }, update: { value: {} } });
+    const stage = String(form.get("stage") ?? "");
+    if (!(FACTORY_STAGES as readonly string[]).includes(stage)) return Response.json({ ok: false, error: "Unknown stage" }, { status: 400 });
+    let tabKeys: string[] = [];
+    try { const k = JSON.parse(String(form.get("keys") ?? "[]")); if (Array.isArray(k)) tabKeys = k.filter((x): x is string => typeof x === "string" && x.length > 0 && x.length < 200).slice(0, 3000); } catch { /* none */ }
+    const asObj = <T,>(v: unknown): Record<string, T> => (v && typeof v === "object" && !Array.isArray(v) ? { ...(v as Record<string, T>) } : {});
+    const manual = asObj<string[]>(await loadFactoryJson<unknown>(FACTORY_MANUAL_ORDER_KEY, {}));
+    for (const k of manual[stage] ?? []) if (!tabKeys.includes(k)) tabKeys.push(k);
+    delete manual[stage];
+    const pins = asObj<Record<string, number>>(await loadFactoryJson<unknown>(FACTORY_MANUAL_PINS_KEY, {}));
+    for (const k of Object.keys(pins[stage] ?? {})) if (!tabKeys.includes(k)) tabKeys.push(k);
+    delete pins[stage];
+    const follow = asObj<number>(await loadFactoryJson<unknown>(FACTORY_FOLLOW_PINS_KEY, {}));
+    const overrides = asObj<FactoryPrioOverride>(await loadFactoryJson<unknown>(FACTORY_PRIO_OVERRIDES_KEY, {}));
+    for (const k of tabKeys) { delete follow[k]; delete overrides[k]; }
+    const writes: Array<[string, unknown]> = [[FACTORY_MANUAL_ORDER_KEY, manual], [FACTORY_MANUAL_PINS_KEY, pins], [FACTORY_FOLLOW_PINS_KEY, follow], [FACTORY_PRIO_OVERRIDES_KEY, overrides]];
+    for (const [key, value] of writes) {
+      await prisma.portalSetting.upsert({ where: { key }, create: { key, value: value as object }, update: { value: value as object } });
     }
     const rebuilt = await buildFactoryPlan().then(() => true).catch((e) => { console.warn("[factory] rebuild after reset failed:", e instanceof Error ? e.message : e); return false; });
     return Response.json({ ok: true, rebuilt });
@@ -44664,17 +44680,20 @@ function FactoryOperationsPanel({
   };
   // Reset ALL hand moves on every tab; the AI re-sorts by its own priority.
   const resetAllFetcher = useFetcher<{ ok?: boolean; error?: string }>();
-  const resetAllMoves = () => {
+  // Resets only the given stage tab (Koku 17 Dec 2026: Reset on Stitching
+  // resets Stitching only).
+  const resetAllMoves = (st: FactoryStage) => {
     if (!isSuperAdmin) return;
-    setManualOrder({});
-    setManualPins({});
-    resetAllFetcher.submit({ intent: "factory_reset_all_moves" }, { method: "post" });
+    const keys = stageView(st).orders.map((o) => o.key);
+    setManualOrder((cur) => { const n = { ...cur }; delete n[st]; return n; });
+    setManualPins((cur) => { const n = { ...cur }; delete n[st]; return n; });
+    resetAllFetcher.submit({ intent: "factory_reset_all_moves", stage: st, keys: JSON.stringify(keys) }, { method: "post" });
   };
   const resettingAll = resetAllFetcher.state !== "idle";
   const reorderFor = (st: FactoryStage) => ({
     save: (keys: string[], moved?: string[]) => saveManualOrder(st, keys, moved ?? []),
     reset: () => saveManualOrder(st, null),
-    resetAll: isSuperAdmin ? resetAllMoves : undefined,
+    resetAll: isSuperAdmin ? () => resetAllMoves(st) : undefined,
     resettingAll,
     canReset: isSuperAdmin,
     custom: Boolean(manualOrder[st]?.length || Object.keys(manualPins[st] ?? {}).length),
@@ -44774,12 +44793,12 @@ function FactoryOperationsPanel({
         })}
         {/* Koku (17 Dec 2026): small "Reset" next to Staff, only he sees it —
             clears every hand move on every tab and the AI re-sorts. */}
-        {isSuperAdmin ? (
+        {isSuperAdmin && (FACTORY_STAGES as readonly string[]).includes(tab) ? (
           <button
             type="button"
             disabled={resettingAll}
-            title="Only you see this. Clears every move you made on every FO tab (row order, Move to top / later) and the AI re-sorts everything by its own priority."
-            onClick={() => { if (window.confirm("Reset ALL your moves on every FO tab? The AI will re-sort everything by its own priority.")) resetAllMoves(); }}
+            title={`Only you see this. Clears the moves you made on the ${FACTORY_TABS.find((t) => t.id === tab)?.label ?? tab} tab only (row order, Move to top / later); the AI re-sorts this tab by its own priority. Other tabs stay as they are.`}
+            onClick={() => { const label = FACTORY_TABS.find((t) => t.id === tab)?.label ?? tab; if (window.confirm(`Reset your moves on the ${label} tab only? The AI will re-sort this tab by its own priority. Other tabs stay as they are.`)) resetAllMoves(tab as FactoryStage); }}
             style={{ alignSelf: "center", marginLeft: 6, border: "1px solid #fca5a5", background: "#fff", color: "#b91c1c", borderRadius: 6, padding: "3px 10px", fontSize: 12, fontWeight: 700, cursor: resettingAll ? "wait" : "pointer", whiteSpace: "nowrap" }}
           >{resettingAll ? "⏳ Reset…" : "↺ Reset"}</button>
         ) : null}
