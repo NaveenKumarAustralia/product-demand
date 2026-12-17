@@ -45126,14 +45126,29 @@ function FactoryOrderTable({
                 <td style={{ ...qtyStyle, fontWeight: 800, fontSize: 18, background: "#f8fafc", height: 1, verticalAlign: "top" }}>
                   <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 64, alignItems: "center", gap: 6 }}>
                     <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>{cutting?.capacity ? Object.values(cutting.capacity(o)).reduce((a, b) => a + b, 0) : o.total}</div>
-                    {cutting && !cutting.readOnly ? (
-                      <button
-                        type="button"
-                        onClick={() => setCutTarget({ key: o.key, size: "" })}
-                        style={{ width: "100%", background: "#fff", color: "#0d9488", border: "1px solid #0d9488", borderRadius: 6, padding: "4px 6px", fontSize: 11, fontWeight: 700, cursor: "pointer", lineHeight: 1.2 }}
-                        title={cutting.stage && cutting.stage !== "cutting" ? "Give everything that's ready to one person" : "Give the whole order to one master for cutting"}
-                      >{FACTORY_STAGE_META[cutting.stage ?? "cutting"].icon} Give</button>
-                    ) : null}
+                    {cutting && !cutting.readOnly ? (() => {
+                      // Koku 17 Dec 2026: once pieces are given out the button says so —
+                      // "Given" when every piece is given, "Partly given" when only some are. Still opens the popup to give more / check.
+                      const meta = FACTORY_STAGE_META[cutting.stage ?? "cutting"];
+                      const cap = cutting.capacity ? cutting.capacity(o) : o.bySize;
+                      let capTotal = 0, givenTotal = 0;
+                      for (const k of sizeCols) {
+                        const q = cap[k] ?? 0;
+                        if (!q) continue;
+                        capTotal += q;
+                        givenTotal += Math.min(q, (cutting.map[o.key]?.[k] ?? []).reduce((a, e) => a + e.qty, 0));
+                      }
+                      const state = givenTotal <= 0 ? "none" : givenTotal >= capTotal ? "all" : "part";
+                      const look = state === "all" ? { bg: "#dcfce7", fg: "#166534", bd: "#16a34a" } : state === "part" ? { bg: "#fef3c7", fg: "#92400e", bd: "#d97706" } : { bg: "#fff", fg: "#0d9488", bd: "#0d9488" };
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setCutTarget({ key: o.key, size: "" })}
+                          style={{ width: "100%", background: look.bg, color: look.fg, border: `1px solid ${look.bd}`, borderRadius: 6, padding: "4px 6px", fontSize: 11, fontWeight: 800, cursor: "pointer", lineHeight: 1.2 }}
+                          title={state === "none" ? (cutting.stage && cutting.stage !== "cutting" ? "Give everything that's ready to one person" : "Give the whole order to one master for cutting") : `${givenTotal} of ${capTotal} pieces given — click to see who has them or give more`}
+                        >{meta.icon} {state === "all" ? "Given" : state === "part" ? "Partly given" : "Give"}</button>
+                      );
+                    })() : null}
                     <button
                       type="button"
                       onClick={() => setPrintKey(o.key)}
