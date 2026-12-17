@@ -44921,7 +44921,7 @@ function FactoryOrderTable({
                 </td>
               </tr>
               {isStockOpen ? (
-                <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} stockNote={urgNode} salesNote={aiNode} />
+                <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} stockNote={urgNode} salesNote={aiNode} showNotes={Boolean(notes)} />
               ) : null}
               </Fragment>
             );
@@ -44966,9 +44966,11 @@ function foFreeze(i: number, head = false): React.CSSProperties {
 }
 
 function FactoryStockRows({
-  order, sizeCols, salesWindowDays, onSalesWindowChange, stockNote, salesNote,
+  order, sizeCols, salesWindowDays, onSalesWindowChange, stockNote, salesNote, showNotes = true,
 }: {
   order: FactoryOpsOrder;
+  // Must match the header: Notes column only when the tab shows it.
+  showNotes?: boolean;
   sizeCols: string[];
   salesWindowDays: number;
   onSalesWindowChange: (days: number) => void;
@@ -45013,19 +45015,19 @@ function FactoryStockRows({
       <tr>
         <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
         <td style={{ ...blank, verticalAlign: "middle", ...foFreeze(3) }}>{stockNote}</td>
-        <td style={blank} />
+        {showNotes ? <td style={blank} /> : null}
         <td style={label}>Shopify</td>
+        <td style={blank} />
         {sizeCols.map((k) => (
           <td key={k} style={{ ...cell, ...FO_SIZE_COL, padding: "8px 2px" }}>{stockLoading ? "…" : stockData ? (stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0) : "—"}</td>
         ))}
         <td style={cell}>{stockLoading ? "…" : stockData ? (inventoryFetcher.data?.total ?? 0) : "—"}</td>
         <td style={{ ...label, fontWeight: 800 }}>{stockLoading ? "Loading…" : "Available"}</td>
-        <td style={blank} />
       </tr>
       <tr>
         <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
         <td style={{ ...blank, verticalAlign: "middle", ...foFreeze(3) }}>{salesNote}</td>
-        <td style={blank} />
+        {showNotes ? <td style={blank} /> : null}
         <td style={label}>
           <select
             value={salesWindowDays}
@@ -45040,12 +45042,12 @@ function FactoryStockRows({
             <option value={90}>Sold 90d</option>
           </select>
         </td>
+        <td style={blank} />
         {sizeCols.map((k) => (
           <td key={k} style={{ ...cell, ...FO_SIZE_COL, padding: "8px 2px", color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (soldData[normalizeVariantSizeLabel(k)] ?? 0)}</td>
         ))}
         <td style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</td>
         <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed || !productId ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
-        <td style={blank} />
       </tr>
     </>
   );
