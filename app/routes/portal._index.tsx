@@ -43750,7 +43750,8 @@ const FACTORY_TABS = [
   { id: "labelling", label: "Label & Tagging" },
   { id: "packing", label: "Packing" },
   { id: "ready", label: "Ready" },
-  // Staff sits at the far right of the tab bar and opens its own page.
+  // Styles + Staff sit at the far right of the tab bar and open their own pages.
+  { id: "styles", label: "📊 Styles" },
   { id: "staff", label: "👥 Staff" },
 ] as const;
 type FactoryTabId = typeof FACTORY_TABS[number]["id"];
@@ -43847,6 +43848,206 @@ function factoryWorkFor(m: FactoryStaffMember, stages: Record<FactoryStage, Fact
 }
 const factoryMonthOf = (iso: string) => iso.slice(0, 7);
 const factoryDays = (from: string, to: string) => Math.max(0, Math.round((new Date(to).getTime() - new Date(from).getTime()) / 86400000));
+
+// ── Speed (Koku, 17 Dec 2026) ──
+// Time a batch took = working hours between "given" and "done", counting only
+// the factory day (9 am–6 pm India time, at most 8 working hours a day). One
+// batch per person at a time, so that time is all spent on that batch.
+const FACTORY_SHIFT = { startH: 9, endH: 18, maxPerDay: 8 };
+function factoryWorkHours(fromIso: string, toIso: string): number {
+  const IST = 330 * 60000;
+  const a = new Date(fromIso).getTime() + IST, b = new Date(toIso).getTime() + IST;
+  if (!(b > a)) return 0;
+  let total = 0;
+  const day = 86400000;
+  for (let d = Math.floor(a / day) * day; d < b; d += day) {
+    const s = Math.max(a, d + FACTORY_SHIFT.startH * 3600000), e = Math.min(b, d + FACTORY_SHIFT.endH * 3600000);
+    if (e > s) total += Math.min(FACTORY_SHIFT.maxPerDay, (e - s) / 3600000);
+  }
+  return total;
+}
+// Style = the start of the product title shared by several prints
+// ("Vivien Dress Peacock" → "Vivien Dress").
+function factoryStyleNamer(titles: string[]): (title: string) => string {
+  const norm = (t: string) => t.trim().replace(/\s+/g, " ");
+  const suffixes = new Map<string, Set<string>>();
+  for (const t of new Set(titles.map(norm))) {
+    const w = t.split(" ");
+    for (let k = 1; k < w.length; k++) {
+      const pre = w.slice(0, k).join(" ").toLowerCase();
+      (suffixes.get(pre) ?? suffixes.set(pre, new Set()).get(pre)!).add(w.slice(k).join(" "));
+    }
+  }
+  return (title: string) => {
+    const w = norm(title).split(" ");
+    for (let k = w.length - 1; k >= 1; k--) if ((suffixes.get(w.slice(0, k).join(" ").toLowerCase())?.size ?? 0) >= 2) return w.slice(0, k).join(" ");
+    return w.length > 2 ? w.slice(0, w.length - 1).join(" ") : norm(title);
+  };
+}
+type FactorySpeedRow = { stage: FactoryStage; style: string; staffId: number; name: string; pcs: number; hours: number; at: string };
+function factorySpeedRows(stages: Record<FactoryStage, FactoryCutMap>, orders: FactoryOpsOrder[]): FactorySpeedRow[] {
+  const titles = new Map(orders.map((o) => [o.key, o.productTitle]));
+  const all: Array<{ e: FactoryCutEntry; st: FactoryStage; title: string }> = [];
+  for (const st of FACTORY_STAGES) for (const [orderKey, bySize] of Object.entries(stages[st] ?? {})) for (const list of Object.values(bySize)) for (const e of list) {
+    if (!e.returnedAt || !(e.qty > 0)) continue;
+    all.push({ e, st, title: e.productTitle || titles.get(orderKey) || orderKey });
+  }
+  const styleOf = factoryStyleNamer([...all.map((x) => x.title), ...orders.map((o) => o.productTitle)]);
+  return all.map(({ e, st, title }) => ({ stage: st, style: styleOf(title), staffId: e.staffId, name: e.name, pcs: e.qty, hours: factoryWorkHours(e.at, e.returnedAt!), at: e.returnedAt! }))
+    .filter((r) => r.hours > 0);
+}
+const factoryMinPerPc = (pcs: number, hours: number) => (pcs > 0 ? (hours * 60) / pcs : null);
+const factoryFmtMin = (m: number | null) => (m == null ? "—" : m >= 60 ? `${(m / 60).toFixed(1)} h` : `${m.toFixed(m < 10 ? 1 : 0)} min`);
+function factorySpeedAgg(rows: FactorySpeedRow[], key: (r: FactorySpeedRow) => string) {
+  const m = new Map<string, { pcs: number; hours: number; batches: number; sample: FactorySpeedRow }>();
+  for (const r of rows) {
+    const k = key(r);
+    const cur = m.get(k) ?? { pcs: 0, hours: 0, batches: 0, sample: r };
+    cur.pcs += r.pcs; cur.hours += r.hours; cur.batches++;
+    m.set(k, cur);
+  }
+  return m;
+}
+
+// FO → 📊 Styles: how long each style takes per piece at every stage, from
+// the Give → Done times; click a style for who did it and how fast.
+function FactoryStyleSpeedPage({ search = "", stages, orders }: { search?: string; stages: Record<FactoryStage, FactoryCutMap>; orders: FactoryOpsOrder[] }) {
+  const rows = useMemo(() => factorySpeedRows(stages, orders), [stages, orders]);
+  const [open, setOpen] = useState<string | null>(null);
+  const byStyleStage = factorySpeedAgg(rows, (r) => `${r.style}\u0001${r.stage}`);
+  const styles = Array.from(new Set(rows.map((r) => r.style)))
+    .filter((st) => !search || st.toLowerCase().includes(search))
+    .map((st) => ({ st, pcs: rows.filter((r) => r.style === st).reduce((a, r) => a + r.pcs, 0) }))
+    .sort((a, b) => b.pcs - a.pcs);
+  const th = { ...fo.gth, textAlign: "center" as const };
+  return (
+    <div>
+      <div style={fo.sectionTitle}>📊 Styles — time per piece at each stage</div>
+      <p style={fo.sectionNote}>From the FO times: when pieces were <strong>given</strong> and when they came back <strong>Done</strong>, counting only factory hours (9 am–6 pm India, max 8 h a day). Each cell = average time for ONE piece. Click a style to see each person&rsquo;s speed.</p>
+      {styles.length === 0 ? <div style={fo.empty}>{search ? `No style matches “${search}”.` : "No finished batches yet. Times appear once pieces are given and marked Done."}</div> : (
+        <div className="portal-table-scroll" style={{ maxHeight: "calc(100vh - 300px - var(--portal-bottom-gap, 0px))", overflow: "auto", border: "1px solid #cbd5e1" }}>
+          <table style={fo.gtable}>
+            <thead><tr>
+              <th style={{ ...fo.gth, minWidth: 200 }}>Style</th>
+              {FACTORY_STAGES.map((st) => <th key={st} style={th}>{FACTORY_STAGE_META[st].icon} {FACTORY_STAGE_META[st].label}</th>)}
+              <th style={th}>Total / piece</th>
+              <th style={th}>Pieces done</th>
+            </tr></thead>
+            <tbody>
+              {styles.map(({ st, pcs }) => {
+                let total = 0, any = false;
+                const cells = FACTORY_STAGES.map((stage) => {
+                  const a = byStyleStage.get(`${st}\u0001${stage}`);
+                  const m = a ? factoryMinPerPc(a.pcs, a.hours) : null;
+                  if (m != null) { total += m; any = true; }
+                  return <td key={stage} style={{ ...fo.gtd, textAlign: "center", fontWeight: 700, color: m == null ? "#cbd5e1" : "#111827" }} title={a ? `${a.pcs} pcs in ${a.hours.toFixed(1)} working hours (${a.batches} batches)` : ""}>{factoryFmtMin(m)}</td>;
+                });
+                const isOpen = open === st;
+                return (
+                  <Fragment key={st}>
+                    <tr onClick={() => setOpen(isOpen ? null : st)} style={{ cursor: "pointer", background: isOpen ? "#f0fdfa" : undefined }}>
+                      <td style={{ ...fo.gtd, fontWeight: 800, color: "#0f766e" }}>{isOpen ? "▾" : "▸"} {st}</td>
+                      {cells}
+                      <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800 }}>{any ? factoryFmtMin(total) : "—"}</td>
+                      <td style={{ ...fo.gtd, textAlign: "center" }}>{pcs.toLocaleString()}</td>
+                    </tr>
+                    {isOpen && (
+                      <tr><td colSpan={FACTORY_STAGES.length + 3} style={{ ...fo.gtd, background: "#f8fafc" }}>
+                        {FACTORY_STAGES.map((stage) => {
+                          const people = [...factorySpeedAgg(rows.filter((r) => r.style === st && r.stage === stage), (r) => String(r.staffId || r.name)).values()]
+                            .map((a) => ({ name: a.sample.name, pcs: a.pcs, hours: a.hours, m: factoryMinPerPc(a.pcs, a.hours) ?? 0 }))
+                            .sort((a, b) => a.m - b.m);
+                          if (!people.length) return null;
+                          const worst = Math.max(...people.map((p) => p.m)) || 1;
+                          return (
+                            <div key={stage} style={{ marginBottom: 10 }}>
+                              <div style={{ fontSize: 12, fontWeight: 800, color: "#374151", marginBottom: 4 }}>{FACTORY_STAGE_META[stage].icon} {FACTORY_STAGE_META[stage].label}</div>
+                              {people.map((p, i) => (
+                                <div key={p.name + i} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, padding: "2px 0" }}>
+                                  <span style={{ width: 170, fontWeight: 700 }}>{i === 0 && people.length > 1 ? "⚡ " : ""}{p.name}</span>
+                                  <span style={{ flex: 1, maxWidth: 360, height: 10, background: "#e5e7eb", borderRadius: 5, overflow: "hidden" }}><span style={{ display: "block", height: "100%", width: `${Math.max(4, (p.m / worst) * 100)}%`, background: i === 0 ? "#16a34a" : "#0d9488" }} /></span>
+                                  <span style={{ width: 90, textAlign: "right", fontWeight: 800 }}>{factoryFmtMin(p.m)}/pc</span>
+                                  <span style={{ color: "#6b7280" }}>{p.pcs} pcs · {p.hours.toFixed(1)} h</span>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })}
+                      </td></tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Inside a person's report: their speed by stage + style, against everyone's
+// average for the same work, and pieces done month by month.
+function FactoryPersonSpeed({ member, stages, orders }: { member: FactoryStaffMember; stages: Record<FactoryStage, FactoryCutMap>; orders: FactoryOpsOrder[] }) {
+  const rows = useMemo(() => factorySpeedRows(stages, orders), [stages, orders]);
+  const mine = rows.filter((r) => (r.staffId ? r.staffId === member.id : r.name === member.full_name));
+  const all = factorySpeedAgg(rows, (r) => `${r.stage}\u0001${r.style}`);
+  const my = [...factorySpeedAgg(mine, (r) => `${r.stage}\u0001${r.style}`).values()].sort((a, b) => b.sample.at.localeCompare(a.sample.at));
+  // Pieces done per month, last 6 months.
+  const monthsBack = Array.from({ length: 6 }, (_, i) => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - (5 - i)); return d.toISOString().slice(0, 7); });
+  const perMonth = monthsBack.map((ym) => mine.filter((r) => r.at.slice(0, 7) === ym).reduce((a, r) => a + r.pcs, 0));
+  const maxM = Math.max(1, ...perMonth);
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={fo.sectionTitle}>⚡ Speed</div>
+      <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "flex-start" }}>
+        <div style={{ border: "1px solid #e5e7eb", borderRadius: 10, padding: 12, background: "#fff" }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", marginBottom: 6 }}>Pieces done — last 6 months</div>
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 8, height: 110 }}>
+            {perMonth.map((n, i) => (
+              <div key={monthsBack[i]} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3, width: 38 }}>
+                <span style={{ fontSize: 11, fontWeight: 800 }}>{n || ""}</span>
+                <span style={{ width: 26, height: `${(n / maxM) * 80}px`, minHeight: n ? 3 : 0, background: "#0d9488", borderRadius: "4px 4px 0 0" }} />
+                <span style={{ fontSize: 10.5, color: "#6b7280" }}>{new Date(`${monthsBack[i]}-01T00:00:00`).toLocaleDateString(undefined, { month: "short" })}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div style={{ flex: 1, minWidth: 420 }}>
+          {my.length === 0 ? <div style={{ ...fo.empty, padding: 14 }}>No finished batches yet — speed shows once their pieces are marked Done.</div> : (
+            <table style={fo.gtable}>
+              <thead><tr>
+                <th style={fo.gth}>Stage</th><th style={{ ...fo.gth, minWidth: 160 }}>Style</th><th style={fo.gth}>Pieces</th><th style={fo.gth}>Working hours</th>
+                <th style={fo.gth}>Time / piece</th><th style={fo.gth}>Pieces / hour</th><th style={fo.gth}>vs everyone</th>
+              </tr></thead>
+              <tbody>
+                {my.map((a) => {
+                  const m = factoryMinPerPc(a.pcs, a.hours);
+                  const avg = all.get(`${a.sample.stage}\u0001${a.sample.style}`);
+                  const am = avg ? factoryMinPerPc(avg.pcs, avg.hours) : null;
+                  const diff = m != null && am ? ((am - m) / am) * 100 : null;
+                  return (
+                    <tr key={`${a.sample.stage}-${a.sample.style}`}>
+                      <td style={fo.gtd}>{FACTORY_STAGE_META[a.sample.stage].icon} {FACTORY_STAGE_META[a.sample.stage].label}</td>
+                      <td style={{ ...fo.gtd, fontWeight: 700 }}>{a.sample.style}</td>
+                      <td style={{ ...fo.gtd, textAlign: "center" }}>{a.pcs}</td>
+                      <td style={{ ...fo.gtd, textAlign: "center" }}>{a.hours.toFixed(1)}</td>
+                      <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800 }}>{factoryFmtMin(m)}</td>
+                      <td style={{ ...fo.gtd, textAlign: "center" }}>{a.hours ? (a.pcs / a.hours).toFixed(1) : "—"}</td>
+                      <td style={{ ...fo.gtd, textAlign: "center", fontWeight: 800, color: diff == null || Math.abs(diff) < 3 ? "#6b7280" : diff > 0 ? "#166534" : "#b91c1c" }}>
+                        {diff == null || avg!.pcs === a.pcs ? "only them" : Math.abs(diff) < 3 ? "average" : diff > 0 ? `${diff.toFixed(0)}% faster` : `${(-diff).toFixed(0)}% slower`}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 // "Daily work" in a person's report: what they did today and for how long.
 function FactoryDailyWork({ member, month, logs, tasks }: { member: FactoryStaffMember; month: string; logs: FactoryWorkLog[]; tasks: string[] }) {
@@ -44018,6 +44219,7 @@ function FactoryPersonReport({ member, stages, mistakes, orders, logs, tasks, li
         {tile("Days worked", String(activeDays))}
         {tile("Mistakes", misPcs ? `${misPcs} pcs${done ? ` · ${((misPcs / done) * 100).toFixed(1)}%` : ""}` : "0", misPcs ? "#b91c1c" : "#111827")}
       </div>
+      <FactoryPersonSpeed member={member} stages={stages} orders={orders} />
       <FactoryPhoneLink member={member} token={linkToken} />
       <FactoryDailyWork member={member} month={month} logs={logs} tasks={tasks} />
       <div style={fo.sectionTitle}>Pieces work in {monthLabel(month)}</div>
@@ -45645,7 +45847,7 @@ function FactoryOperationsPanel({
   }, []);
   useEffect(() => { setTitleSlot(document.getElementById("fo-title-count")); }, []);
   const titleCount = (() => {
-    if (!data || tab === "staff") return null;
+    if (!data || tab === "staff" || tab === "styles") return null;
     const list = tab === "ready" ? readyPacked : stageView(tab as FactoryStage).orders;
     const capOf = tab === "ready" ? doneAt("packing") : stageView(tab as FactoryStage).capacity;
     const pcs = list.reduce((sum, o) => sum + (capOf ? Object.values(capOf(o)).reduce((a, b) => a + b, 0) : o.total), 0);
@@ -45667,7 +45869,7 @@ function FactoryOperationsPanel({
           if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
           else if (t.id === "ready") badge = readyPacked.length;
           return (
-            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "staff" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}), ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
+            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "styles" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}), ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
               {t.label}{t.id === "staff" && data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{data.staff.staff.length}</span> : null}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
             </button>
           );
@@ -45698,6 +45900,8 @@ function FactoryOperationsPanel({
           </FactoryHelp>
           <FactoryOrderTable notes={notesProp} orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
         </div>
+      ) : tab === "styles" ? (
+        <FactoryStyleSpeedPage search={q} stages={data.stages} orders={data.orders} />
       ) : tab === "staff" ? (
         <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} />
       ) : tab === "ready" ? (
