@@ -45867,7 +45867,7 @@ const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
   return sup ? factoryPartners.names.find((n) => n.toLowerCase() === sup) ?? null : null;
 };
 const FACTORY_PARTNER_STAGE_LABEL: Record<string, string> = { waiting: "Not started", cutting: "Cutting", stitching: "Stitching", finishing: "Finishing", checking: "Checking", ironing: "Ironing", labelling: "Tagging", packing: "Packing", ready: "Ready" };
-const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && !factoryPresentToday.has(m.id);
+const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && m.employee_type !== "Tailor" && !factoryPresentToday.has(m.id); // fixed staff only
 
 function FactoryOperationsPanel({
   data, restockSettings, shopDomain, search = "", users = [], isSuperAdmin = false,

@@ -27,7 +27,7 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
     prisma.portalSetting.findMany({ where: { key: { in: STAGE_KEYS } }, select: { value: true } }).catch(() => []),
   ]);
   const punches = Array.isArray(punchesRaw) ? punchesRaw : [];
-  const staff = (staffAll as Array<{ id: number; full_name: string; employee_type?: string }>).filter((s) => s.employee_type !== "Fabricator").sort((a: { full_name: string }, b: { full_name: string }) => a.full_name.localeCompare(b.full_name));
+  const staff = (staffAll as Array<{ id: number; full_name: string; employee_type?: string }>).filter((s) => s.employee_type !== "Fabricator" && s.employee_type !== "Tailor") // rules are for fixed staff only.sort((a: { full_name: string }, b: { full_name: string }) => a.full_name.localeCompare(b.full_name));
   // Pieces done per person per day (FO "Done" date, India time).
   const work = new Map<string, number>();
   for (const r of stageRows) {
@@ -51,7 +51,7 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
   };
   const sAtt = wb.addWorksheet("Attendance"); head(sAtt, ["P", "A", "H", "Leave days", "Paid (4)", "Unpaid (up to 3)", "Over 7 (cut ×2)"]);
   const sTime = wb.addWorksheet("Times"); head(sTime, ["Hours"]);
-  for (let i = 3; i <= days + 2; i++) sTime.getColumn(i).width = 13;
+  for (let i = 3; i <= days + 2; i++) sTime.getColumn(i).width = 22;
   const sLate = wb.addWorksheet("Late"); head(sLate, ["Late ≤10 min", "Late >10 min", "Half-day cuts"]);
   const sWork = wb.addWorksheet("Work"); head(sWork, ["Total pcs"]);
   const fill = (c: string) => ({ type: "pattern" as const, pattern: "solid" as const, fgColor: { argb: c } });
@@ -71,7 +71,13 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
       att.push(r.status);
       if (r.status === "P") P++; else if (r.status === "H") H++; else A++;
       hours += r.hours;
-      times.push(r.inAt ? `${r.inAt}–${r.outAt || "?"}${pinDays.has(d) ? " PIN" : ""}` : "");
+      // Every IN → OUT of the day, so time out in the middle shows (e.g. 09:02–13:00, 15:05–18:30).
+      const segs: string[] = [];
+      let openAt = "";
+      const hm = (iso: string) => new Date(new Date(iso).getTime() + 5.5 * 3600 * 1000).toISOString().slice(11, 16);
+      for (const p of dayP) { if (p.kind === "in") openAt = hm(p.at); else if (openAt) { segs.push(`${openAt}–${hm(p.at)}`); openAt = ""; } }
+      if (openAt) segs.push(`${openAt}–?`);
+      times.push(segs.length ? `${segs.join(", ")}${pinDays.has(d) ? " PIN" : ""}` : "");
       if (r.status !== "A") lateMins.push(r.late);
       late.push(r.late > 0 ? r.late : "");
       const w = work.get(`${s.id}|${ds}`) ?? 0;
@@ -89,7 +95,6 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
   }
   sLate.addRow([]);
   sLate.addRow(["Rule (from 1 Oct 2025): up to 10 min late is free 4 times a month; a 5th small late or any late over 10 min = half a day's pay."]);
-  sLate.addRow(["Check: Code on Wages s.20 — deductions should be in proportion to the time absent. Have the half-day and ×2 rules checked."]);
   sAtt.addRow([]);
   sAtt.addRow(["* + blue = that day the PIN was used instead of the face (check it)"]);
   sAtt.addRow(["Leave: 4 paid a month (dates set by the company), up to 7 in all (3 unpaid); each day past 7 is cut double. Half days count ½. Annual leave (12 days after 12 months) is not counted here."]);
