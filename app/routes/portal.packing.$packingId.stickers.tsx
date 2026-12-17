@@ -1,6 +1,8 @@
 import type { LoaderFunctionArgs } from "react-router";
 import PDFDocument from "pdfkit";
 import prisma from "../db.server";
+import bwipjs from "bwip-js/node";
+import { realProductGid } from "../variant-group";
 
 // Landscape A4 PDF, one sub-table per box. Each sub-table mirrors the
 // packing list columns: Box | Name | Free Size | XS | S | M | L | XL |
@@ -63,8 +65,47 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
     return 0;
   };
 
-  // Group lines by effective box number.
-  type LineRow = { name: string; qtys: Record<string, number>; total: number };
+  // Shopify SKU + barcode for every size of every product on the list
+  // (Koku 17 Dec 2026: stickers show SKU and a scannable barcode per size).
+  const variantInfo = new Map<string, Map<string, { sku: string; barcode: string }>>();
+  const productIds: string[] = Array.from(new Set(list.lines.map((l: { productId: string | null }) => String(l.productId ?? "").trim()).filter(Boolean)));
+  const session = productIds.length
+    ? await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null)
+    : null;
+  if (session?.shop && session.accessToken) {
+    const gids = Array.from(new Set(productIds.map((id) => realProductGid(id)).filter(Boolean)));
+    for (let i = 0; i < gids.length; i += 40) {
+      const ids = gids.slice(i, i + 40);
+      try {
+        const res = await fetch(`https://${session.shop}/admin/api/2025-10/graphql.json`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": session.accessToken },
+          body: JSON.stringify({ query: `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id variants(first:100){ nodes { title sku barcode selectedOptions { name value } } } } } }`, variables: { ids } }),
+        });
+        const json = (await res.json().catch(() => null)) as { data?: { nodes?: Array<{ id?: string; variants?: { nodes?: Array<{ title?: string; sku?: string | null; barcode?: string | null; selectedOptions?: Array<{ name?: string; value?: string }> }> } } | null> } } | null;
+        for (const n of json?.data?.nodes ?? []) {
+          if (!n?.id) continue;
+          const bySize = new Map<string, { sku: string; barcode: string }>();
+          for (const v of n.variants?.nodes ?? []) {
+            const size = (v.selectedOptions ?? []).find((o) => (o.name ?? "").toLowerCase() === "size")?.value ?? (v.title === "Default Title" ? "Free Size" : v.title ?? "");
+            const info = { sku: (v.sku ?? "").trim(), barcode: (v.barcode ?? "").trim() };
+            const k = canonicalSizeKey(size);
+            const cur = bySize.get(k);
+            if (!cur || (!cur.barcode && info.barcode)) bySize.set(k, info); // first of each size (e.g. Regular length)
+          }
+          variantInfo.set(n.id, bySize);
+        }
+      } catch { /* stickers still print without barcodes */ }
+    }
+  }
+  const infoFor = (productId: string | null, size: string) => {
+    const gid = productId ? realProductGid(productId) : "";
+    const bySize = gid ? variantInfo.get(gid) : undefined;
+    return bySize?.get(canonicalSizeKey(size)) ?? (canonicalSizeKey(size) === canonicalSizeKey("Free Size") && bySize?.size === 1 ? [...bySize.values()][0] : undefined);
+  };
+
+  // Group lines by box; one row per size inside each box.
+  type LineRow = { name: string; size: string; sku: string; barcode: string; qty: number };
   type Box = { boxNo: string; lines: LineRow[] };
   const boxes: Box[] = [];
   let currentBox = "";
@@ -72,19 +113,29 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
     const explicit = (line.boxNumber ?? "").trim();
     if (explicit) currentBox = explicit;
     const qtys = normalizeQtys(line.qtys);
-    const total = Object.values(qtys).reduce((sum, q) => sum + q, 0);
-    if (total <= 0) continue;
     const boxKey = currentBox || "—";
-    const last = boxes[boxes.length - 1];
-    if (last && last.boxNo === boxKey) {
-      last.lines.push({ name: line.productTitle || "Untitled", qtys, total });
-    } else {
-      boxes.push({ boxNo: boxKey, lines: [{ name: line.productTitle || "Untitled", qtys, total }] });
+    const rows: LineRow[] = [];
+    for (const size of sizeColumns) {
+      const qty = qtyForSize(qtys, size);
+      if (!(qty > 0)) continue;
+      const info = infoFor(line.productId, size);
+      rows.push({ name: line.productTitle || "Untitled", size, sku: info?.sku || (line.sku ?? "").trim(), barcode: info?.barcode ?? "", qty });
     }
+    if (!rows.length) continue;
+    const last = boxes[boxes.length - 1];
+    if (last && last.boxNo === boxKey) last.lines.push(...rows);
+    else boxes.push({ boxNo: boxKey, lines: rows });
   }
 
   if (boxes.length === 0) {
     throw new Response("Packing list has no boxed items to print", { status: 400 });
+  }
+
+  // Barcode pictures (Code 128), made once per barcode.
+  const barcodePng = new Map<string, Buffer | null>();
+  for (const b of new Set(boxes.flatMap((x) => x.lines.map((l) => l.barcode)).filter(Boolean))) {
+    try { barcodePng.set(b, await bwipjs.toBuffer({ bcid: "code128", text: b, scale: 3, height: 9, includetext: false })); }
+    catch { barcodePng.set(b, null); }
   }
 
   // ── PDF setup ────────────────────────────────────────────────────
@@ -99,40 +150,17 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
   const listLabel = (list.invoiceNumber || list.title || `Packing list #${list.id}`).trim();
   const pageWidth = doc.page.width - doc.page.margins.left - doc.page.margins.right;
 
-  const boxColWidth = 60;
-  const totalColWidth = 60;
-  const nameColWidth = 180;
-  const sizeColsTotalWidth = pageWidth - boxColWidth - nameColWidth - totalColWidth;
-  const sizeColWidth = Math.max(30, Math.floor(sizeColsTotalWidth / Math.max(1, sizeColumns.length)));
-
-  const baseRowHeight = 22;
+  // Box | Name | Size | SKU | Barcode | Qty. No box number printed (Koku):
+  // the box column is left blank to write the number when the box is placed.
+  const cols = { box: 70, size: 70, sku: 150, barcode: 210, qty: 60 };
+  const nameColWidth = pageWidth - cols.box - cols.size - cols.sku - cols.barcode - cols.qty;
+  const baseRowHeight = 44;
   const rowPadY = 6;
   const boxGap = 14;
-
+  const headerRowHeight = 24;
   const HEADER_FILL = "#f0c8b8";
   const BORDER = "#94a3b8";
 
-  // Header height auto-fits the tallest wrapping label (e.g. "Free
-  // Size" wraps to two lines in narrow size columns).
-  const headerRowHeight = (() => {
-    doc.fontSize(10);
-    let max = 22;
-    const labels: Array<[string, number]> = [
-      ["Box", boxColWidth],
-      ["Name", nameColWidth],
-      ...sizeColumns.map((label) => [label, sizeColWidth] as [string, number]),
-      ["Total", totalColWidth],
-    ];
-    for (const [label, width] of labels) {
-      const h = doc.heightOfString(label, { width: width - 4 });
-      max = Math.max(max, Math.ceil(h) + rowPadY * 2);
-    }
-    return max;
-  })();
-
-  // Measure how tall a single data row needs to be so wrapped name text
-  // fits inside its cell. PDFKit's heightOfString gives the height the
-  // text would occupy at the given width.
   const measureRowHeight = (line: LineRow): number => {
     doc.fontSize(11);
     const nameHeight = doc.heightOfString(line.name, { width: nameColWidth - 12 });
@@ -146,88 +174,64 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
     doc.moveDown(0.4);
   };
 
-  // Draw one chunk of a box's data rows at the current y. Chunk may be
-  // the full box or just the rows that fit on the remainder of the
-  // page. The table header is always drawn above the chunk and the box
-  // cell is drawn as a merged cell spanning the chunk's data height.
-  const drawBoxChunk = (boxNo: string, chunkLines: LineRow[], chunkHeights: number[]) => {
+  const drawBoxChunk = (_boxNo: string, chunkLines: LineRow[], chunkHeights: number[]) => {
     const x0 = doc.page.margins.left;
     const y = doc.y;
     const dataHeight = chunkHeights.reduce((sum, h) => sum + h, 0);
-
-    // Header row.
     doc.save().rect(x0, y, pageWidth, headerRowHeight).fill(HEADER_FILL).restore();
     doc.lineWidth(0.6).strokeColor(BORDER);
     let hx = x0;
-    const cells: Array<{ label: string; width: number; align: "center" }> = [
-      { label: "Box", width: boxColWidth, align: "center" },
-      { label: "Name", width: nameColWidth, align: "center" },
-      ...sizeColumns.map((label) => ({ label, width: sizeColWidth, align: "center" as const })),
-      { label: "Total", width: totalColWidth, align: "center" },
-    ];
-    for (const cell of cells) {
-      doc.rect(hx, y, cell.width, headerRowHeight).stroke();
-      doc.fillColor("#111827").fontSize(10)
-        .text(cell.label, hx + 2, y + 6, { width: cell.width - 4, align: cell.align });
-      hx += cell.width;
+    const head: Array<[string, number]> = [["Box no.", cols.box], ["Name", nameColWidth], ["Size", cols.size], ["SKU", cols.sku], ["Barcode", cols.barcode], ["Qty", cols.qty]];
+    for (const [label, w] of head) {
+      doc.rect(hx, y, w, headerRowHeight).stroke();
+      doc.fillColor("#111827").fontSize(10).text(label, hx + 2, y + 7, { width: w - 4, align: "center" });
+      hx += w;
     }
-
-    // Box cell merged across this chunk's data rows.
+    // Box cell: merged and left blank (number written on the box later).
     const dataY = y + headerRowHeight;
-    doc.save().rect(x0, dataY, boxColWidth, dataHeight).fill(HEADER_FILL).restore();
-    doc.rect(x0, dataY, boxColWidth, dataHeight).stroke();
-    doc.fillColor("#111827").fontSize(20)
-      .text(boxNo, x0, dataY + (dataHeight / 2) - 12, {
-        width: boxColWidth,
-        align: "center",
-      });
-
-    // Data rows with variable heights.
+    doc.rect(x0, dataY, cols.box, dataHeight).stroke();
     let ry = dataY;
     chunkLines.forEach((line, idx) => {
       const rowH = chunkHeights[idx];
-      let cx = x0 + boxColWidth;
-      // Name cell — wraps within its width; row height grew to fit.
-      doc.rect(cx, ry, nameColWidth, rowH).stroke();
-      doc.fillColor("#111827").fontSize(11)
-        .text(line.name, cx + 6, ry + rowPadY, { width: nameColWidth - 12, align: "left" });
+      let cx = x0 + cols.box;
+      const cell = (w: number) => { doc.rect(cx, ry, w, rowH).stroke(); };
+      cell(nameColWidth);
+      doc.fillColor("#111827").fontSize(11).text(line.name, cx + 6, ry + rowPadY, { width: nameColWidth - 12, align: "left" });
       cx += nameColWidth;
-      // Size cells.
-      for (const size of sizeColumns) {
-        doc.rect(cx, ry, sizeColWidth, rowH).stroke();
-        const qty = qtyForSize(line.qtys, size);
-        if (qty > 0) {
-          doc.fillColor("#111827").fontSize(11)
-            .text(String(qty), cx, ry + rowPadY, { width: sizeColWidth, align: "center" });
-        }
-        cx += sizeColWidth;
+      cell(cols.size);
+      doc.fontSize(12).text(line.size, cx, ry + rowH / 2 - 6, { width: cols.size, align: "center" });
+      cx += cols.size;
+      cell(cols.sku);
+      doc.fontSize(10).text(line.sku || "—", cx + 4, ry + rowH / 2 - 5, { width: cols.sku - 8, align: "center" });
+      cx += cols.sku;
+      cell(cols.barcode);
+      const png = line.barcode ? barcodePng.get(line.barcode) : null;
+      if (png) {
+        doc.image(png, cx + 10, ry + 4, { fit: [cols.barcode - 20, rowH - 18], align: "center" });
+        doc.fontSize(8).text(line.barcode, cx, ry + rowH - 12, { width: cols.barcode, align: "center" });
+      } else {
+        doc.fontSize(10).fillColor("#9ca3af").text(line.barcode || "no barcode", cx, ry + rowH / 2 - 5, { width: cols.barcode, align: "center" }).fillColor("#111827");
       }
-      // Total cell.
-      doc.rect(cx, ry, totalColWidth, rowH).stroke();
-      doc.fillColor("#111827").fontSize(11)
-        .text(String(line.total), cx, ry + rowPadY, { width: totalColWidth, align: "center" });
+      cx += cols.barcode;
+      cell(cols.qty);
+      doc.fontSize(14).text(String(line.qty), cx, ry + rowH / 2 - 7, { width: cols.qty, align: "center" });
       ry += rowH;
     });
-
     doc.y = dataY + dataHeight;
   };
 
   drawPageHeader();
 
   for (const box of boxes) {
-    // Pre-measure every row for this box.
     const allHeights = box.lines.map(measureRowHeight);
-
     let cursor = 0;
     while (cursor < box.lines.length) {
       const bottomLimit = doc.page.height - doc.page.margins.bottom;
-      // Need room for header + at least the next row.
       const minNeeded = headerRowHeight + allHeights[cursor];
       if (doc.y + minNeeded > bottomLimit) {
         doc.addPage();
         drawPageHeader();
       }
-      // Fit as many rows as possible on this page.
       let used = doc.y + headerRowHeight;
       let endIdx = cursor;
       while (endIdx < box.lines.length) {
@@ -236,17 +240,9 @@ export const loader = async ({ params }: LoaderFunctionArgs) => {
         used += h;
         endIdx++;
       }
-      // Always advance at least one row (single-row taller than a page
-      // would otherwise loop forever — clamp to one row).
       if (endIdx === cursor) endIdx = cursor + 1;
-
-      const chunkLines = box.lines.slice(cursor, endIdx);
-      const chunkHeights = allHeights.slice(cursor, endIdx);
-      drawBoxChunk(box.boxNo, chunkLines, chunkHeights);
+      drawBoxChunk(box.boxNo, box.lines.slice(cursor, endIdx), allHeights.slice(cursor, endIdx));
       cursor = endIdx;
-
-      // If more rows remain for this box, start a new page so the
-      // remaining rows get a fresh header + merged box cell.
       if (cursor < box.lines.length) {
         doc.addPage();
         drawPageHeader();
