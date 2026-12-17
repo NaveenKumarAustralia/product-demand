@@ -2386,6 +2386,25 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       const isJJ = (order.supplier ?? "").trim().toLowerCase() === "jj";
       return page === "jj-restock" ? isJJ : !isJJ;
     });
+  // Every product with a destination, for the restock page's WS ALPHABETICAL
+  // LIST — a print-out of a future shipment before its packing list exists
+  // (user, 2026-12-17). All of them, not just the filtered view, since the
+  // button picks its own destination. Cancelled rows are left off.
+  const wsRestockRows = page === "restock"
+    ? normalizedOrders
+        .filter((order) => order.destination && order.supplierStatus !== "cancelled" && order.priority !== "cancelled")
+        .map((order) => ({
+          destination: order.destination as string,
+          departureDate: order.departureDate ? order.departureDate.toISOString() : null,
+          title: order.productTitle,
+          sku: wsBaseSku(order.lines.find((line) => line.sku)?.sku),
+          qtys: order.lines.reduce<Record<string, number>>((acc, line) => {
+            const size = canonicalRestockSize(line.variantTitle);
+            acc[size] = (acc[size] ?? 0) + line.qtyOrdered;
+            return acc;
+          }, {}),
+        }))
+    : [];
   // Open packing lists (id + invoiceNumber + title) for the In Shipment
   // picker. A packing list counts as "open" when:
   //   - the master Load Inventory button hasn't been pressed, AND
@@ -3197,6 +3216,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     destinationFilterCounts,
     priorityFilters,
     destinationFilters,
+    wsRestockRows,
     packingListsByProductId: Object.fromEntries(packingListsByProductId),
     openPackingLists,
     restockTotalsAll,
@@ -13789,6 +13809,165 @@ async function ensureSuperAdmin(users: PortalUser[]) {
   return next;
 }
 
+// A product's SKU without its size suffix (K2163XL -> K2163), for the WS lists.
+function wsBaseSku(sku: string | null | undefined) {
+  const first = (sku ?? "").split(/[\s,]+/).find(Boolean) ?? "";
+  return first.replace(/(?<=\d)(XXXL|XXL|XL|XS|SLXL|LXL|SM|ML|S|M|L)$/i, "");
+}
+
+// Writes a WS list as a print-ready xlsx and downloads it — shared by the
+// Packing Lists WS buttons and the Existing Products Restock one (2026-12-17).
+// xlsx rather than CSV: the warehouse prints these, and a CSV can't carry
+// the 20pt font, fitted widths or the header repeated on every page.
+async function downloadWsListXlsx({ headers, rows, totalsRow, fileName, firstColumnIsBox }: {
+  headers: string[];
+  rows: (string | number)[][];
+  totalsRow: (string | number)[];
+  fileName: string;
+  firstColumnIsBox: boolean;
+}) {
+  const ExcelJS = (await import("exceljs")).default;
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("WS list", {
+    views: [{ state: "frozen", ySplit: 1 }],
+    pageSetup: {
+      paperSize: 9,
+      orientation: "landscape",
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      margins: { left: 0.25, right: 0.25, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 },
+    },
+  });
+  sheet.pageSetup.printTitlesRow = "1:1";
+  const allRows = [headers, ...rows, totalsRow];
+  allRows.forEach((values, rowIndex) => {
+    const row = sheet.addRow(values);
+    // Excel sizes rows for its default 11pt font, which would clip 20pt text.
+    row.height = 28;
+    const bold = rowIndex === 0 || rowIndex === allRows.length - 1;
+    row.eachCell({ includeEmpty: true }, (cell) => {
+      cell.font = { name: "Arial", size: 20, bold };
+      // Default thin black grid on every cell, so rows and columns read across.
+      cell.border = { top: { style: "thin" }, left: { style: "thin" }, bottom: { style: "thin" }, right: { style: "thin" } };
+    });
+  });
+  // Widths come from measuring the text in 20pt Arial (what Excel and
+  // Google Sheets draw it in), so Name is exactly wide enough and no wider.
+  // A column unit is ~7px; +1.5 leaves the cell's own padding.
+  const measure = document.createElement("canvas").getContext("2d");
+  const textUnits = (text: string, bold: boolean) => {
+    if (!measure) return text.length * 2;
+    measure.font = `${bold ? "bold " : ""}${(20 * 96) / 72}px Arial, Helvetica, sans-serif`;
+    return measure.measureText(text).width / 7;
+  };
+  const lastRow = allRows.length - 1;
+  const notesCol = headers.length - 1;
+  let usedUnits = 0;
+  headers.forEach((_, col) => {
+    if (col === notesCol) return;
+    // Box ignores the TOTAL label, which spills into the empty Name cell.
+    const widest = Math.max(
+      ...allRows.map((values, rowIndex) =>
+        firstColumnIsBox && col === 0 && rowIndex === lastRow ? 0 : textUnits(String(values[col] ?? ""), rowIndex === 0 || rowIndex === lastRow),
+      ),
+    );
+    const width = Math.ceil(widest + 1.5);
+    sheet.getColumn(col + 1).width = width;
+    usedUnits += width;
+  });
+  // Notes takes whatever is left of an A4 landscape page (~140 units at
+  // 100%), so spare room goes to writing space, never to Name.
+  sheet.getColumn(notesCol + 1).width = Math.max(30, 140 - usedUnits);
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+// Existing Products Restock: WS ALPHABETICAL LIST for one destination — every
+// product heading to a shipment, printed like the Packing Lists WS list but
+// before that packing list exists (user, 2026-12-17). Grouped by the row's
+// stamp — destination plus its departure date, exactly as the table shows it —
+// so "Send to AUS Sea 25 Dec" and "… 30 Dec" are separate sheets even when
+// they share a destination.
+type WsRestockRow = { destination: string; departureDate: string | null; title: string; sku: string; qtys: Record<string, number> };
+function WsDestinationListButton({ rows, sizes, destinationOptions }: {
+  rows: WsRestockRow[];
+  sizes: string[];
+  destinationOptions: RestockOption[];
+}) {
+  const [open, setOpen] = useState(false);
+  const stampOf = (row: WsRestockRow) =>
+    destinationStampStyle(row.destination, destinationOptions, row.departureDate)?.label ?? labelForOption(destinationOptions, row.destination);
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(stampOf(row), (counts.get(stampOf(row)) ?? 0) + 1);
+  const destinations = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+  const exportDestination = async (label: string) => {
+    setOpen(false);
+    const lines = rows
+      .filter((row) => stampOf(row) === label && (row.title.trim() || packingTotal(row.qtys) > 0))
+      .sort(
+        (a, b) =>
+          a.title.trim().localeCompare(b.title.trim(), undefined, { sensitivity: "base" }) ||
+          a.sku.localeCompare(b.sku),
+      );
+    // Only sizes these products use, in the restock table's own order.
+    const knownSizes = sizes.filter((size) => lines.some((line) => (line.qtys[size] || 0) > 0));
+    const otherSizes = [...new Set(lines.flatMap((line) => Object.keys(line.qtys).filter((size) => line.qtys[size] > 0)))]
+      .filter((size) => !knownSizes.includes(size));
+    const usedSizes = [...knownSizes, ...otherSizes];
+    const headers = ["Name", "SKU", ...usedSizes, "Total", "Notes"];
+    const dataRows: (string | number)[][] = lines.map((line) => [
+      line.title,
+      line.sku,
+      ...usedSizes.map((size) => line.qtys[size] || ""),
+      packingTotal(line.qtys) || "",
+      "",
+    ]);
+    const totalQty = lines.reduce((acc, line) => acc + packingTotal(line.qtys), 0);
+    const totalsRow: (string | number)[] = ["TOTAL", "", ...usedSizes.map(() => ""), totalQty || "", ""];
+    const fileName = label.replace(/[^a-z0-9-]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase() || "restock";
+    await downloadWsListXlsx({ headers, rows: dataRows, totalsRow, fileName: `${fileName}-ws-alphabetical.xlsx`, firstColumnIsBox: false });
+  };
+  return (
+    <div style={{ position: "relative" }}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        title="Download a shipment's products as an alphabetical list to print"
+        style={{ border: "1px solid #d1d5db", borderRadius: 8, padding: "7px 12px", background: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer", whiteSpace: "nowrap" }}
+      >WS ALPHABETICAL LIST ▾</button>
+      {open && <div onClick={() => setOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 199 }} />}
+      {open && (
+        <div style={{ position: "absolute", right: 0, top: "calc(100% + 6px)", zIndex: 200, background: "#fff", border: "1px solid #e5e7eb", borderRadius: 10, boxShadow: "0 8px 24px rgba(0,0,0,0.12)", padding: 8, minWidth: 260 }}>
+          <div style={{ fontSize: 12, color: "#6b7280", padding: "4px 8px 8px" }}>Pick a destination to download</div>
+          {destinations.length === 0 && <div style={{ padding: "6px 8px", fontSize: 13, color: "#6b7280" }}>No products have a destination yet.</div>}
+          {destinations.map((destination) => (
+            <button
+              key={destination}
+              type="button"
+              onClick={() => void exportDestination(destination)}
+              style={{ display: "flex", justifyContent: "space-between", gap: 16, width: "100%", border: "none", background: "transparent", padding: "8px", borderRadius: 6, cursor: "pointer", fontSize: 14, textAlign: "left" }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = "#f3f4f6"; }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+            >
+              <span style={{ fontWeight: 600 }}>{destination}</span>
+              <span style={{ color: "#6b7280" }}>{counts.get(destination)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function normalizeQtys(value: unknown): Record<string, number> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
   return Object.fromEntries(
@@ -17291,6 +17470,7 @@ export default function PortalDashboard() {
     destinationFilterCounts,
     priorityFilters,
     destinationFilters,
+    wsRestockRows,
     packingListsByProductId,
     openPackingLists,
     restockTotalsAll,
@@ -18521,12 +18701,15 @@ export default function PortalDashboard() {
                 allLabel="All destinations"
               />
             </label>
+            <div style={{ marginLeft: "auto" }}>
+              <WsDestinationListButton rows={wsRestockRows} sizes={sizes} destinationOptions={restockSettings.destinationOptions} />
+            </div>
             {/* USA Stock lives here (right end of the filters) instead of the
                 search header, so the header doesn't wrap/drop as the screen grows. */}
             <button
               type="button"
               onClick={() => updateParams({ page: "usa-stock" })}
-              style={{ ...s.usaStockNavButton, marginLeft: "auto" }}
+              style={s.usaStockNavButton}
               title="View products marked Send to USA as a picture grid"
             >🇺🇸 USA Stock</button>
             {currentUser?.role === "superadmin" && <RunMarkingButton />}
@@ -37509,10 +37692,6 @@ function PackingListDetail({
   // no price/value/weight, every line carrying its box number. The box is
   // filled down BEFORE sorting, or alphabetising would strand lines from
   // their box. Alphabetical sorts by name; numerical keeps box order.
-  const wsBaseSku = (sku: string | null | undefined) => {
-    const first = (sku ?? "").split(/[\s,]+/).find(Boolean) ?? "";
-    return first.replace(/(?<=\d)(XXXL|XXL|XL|XS|SLXL|LXL|SM|ML|S|M|L)$/i, "");
-  };
   const exportWsList = async (order: "alphabetical" | "numerical") => {
     // A line with no SKU borrows one from another line of the same product.
     const wsSourceLines: { id: number; productTitle: string; sku: string | null; qtys: unknown }[] = packingList.lines;
@@ -37560,75 +37739,11 @@ function PackingListDetail({
     const totalQty = lines.reduce((acc, { qtys }) => acc + packingTotal(qtys), 0);
     const totalsRow: (string | number)[] = ["TOTAL", "", "", ...sizes.map(() => ""), totalQty || "", ""];
 
-    // xlsx rather than CSV: the warehouse prints these, and a CSV can't carry
-    // the 20pt font, fitted widths or the header repeated on every page.
-    const ExcelJS = (await import("exceljs")).default;
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet("WS list", {
-      views: [{ state: "frozen", ySplit: 1 }],
-      pageSetup: {
-        paperSize: 9,
-        orientation: "landscape",
-        fitToPage: true,
-        fitToWidth: 1,
-        fitToHeight: 0,
-        margins: { left: 0.25, right: 0.25, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 },
-      },
-    });
-    sheet.pageSetup.printTitlesRow = "1:1";
-    const allRows = [headers, ...rows, totalsRow];
-    allRows.forEach((values, rowIndex) => {
-      const row = sheet.addRow(values);
-      // Excel sizes rows for its default 11pt font, which would clip 20pt text.
-      row.height = 28;
-      const bold = rowIndex === 0 || rowIndex === allRows.length - 1;
-      row.eachCell({ includeEmpty: true }, (cell) => {
-        cell.font = { name: "Arial", size: 20, bold };
-        // Default thin black grid on every cell, so rows and columns read across.
-        cell.border = { top: { style: "thin" }, left: { style: "thin" }, bottom: { style: "thin" }, right: { style: "thin" } };
-      });
-    });
-    // Widths come from measuring the text in 20pt Arial (what Excel and
-    // Google Sheets draw it in), so Name is exactly wide enough and no wider.
-    // A column unit is ~7px; +1.5 leaves the cell's own padding.
-    const measure = document.createElement("canvas").getContext("2d");
-    const textUnits = (text: string, bold: boolean) => {
-      if (!measure) return text.length * 2;
-      measure.font = `${bold ? "bold " : ""}${(20 * 96) / 72}px Arial, Helvetica, sans-serif`;
-      return measure.measureText(text).width / 7;
-    };
-    const lastRow = allRows.length - 1;
-    const notesCol = headers.length - 1;
-    let usedUnits = 0;
-    headers.forEach((_, col) => {
-      if (col === notesCol) return;
-      // Box ignores the TOTAL label, which spills into the empty Name cell.
-      const widest = Math.max(
-        ...allRows.map((values, rowIndex) =>
-          col === 0 && rowIndex === lastRow ? 0 : textUnits(String(values[col] ?? ""), rowIndex === 0 || rowIndex === lastRow),
-        ),
-      );
-      const width = Math.ceil(widest + 1.5);
-      sheet.getColumn(col + 1).width = width;
-      usedUnits += width;
-    });
-    // Notes takes whatever is left of an A4 landscape page (~140 units at
-    // 100%), so spare room goes to writing space, never to Name.
-    sheet.getColumn(notesCol + 1).width = Math.max(30, 140 - usedUnits);
-    const buffer = await workbook.xlsx.writeBuffer();
-    const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
     const fileName = `${packingList.invoiceNumber || packingList.title || `packing-list-${packingList.id}`}`
       .replace(/[^a-z0-9-]+/gi, "-")
       .replace(/^-+|-+$/g, "")
       .toLowerCase() || `packing-list-${packingList.id}`;
-    link.href = url;
-    link.download = `${fileName}-ws-${order}.xlsx`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    await downloadWsListXlsx({ headers, rows, totalsRow, fileName: `${fileName}-ws-${order}.xlsx`, firstColumnIsBox: true });
   };
 
   useEffect(() => {
