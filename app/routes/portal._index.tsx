@@ -9994,6 +9994,35 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true, index: idx, unlocked: true, fields: pulled, preserved: Array.from(editedSet) });
   }
 
+  if (intent === "fabric_order_set") {
+    // Koku 17 Dec 2026: On Order popup — dated order list goes in Order Date,
+    // the total in Quantity Ordered (same row). Adds the Order Date column to
+    // the sheet if it has none.
+    return withFabricSheetsLock(async () => {
+      const gid = String(form.get("gid") ?? "");
+      const rowIndex = Number(form.get("rowIndex"));
+      const qtyCol = Number(form.get("qtyCol"));
+      const value = String(form.get("value") ?? "");
+      const total = Number(form.get("total") ?? 0);
+      if (!gid || !Number.isInteger(rowIndex) || !Number.isInteger(qtyCol) || rowIndex < 0 || qtyCol < 0 || !Number.isFinite(total)) return jsonResponse({ ok: false });
+      const sheets = await loadManualFabricSheetsForAction();
+      const sheet = sheets.find((item) => item.gid === gid);
+      if (!sheet?.rows[rowIndex]) return jsonResponse({ ok: false });
+      await backupFabricSheets(sheets, currentUser?.name ?? null, "autosave");
+      let dateIdx = sheet.headers.findIndex((h) => /^order\s*date$/i.test(String(h ?? "").trim()));
+      if (dateIdx < 0) {
+        sheet.headers.push("Order Date");
+        dateIdx = sheet.headers.length - 1;
+        for (const r of sheet.rows) while (r.length < sheet.headers.length) r.push("");
+      }
+      const row = sheet.rows[rowIndex];
+      while (row.length <= Math.max(qtyCol, dateIdx)) row.push("");
+      row[qtyCol] = total > 0 ? String(total) : "";
+      row[dateIdx] = value;
+      await saveManualFabricSheets(sheets);
+      return jsonResponse({ ok: true });
+    });
+  }
   if (intent === "fabric_receive") {
     // Koku 17 Dec 2026: adding fabric RECEIVED in the Received popup also adds
     // those meters to this row's Meters in Stock; RETURNED / rejected takes them
@@ -34627,6 +34656,8 @@ function mergeFabricRowEntries(rows: UnifiedFabricRowEntry[]): UnifiedFabricRowE
     const orderEntry = existingIsOnOrder ? existing : entry;
     const mergedCells: Record<UnifiedFabricKey, UnifiedFabricCell | null> = { ...stockEntry.cells };
     mergedCells.onOrder = orderEntry.cells.onOrder ?? mergedCells.onOrder;
+    // The order date list belongs to the same row as Quantity Ordered.
+    if (orderEntry.cells.onOrder) mergedCells.orderDate = orderEntry.cells.orderDate ?? mergedCells.orderDate;
     const mergedEntry: UnifiedFabricRowEntry = {
       primarySheet: stockEntry.primarySheet,
       primaryRowIndex: stockEntry.primaryRowIndex,
@@ -35190,9 +35221,18 @@ function CombinedFabricRow({
       />
       {columns.map((column, colDisplayIdx) => {
         const cell = entry.cells[column.key];
+        const orderCell = entry.cells.onOrder;
         return (
           <FabricTd key={column.key} rowIndex={displayIndex} colIndex={colDisplayIdx}>
-            {column.key === "notes" ? (
+            {(column.key === "onOrder" || column.key === "orderDate") && orderCell ? (
+              <FabricOnOrderCell
+                qtyValue={orderCell.value}
+                dateValue={entry.cells.orderDate && entry.cells.orderDate.gid === orderCell.gid && entry.cells.orderDate.sourceRowIndex === orderCell.sourceRowIndex ? entry.cells.orderDate.value : ""}
+                fabricName={fabricName}
+                show={column.key === "onOrder" ? "qty" : "date"}
+                onSave={(dateText, total) => submitPortalCell(fetcher, { intent: "fabric_order_set", gid: orderCell.gid, rowIndex: orderCell.sourceRowIndex, qtyCol: orderCell.colIndex, value: dateText, total: String(total) })}
+              />
+            ) : column.key === "notes" ? (
               // Notes get the shared mention textarea + 💬 thread badge, the
               // same treatment as the restock and collection note cells.
               <FabricNotesCell
@@ -36710,6 +36750,107 @@ function serializeFabricReceipts(entries: FabricReceiptEntry[], leftovers: strin
     if (e.meters < 0) lines.push(`${e.kind === "rejected" ? "Rejected" : "Returned"}: ${(e.reason ?? "").replace(/\s+/g, " ").trim()}`);
   }
   return [...lines, ...leftovers].join("\n");
+}
+// ─── Fabric "On Order" + "Order Date" (Koku 17 Dec 2026) ─────────────────────
+// Same idea as Received: click → popup, type only the meters ordered, today's
+// date stamps itself. The dated list lives in the Order Date cell ("dd.mm.yyyy"
+// line, then meters); Quantity Ordered keeps the plain total so every on-order
+// figure in the portal keeps reading it. An old single value (e.g. 500 with a
+// typed date) shows as one entry.
+function fabricOrderEntries(qtyText: string, dateTextIn: string): { entries: FabricReceiptEntry[]; leftovers: string[] } {
+  // An ISO date ("2026-11-12") reads as 12.11.2026.
+  const dateText = String(dateTextIn ?? "").replace(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g, (_m, y, mo, d) => `${String(d).padStart(2, "0")}.${String(mo).padStart(2, "0")}.${y}`);
+  const { entries, leftovers } = parseFabricReceipts(dateText);
+  const pos = entries.filter((e) => e.meters > 0);
+  const listed = pos.reduce((a, e) => a + e.meters, 0);
+  const qty = Number(String(qtyText ?? "").replace(/[^0-9.]/g, "")) || 0;
+  if (qty > 0 && Math.abs(qty - listed) > 0.01 && qty > listed) {
+    const dm = String(dateText ?? "").match(/(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})/);
+    const date = dm ? `${dm[1].padStart(2, "0")}.${dm[2].padStart(2, "0")}.${dm[3].length === 2 ? `20${dm[3]}` : dm[3]}` : "";
+    pos.unshift({ date, meters: Math.round((qty - listed) * 100) / 100 });
+  }
+  return { entries: pos, leftovers: leftovers.filter((l) => !/^\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}$/.test(l)) };
+}
+function FabricOnOrderCell({ qtyValue, dateValue, fabricName, show, onSave }: { qtyValue: string; dateValue: string; fabricName: string; show: "qty" | "date"; onSave: (dateText: string, total: number) => void }) {
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState("");
+  const { entries, leftovers } = fabricOrderEntries(qtyValue, dateValue);
+  const total = entries.reduce((a, e) => a + e.meters, 0);
+  const fmt = (n: number) => (Math.round(n * 10) / 10).toLocaleString();
+  const today = () => { const d = new Date(); return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`; };
+  const save = (next: FabricReceiptEntry[]) => onSave(serializeFabricReceipts(next, leftovers), Math.round(next.reduce((a, e) => a + e.meters, 0) * 100) / 100);
+  const add = () => {
+    const m = Number(amount.replace(/[^0-9.]/g, ""));
+    if (!(m > 0)) return;
+    save([...entries, { date: today(), meters: m }]);
+    setAmount("");
+  };
+  const remove = (i: number) => {
+    if (!window.confirm(`Remove this order of ${fmt(entries[i].meters)}m?`)) return;
+    save(entries.filter((_, j) => j !== i));
+  };
+  const lastDate = [...entries].reverse().find((e) => e.date)?.date ?? "";
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} title="Click to see / add fabric on order"
+        style={{ width: "100%", border: "none", background: "transparent", cursor: "pointer", textAlign: "center", padding: 4, font: "inherit" }}>
+        {show === "qty" ? (
+          total > 0 ? (
+            <span style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
+              <strong style={{ fontSize: 14, color: "#92400e" }}>{fmt(total)}m</strong>
+              {entries.length > 1 ? <span style={{ fontSize: 11, color: "#6b7280" }}>{entries.length} orders</span> : null}
+            </span>
+          ) : <span style={{ fontSize: 12, color: "#b45309", fontWeight: 700 }}>+ Add order</span>
+        ) : (
+          lastDate ? <span style={{ fontSize: 13, fontWeight: 700, color: "#374151" }}>{lastDate}</span> : <span style={{ fontSize: 12, color: "#cbd5e1" }}>—</span>
+        )}
+      </button>
+      {open && typeof document !== "undefined" && createPortal(
+        <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }} onClick={() => setOpen(false)}>
+          <div onClick={(e) => e.stopPropagation()} style={{ background: "#fff", borderRadius: 14, width: 400, maxWidth: "100%", maxHeight: "85vh", overflow: "auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)", padding: 18 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 10 }}>
+              <div>
+                <div style={{ fontSize: 17, fontWeight: 800, color: "#111827" }}>{fabricName || "Fabric"} — on order</div>
+                <div style={{ fontSize: 11.5, color: "#92400e", marginTop: 2 }}>Type the meters ordered — today's date is added by itself.</div>
+              </div>
+              <button type="button" onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "4px 10px", cursor: "pointer", fontWeight: 700 }}>Close</button>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+              <input type="text" inputMode="decimal" autoFocus value={amount} onChange={(e) => setAmount(e.currentTarget.value.replace(/[^0-9.]/g, ""))}
+                onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="Meters ordered" style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
+              <button type="button" onClick={add} disabled={!(Number(amount) > 0)}
+                style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 ? "#d97706" : "#cbd5e1", cursor: Number(amount) > 0 ? "pointer" : "default" }}>
+                Add · {today()}
+              </button>
+            </div>
+            {entries.length === 0 ? <div style={{ fontSize: 13, color: "#9ca3af", textAlign: "center", padding: 12 }}>Nothing on order.</div> : (
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13.5 }}>
+                <thead><tr style={{ color: "#6b7280", fontSize: 11.5, textAlign: "left" }}><th style={{ padding: "4px 6px" }}>Order date</th><th style={{ padding: "4px 6px", textAlign: "right" }}>Meters</th><th /></tr></thead>
+                <tbody>
+                  {entries.map((e, i) => (
+                    <tr key={i} style={{ borderTop: "1px solid #f1f5f9" }}>
+                      <td style={{ padding: "6px" }}>{e.date || "—"}</td>
+                      <td style={{ padding: "6px", textAlign: "right", fontWeight: 800 }}>{fmt(e.meters)}</td>
+                      <td style={{ padding: "6px", textAlign: "right" }}><button type="button" onClick={() => remove(i)} title="Remove" style={{ border: "none", background: "transparent", color: "#9ca3af", cursor: "pointer", fontSize: 15 }}>×</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr style={{ borderTop: "2px solid #111827", background: "#fffbeb" }}>
+                    <td style={{ padding: "8px 6px", fontWeight: 800 }}>Total on order</td>
+                    <td style={{ padding: "8px 6px", textAlign: "right", fontWeight: 900, fontSize: 15, color: "#92400e" }}>{fmt(total)}m</td>
+                    <td />
+                  </tr>
+                </tfoot>
+              </table>
+            )}
+            {leftovers.length > 0 && <div style={{ marginTop: 10, fontSize: 11.5, color: "#6b7280" }}>Other notes kept: {leftovers.join(" · ")}</div>}
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
+  );
 }
 function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabricName: string; onSave: (v: string, stockDelta: number) => void }) {
   const [open, setOpen] = useState(false);
