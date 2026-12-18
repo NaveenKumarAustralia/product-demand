@@ -44981,8 +44981,7 @@ function PartnerFabricHeld({ view }: { view?: { names: string[]; given: PartnerF
                 <th style={{ padding: "3px 8px" }}>Given by us (m)</th>
                 <th style={{ padding: "3px 8px" }}>Received from supplier (m)</th>
                 <th style={{ padding: "3px 8px" }}>Returned (m)</th>
-                <th style={{ padding: "3px 8px" }}>In stock (m)</th>
-                <th style={{ padding: "3px 8px" }}>Updated</th>
+                <th style={{ padding: "3px 8px" }}>Meters in stock</th>
               </tr>
             </thead>
             <tbody>
@@ -44997,8 +44996,7 @@ function PartnerFabricHeld({ view }: { view?: { names: string[]; given: PartnerF
                     <td style={{ padding: "4px 8px" }}>{b.given.has(f) ? r1(b.given.get(f) ?? 0) : "—"}</td>
                     <td style={{ padding: "4px 8px" }}>{rec ? r1(rec) : "—"}</td>
                     <td style={{ padding: "4px 8px" }}>{ret ? r1(ret) : "—"}</td>
-                    <td style={{ padding: "4px 8px", fontWeight: 800 }}>{l ? r1(l.meters) : "not written yet"}</td>
-                    <td style={{ padding: "4px 8px" }}>{l ? day(l.at) : "—"}</td>
+                    <td style={{ padding: "4px 8px", fontWeight: 800 }}>{l ? r1(l.meters) : "—"}</td>
                   </tr>
                 );
               })}

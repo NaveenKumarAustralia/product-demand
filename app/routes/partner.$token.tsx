@@ -87,7 +87,7 @@ export async function loader({ params }: LoaderFunctionArgs) {
     const hist = w?.history ?? [];
     const received = hist.filter((h) => h.kind === "received").reduce((a, h) => a + (h.change ?? 0), 0);
     const returned = hist.filter((h) => h.kind === "returned").reduce((a, h) => a - (h.change ?? 0), 0);
-    return { ...f, given: r1(f.given), used: r1(f.used), toCut: r1(f.toCut), left: w ? r1(w.meters) : r1(f.given - f.used), leftWritten: w ? w.at : "", received: r1(received), returned: r1(returned), history: hist.slice(-30).reverse() };
+    return { ...f, given: r1(f.given), used: r1(f.used), toCut: r1(f.toCut), left: w ? r1(w.meters) : 0, leftWritten: w ? w.at : "", received: r1(received), returned: r1(returned), history: hist.slice(-30).reverse() };
   });
   const boxes = (boxesAll?.[partnerKey(p.name)] ?? []) as PartnerBoxLine[];
   const nextBox = boxes.filter((b) => !b.merged).reduce((a, b) => Math.max(a, b.box), 0) + 1;
@@ -251,15 +251,15 @@ const RETURN_REASONS = ["Fabric quality", "Print defect", "Colour fastness", "Sh
 function FabricStockCell({ f, newFabric = false }: { f: FabricRowView; newFabric?: boolean }) {
   const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
   const [open, setOpen] = useState(false);
-  const [mode, setMode] = useState<"received" | "returned" | "left">("received");
+  const [mode, setMode] = useState<"received" | "returned">("received");
   const [name, setName] = useState(f.name);
   const [val, setVal] = useState("");
   const [reason, setReason] = useState("");
   const day = (iso: string) => new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
-  const can = name.trim() && val !== "" && (mode === "left" ? Number(val) >= 0 : Number(val) > 0) && (mode !== "returned" || reason);
+  const can = name.trim() && Number(val) > 0 && (mode !== "returned" || reason);
   const save = () => {
     if (!can) return;
-    fetcher.submit(mode === "left" ? { intent: "fabric_left", fabric: name.trim(), meters: val } : { intent: "fabric_receive", fabric: name.trim(), meters: val, kind: mode, reason }, { method: "post" });
+    fetcher.submit({ intent: "fabric_receive", fabric: name.trim(), meters: val, kind: mode, reason }, { method: "post" });
     setVal(""); setReason(""); setOpen(false);
   };
   const label = (k?: string) => (k === "received" ? "Received" : k === "returned" ? "Returned" : k === "given" ? "Given by Aisling" : "Left (counted)");
@@ -268,10 +268,9 @@ function FabricStockCell({ f, newFabric = false }: { f: FabricRowView; newFabric
       {newFabric ? (
         <button type="button" onClick={() => setOpen(true)} style={{ border: "1px dashed #0d9488", background: "#fff", color: "#0f766e", borderRadius: 10, padding: "8px 14px", fontWeight: 800, cursor: "pointer", fontSize: 14 }}>＋ New fabric received</button>
       ) : (
-        <button type="button" onClick={() => setOpen(true)} title="Received / returned / left after cutting"
-          style={{ border: "1px solid #0d9488", background: "#f0fdfa", color: f.leftWritten ? "#0f172a" : "#64748b", borderRadius: 8, padding: "3px 8px", fontWeight: 800, cursor: "pointer", fontSize: 13.5 }}>
-          {f.left} m ✎
-          <div style={{ fontSize: 10.5, fontWeight: 600, color: "#64748b" }}>{f.leftWritten ? day(f.leftWritten) : "estimate"}</div>
+        <button type="button" onClick={() => setOpen(true)} title="Fabric received / returned"
+          style={{ border: "1px solid #0d9488", background: "#f0fdfa", color: "#0f172a", borderRadius: 8, padding: "3px 8px", fontWeight: 800, cursor: "pointer", fontSize: 13.5 }}>
+          {f.received || f.returned ? `${Math.round(((f.received ?? 0) - (f.returned ?? 0)) * 10) / 10} m` : "+ Add"}
         </button>
       )}
       {open && (
@@ -281,13 +280,13 @@ function FabricStockCell({ f, newFabric = false }: { f: FabricRowView; newFabric
               <div style={{ fontSize: 17, fontWeight: 900 }}>{newFabric ? "New fabric received" : f.name}</div>
               <button type="button" onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "4px 10px", fontWeight: 700, cursor: "pointer" }}>Close</button>
             </div>
-            {!newFabric && <div style={{ fontSize: 14, marginBottom: 10 }}>In stock now: <strong>{f.left} m</strong>{f.received ? ` · received ${f.received} m` : ""}{f.returned ? ` · returned ${f.returned} m` : ""}</div>}
+            <div style={{ fontSize: 11.5, color: "#0f766e", marginBottom: 8 }}>Received is added to Meters in Stock automatically; Returned is taken off.</div>
             {newFabric && <input placeholder="Fabric / print name" value={name} onChange={(e) => setName(e.currentTarget.value)} style={{ width: "100%", boxSizing: "border-box", border: "1px solid #cbd5e1", borderRadius: 8, padding: "9px 12px", fontSize: 15, marginBottom: 8 }} />}
             <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
-              {(newFabric ? (["received"] as const) : (["received", "returned", "left"] as const)).map((k) => (
+              {(newFabric ? (["received"] as const) : (["received", "returned"] as const)).map((k) => (
                 <button key={k} type="button" onClick={() => { setMode(k); setReason(""); }}
                   style={{ flex: 1, borderRadius: 8, padding: "8px 0", fontWeight: 800, fontSize: 13, cursor: "pointer", border: `2px solid ${mode === k ? (k === "returned" ? "#dc2626" : "#0d9488") : "#e5e7eb"}`, background: mode === k ? (k === "returned" ? "#fef2f2" : "#f0fdfa") : "#fff" }}>
-                  {k === "received" ? "＋ Received" : k === "returned" ? "↩ Returned" : "✎ Left after cutting"}
+                  {k === "received" ? "＋ Received" : "↩ Returned"}
                 </button>
               ))}
             </div>
@@ -300,28 +299,51 @@ function FabricStockCell({ f, newFabric = false }: { f: FabricRowView; newFabric
             )}
             <div style={{ display: "flex", gap: 8 }}>
               <input type="text" inputMode="decimal" autoFocus value={val} onChange={(e) => setVal(e.currentTarget.value.replace(/[^0-9.]/g, ""))} onKeyDown={(e) => { if (e.key === "Enter") save(); }}
-                placeholder={mode === "left" ? "Meters left now" : "Meters"} style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
+                placeholder="Meters" style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
               <button type="button" disabled={!can} onClick={save} style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, color: "#fff", background: can ? (mode === "returned" ? "#dc2626" : "#0d9488") : "#cbd5e1", cursor: can ? "pointer" : "default" }}>Save</button>
             </div>
             <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>Today's date is added by itself.</div>
             {(f.history ?? []).length > 0 && (
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, marginTop: 12 }}>
                 <tbody>
-                  {(f.history ?? []).map((h, i) => (
+                  {[...(f.history ?? [])].filter((h) => h.kind === "received" || h.kind === "returned").reverse().map((h, i) => (
                     <tr key={i} style={{ borderTop: "1px solid #f1f5f9" }}>
                       <td style={{ padding: 5 }}>{day(h.at)}</td>
                       <td style={{ padding: 5, fontWeight: 700 }}>{label(h.kind)}{h.reason ? <div style={{ fontWeight: 500, fontSize: 12, color: "#6b7280" }}>{h.reason}</div> : null}</td>
-                      <td style={{ padding: 5, textAlign: "right" }}>{h.change != null ? `${h.change > 0 ? "+" : ""}${h.change}` : ""}</td>
-                      <td style={{ padding: 5, textAlign: "right", fontWeight: 800 }}>{h.meters} m</td>
+                      <td style={{ padding: 5, textAlign: "right", fontWeight: 800 }}>{h.change != null ? `${h.change > 0 ? "" : "−"}${Math.abs(h.change)}` : ""}</td>
                     </tr>
                   ))}
                 </tbody>
+                <tfoot>
+                  <tr style={{ borderTop: "2px solid #111827", background: "#f0fdf4" }}>
+                    <td style={{ padding: 6, fontWeight: 800 }} colSpan={2}>Total</td>
+                    <td style={{ padding: 6, textAlign: "right", fontWeight: 900 }}>{Math.round(((f.received ?? 0) - (f.returned ?? 0)) * 10) / 10} m</td>
+                  </tr>
+                </tfoot>
               </table>
             )}
           </div>
         </div>
       )}
     </>
+  );
+}
+
+// Meters in Stock: a plain number they keep right by hand (e.g. 4,000 came,
+// 3,000 used → they write 1,000). No date — same as our factory's sheet.
+function StockEditCell({ fabric, left }: { fabric: string; left: number }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [edit, setEdit] = useState(false);
+  const [val, setVal] = useState("");
+  const shown = fetcher.formData ? Number(fetcher.formData.get("meters")) : left;
+  if (!edit) return <button type="button" onClick={() => { setVal(String(shown)); setEdit(true); }} title="Change meters in stock" style={{ border: "1px solid #cbd5e1", background: "#fff", borderRadius: 8, padding: "3px 10px", fontWeight: 800, cursor: "pointer", fontSize: 14 }}>{shown} m</button>;
+  const save = () => { if (val === "") return; fetcher.submit({ intent: "fabric_left", fabric, meters: val }, { method: "post" }); setEdit(false); };
+  return (
+    <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+      <input type="text" inputMode="decimal" autoFocus value={val} onChange={(e) => setVal(e.currentTarget.value.replace(/[^0-9.]/g, ""))} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEdit(false); }}
+        style={{ width: 80, border: "1px solid #94a3b8", borderRadius: 6, padding: "4px 6px", fontSize: 14, fontWeight: 700, textAlign: "right" }} />
+      <button type="button" onClick={save} style={{ border: "none", background: "#0d9488", color: "#fff", borderRadius: 6, padding: "5px 8px", fontWeight: 800, cursor: "pointer" }}>Save</button>
+    </span>
   );
 }
 
@@ -362,11 +384,11 @@ export default function PartnerPage() {
       {(
         <div style={{ background: "#fff", borderRadius: 12, padding: 12, marginBottom: 12, overflowX: "auto" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
-            <div style={{ fontSize: 13, fontWeight: 800, color: "#0f766e" }}>🧵 Fabric (meters) — tap a stock figure to add a delivery, a return or what's left after cutting</div>
+            <div style={{ fontSize: 13, fontWeight: 800, color: "#0f766e" }}>🧵 Fabric (meters)</div>
             <FabricStockCell f={{ name: "", left: 0 }} newFabric />
           </div>
           <table style={{ borderCollapse: "collapse", fontSize: 13.5, width: "100%" }}>
-            <thead><tr style={{ color: "#64748b", textAlign: "right" }}><th style={{ textAlign: "left", padding: "4px 6px" }}>Fabric</th><th style={{ padding: "4px 6px" }}>Pieces</th><th style={{ padding: "4px 6px" }}>Given</th><th style={{ padding: "4px 6px" }}>Used</th><th style={{ padding: "4px 6px" }}>In stock</th><th style={{ padding: "4px 6px" }}>Still to cut</th><th style={{ padding: "4px 6px" }}></th></tr></thead>
+            <thead><tr style={{ color: "#64748b", textAlign: "right" }}><th style={{ textAlign: "left", padding: "4px 6px" }}>Fabric</th><th style={{ padding: "4px 6px" }}>Pieces</th><th style={{ padding: "4px 6px" }}>Received</th><th style={{ padding: "4px 6px" }}>Meters in stock</th><th style={{ padding: "4px 6px" }}>Still to cut</th><th style={{ padding: "4px 6px" }}></th></tr></thead>
             <tbody>
               {d.fabric.map((f: { name: string; pcs: number; given: number; used: number; left: number; toCut: number; unknown: number }) => {
                 const short = Math.round((f.toCut - f.left) * 10) / 10;
@@ -374,9 +396,8 @@ export default function PartnerPage() {
                   <tr key={f.name} style={{ borderTop: "1px solid #f1f5f9", textAlign: "right" }}>
                     <td style={{ textAlign: "left", padding: "5px 6px", fontWeight: 700 }}>{f.name}</td>
                     <td style={{ padding: "5px 6px" }}>{f.pcs}</td>
-                    <td style={{ padding: "5px 6px" }}>{f.given}</td>
-                    <td style={{ padding: "5px 6px" }}>{f.used}</td>
-                    <td style={{ padding: "5px 6px", fontWeight: 800 }}><FabricStockCell f={f as FabricRowView} /></td>
+                    <td style={{ padding: "5px 6px" }}><FabricStockCell f={f as FabricRowView} /></td>
+                    <td style={{ padding: "5px 6px", fontWeight: 800 }}><StockEditCell fabric={f.name} left={f.left} /></td>
                     <td style={{ padding: "5px 6px" }}>{f.toCut}{f.unknown ? ` + ${f.unknown} pcs` : ""}</td>
                     <td style={{ padding: "5px 6px", textAlign: "left" }}>{f.toCut > 0 ? (short > 0 ? <span style={{ color: "#b91c1c", fontWeight: 800 }}>Short ~{short} m</span> : <span style={{ color: "#166534", fontWeight: 700 }}>Enough ✓</span>) : null}</td>
                   </tr>
