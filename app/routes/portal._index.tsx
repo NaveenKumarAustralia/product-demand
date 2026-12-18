@@ -30,7 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_FABRIC_LEFT_KEY, PARTNER_BOXES_KEY, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric, type PartnerFabricLeft, type PartnerBoxes } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_FABRIC_LEFT_KEY, PARTNER_BOXES_KEY, partnerFabricApply, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric, type PartnerFabricLeft, type PartnerBoxes } from "../partner.server";
 import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_PINS_KEY, ATT_SHIFTS_KEY, attMakePins, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
@@ -6188,6 +6188,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const { randomBytes } = await import("node:crypto");
       list.push({ id: randomBytes(6).toString("hex"), at: new Date().toISOString(), fabric, meters: Math.round(meters * 10) / 10, by: currentUser?.name ?? "", note: String(form.get("note") ?? "").trim().slice(0, 120) || undefined });
       all[k] = list;
+      // Their stock goes up by what we gave (Koku 18 Dec 2026).
+      const led = (await pGet<PartnerFabricLeft>(PARTNER_FABRIC_LEFT_KEY, {})) ?? {};
+      await pSet(PARTNER_FABRIC_LEFT_KEY, partnerFabricApply(led, partner, fabric, "given", Math.round(meters * 10) / 10, currentUser?.name ?? "Aisling"));
     }
     await pSet(PARTNER_FABRIC_KEY, all);
     return Response.json({ ok: true });
@@ -44969,24 +44972,31 @@ function PartnerFabricHeld({ view }: { view?: { names: string[]; given: PartnerF
         <div key={b.name} style={{ background: "#f1f5f9", border: "1px dashed #94a3b8", borderRadius: 10, padding: "10px 12px", color: "#475569" }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
             <strong style={{ fontSize: 14, color: "#334155" }}>🔒 Fabric with {b.name}</strong>
-            <span style={{ fontSize: 12 }}>Only {b.name} can change "Left" — they write it on their own page after each cutting.</span>
+            <span style={{ fontSize: 12 }}>Only {b.name} can change this — deliveries from the supplier, returns and what's left after cutting are entered on their own page.</span>
           </div>
           <table style={{ borderCollapse: "collapse", fontSize: 13, minWidth: 420 }}>
             <thead>
               <tr style={{ textAlign: "right", fontSize: 11.5, color: "#64748b" }}>
                 <th style={{ textAlign: "left", padding: "3px 8px" }}>Fabric</th>
-                <th style={{ padding: "3px 8px" }}>Given (m)</th>
-                <th style={{ padding: "3px 8px" }}>Left (m)</th>
-                <th style={{ padding: "3px 8px" }}>Left updated</th>
+                <th style={{ padding: "3px 8px" }}>Given by us (m)</th>
+                <th style={{ padding: "3px 8px" }}>Received from supplier (m)</th>
+                <th style={{ padding: "3px 8px" }}>Returned (m)</th>
+                <th style={{ padding: "3px 8px" }}>In stock (m)</th>
+                <th style={{ padding: "3px 8px" }}>Updated</th>
               </tr>
             </thead>
             <tbody>
               {b.fabrics.map((f) => {
                 const l = b.left[f];
+                const h = l?.history ?? [];
+                const rec = h.filter((x) => x.kind === "received").reduce((a, x) => a + (x.change ?? 0), 0);
+                const ret = h.filter((x) => x.kind === "returned").reduce((a, x) => a - (x.change ?? 0), 0);
                 return (
                   <tr key={f} style={{ borderTop: "1px solid #e2e8f0", textAlign: "right" }}>
                     <td style={{ textAlign: "left", padding: "4px 8px", fontWeight: 700 }}>{f}</td>
                     <td style={{ padding: "4px 8px" }}>{b.given.has(f) ? r1(b.given.get(f) ?? 0) : "—"}</td>
+                    <td style={{ padding: "4px 8px" }}>{rec ? r1(rec) : "—"}</td>
+                    <td style={{ padding: "4px 8px" }}>{ret ? r1(ret) : "—"}</td>
                     <td style={{ padding: "4px 8px", fontWeight: 800 }}>{l ? r1(l.meters) : "not written yet"}</td>
                     <td style={{ padding: "4px 8px" }}>{l ? day(l.at) : "—"}</td>
                   </tr>

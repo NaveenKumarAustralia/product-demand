@@ -48,5 +48,24 @@ export type PartnerBoxes = Record<string, PartnerBoxLine[]>; // by partner name,
 // on Fabric In Stock. By partner (lower-case) → fabric name → latest figure,
 // with the history kept so the record is complete.
 export const PARTNER_FABRIC_LEFT_KEY = "partner-fabric-left-v1";
-export type PartnerFabricLeftEntry = { meters: number; at: string; by?: string };
+// kind: "left" = they set the stock to this figure (after cutting);
+// "received" = a delivery came straight from the supplier (adds);
+// "returned" = sent back to the supplier, with a reason (takes off);
+// "given" = we handed fabric over (adds). Koku 18 Dec 2026: same as our factory.
+export type PartnerFabricLeftEntry = { meters: number; at: string; by?: string; kind?: "left" | "received" | "returned" | "given"; change?: number; reason?: string };
 export type PartnerFabricLeft = Record<string, Record<string, { meters: number; at: string; by?: string; history?: PartnerFabricLeftEntry[] }>>;
+
+// One change to an outside factory's fabric stock (shared by their page and FO).
+export function partnerFabricApply(all: PartnerFabricLeft, partner: string, fabric: string, kind: "left" | "received" | "returned" | "given", meters: number, by: string, reason?: string): PartnerFabricLeft {
+  const k = partnerKey(partner);
+  const mine = { ...(all[k] ?? {}) };
+  const name = Object.keys(mine).find((n) => n.trim().toLowerCase() === fabric.trim().toLowerCase()) ?? fabric.trim();
+  const prev = mine[name];
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+  const cur = prev?.meters ?? 0;
+  const next = kind === "left" ? meters : kind === "returned" ? Math.max(0, cur - meters) : cur + meters;
+  const at = new Date().toISOString();
+  const entry: PartnerFabricLeftEntry = { meters: r1(next), at, by, kind, change: r1(kind === "left" ? next - cur : kind === "returned" ? -meters : meters), ...(reason ? { reason } : {}) };
+  mine[name] = { meters: r1(next), at, by, history: [...(prev?.history ?? []), entry].slice(-500) };
+  return { ...all, [k]: mine };
+}
