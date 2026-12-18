@@ -183,6 +183,19 @@ export async function action({ request, params }: ActionFunctionArgs) {
     } catch (e) { console.warn("[partner cut record] skipped:", e); }
   }
   await pSet(PARTNER_PROGRESS_KEY, { ...(progress ?? {}), [key]: { stage, at: new Date().toISOString(), by: p.name, ...(cutAt ? { cutAt } : {}) } });
+  // Koku 18 Dec 2026: the restock page status follows their stage
+  // (Cutting → On Cutting, Stitching → On Stitching … Ready → Ready).
+  if (key.startsWith("r:")) {
+    const id = Number(key.slice(2));
+    const status = stage === "waiting" ? "on_order" : stage === "ready" ? "ready" : `on_${stage}`;
+    try {
+      const o = await prisma.supplierOrder.findUnique({ where: { id }, select: { supplierStatus: true, productTitle: true } });
+      if (o && o.supplierStatus !== status && o.supplierStatus !== "in_shipment") {
+        await prisma.supplierOrder.update({ where: { id }, data: { supplierStatus: status } });
+        await prisma.activityLog.create({ data: { userName: p.name, action: "Updated", entity: "Restock Order", entityId: String(id), entityName: o.productTitle ?? "", field: `Status (${p.name} page)`, fromValue: o.supplierStatus ?? "", toValue: status } }).catch(() => {});
+      }
+    } catch (e) { console.warn("[partner status sync] skipped:", e); }
+  }
   return Response.json({ ok: true });
 }
 
