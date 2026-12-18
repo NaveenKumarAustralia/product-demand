@@ -356,7 +356,7 @@ async function factoryReconcileStatus(orderKey: string, userName: string, mapsIn
       if (!order || order.status !== "open" || cur === target || !inFlow(cur, false)) return;
       await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
       await reconcileOrderFabricConsumption(orderId);
-      await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+      await reconcileProductionCutRecord(orderId, userName, { prevStatus: cur });
       await prisma.activityLog.create({ data: { userName, action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field, toValue: target } }).catch(() => {});
     } else if (orderKey.startsWith("c:")) {
       const [, cidRaw, ...rest] = orderKey.split(":");
@@ -2433,6 +2433,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (e) {
     console.warn("[factory status reconcile backfill] skipped:", e);
   }
+  // One-time (Koku, 18 Dec 2026): re-date the Production Cuts log to the day
+  // each order FIRST left On Order, and add the FO cuts that were never logged.
+  await backfillProductionCutsFromHistory().catch((e) => console.warn("[cut backfill] failed", e));
   // One-time (Koku asked, 8 Dec 2026): wipe the FO test records of his test
   // product Mabel Dress Neela (restock order #2367) at every stage and put
   // it back to On Order, so it starts clean.
@@ -6464,7 +6467,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         if (!order || order.status !== "open" || !canMove(order.supplierStatus ?? "on_order", false)) return;
         await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: target } });
         await reconcileOrderFabricConsumption(orderId);
-        await reconcileProductionCutRecord(orderId, userName, { allowCreate: false });
+        await reconcileProductionCutRecord(orderId, userName, { prevStatus: order.supplierStatus ?? "on_order" });
         await remember(order.supplierStatus ?? "on_order", "Restock Order", String(orderId), order.productTitle ?? `Order #${orderId}`);
       } else if (orderKey.startsWith("c:")) {
         const [, cidRaw, ...rest] = orderKey.split(":");
@@ -8432,8 +8435,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
               // Production / Ready / In Shipment) from a non-production one — so a
               // collection product moved to production here records the cut, even if
               // it skips straight to Ready. Already-in-production re-saves don't.
-              const enteringProduction = FABRIC_CONSUMED_STATUSES.has(statusNow) && !FABRIC_CONSUMED_STATUSES.has(prevOrderStatus ?? "");
-              await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { allowCreate: enteringProduction });
+              await reconcileProductionCutRecord(oid, currentUser?.name ?? null, { prevStatus: prevOrderStatus ?? "on_order" });
             }
           }
         }
@@ -10714,8 +10716,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // Log a cut when the order ENTERS a production stage (On Production / Ready /
       // In Shipment) from a non-production one — not only on the exact On Order →
       // On Production step, so a product sent straight to Ready is still counted.
-      const enteringProduction = FABRIC_CONSUMED_STATUSES.has(newStatusForCut) && !FABRIC_CONSUMED_STATUSES.has(prevSupplierStatusForCut ?? "");
-      await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { allowCreate: enteringProduction });
+      void newStatusForCut;
+      await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { prevStatus: prevSupplierStatusForCut ?? "on_order" });
       // NOTE: entering "In Shipment" does NOT auto-select a packing list — the
       // user picks the shipment manually via the Status-cell dropdown (an order
       // is only put into a list when that list is explicitly chosen). This avoids
@@ -36725,6 +36727,20 @@ function computeFabricPinAssignments(productInfo: ProductInfo): Map<string, Arra
 // deducted from PHYSICAL stock. on_order/cancelled keep it in stock (reserved
 // only). Entering a consumed status deducts; leaving it restores.
 const FABRIC_CONSUMED_STATUSES = new Set(["on_production", "ready", "in_shipment"]);
+// Koku 18 Dec 2026: the Production Cuts log counts an order as CUT the day it
+// FIRST leaves On Order — any later status (On Cutting, Cutting Done, On
+// Stitching … Ready, In Shipment, Arrived) is "already cut". The date never
+// moves after that. Only On Order / Cancelled (or blank) mean "not cut".
+const NOT_CUT_STATUSES = new Set(["", "on_order", "cancelled"]);
+function isCutStatus(status: string | null | undefined): boolean {
+  return !NOT_CUT_STATUSES.has(String(status ?? "").trim());
+}
+// Cut day = the factory's (India) calendar day, stored at 12:00 UTC so the
+// Production Cuts page (which groups by UTC date) shows the same day.
+function cutDayDate(at: Date = new Date()): Date {
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(at);
+  return new Date(`${day}T12:00:00.000Z`);
+}
 
 // Adjust the "Meters in Stock" of the fabric row identified by fabricKey by
 // deltaMeters (negative deducts, positive restores). Only real stock rows (with
@@ -36836,27 +36852,28 @@ async function reconcileOrderFabricConsumption(_orderId: number): Promise<void> 
 //     REMOVE the cut record (an un-cut row shouldn't count).
 // The cut record has no cascade to SupplierOrder, so a deleted row keeps its log
 // entry (qty frozen at its last synced value). Best-effort; never throws.
-async function reconcileProductionCutRecord(orderId: number, actorName: string | null, opts: { allowCreate?: boolean } = {}): Promise<void> {
+async function reconcileProductionCutRecord(orderId: number, actorName: string | null, opts: { allowCreate?: boolean; prevStatus?: string | null } = {}): Promise<void> {
   try {
     const order = await prisma.supplierOrder.findUnique({
       where: { id: orderId },
       select: { id: true, shop: true, productId: true, productTitle: true, supplier: true, productType: true, totalQty: true, supplierStatus: true, productionDate: true, lines: { select: { qtyOrdered: true } } },
     });
     if (!order) return;
-    const inProduction = FABRIC_CONSUMED_STATUSES.has(order.supplierStatus);
-    const qty = (order.totalQty ?? 0) > 0 ? order.totalQty : (order.lines ?? []).reduce((s, l) => s + (l.qtyOrdered || 0), 0);
-    if (inProduction) {
+    const cut = isCutStatus(order.supplierStatus);
+    const qty = (order.totalQty ?? 0) > 0 ? order.totalQty : (order.lines ?? []).reduce((s: number, l: { qtyOrdered: number }) => s + (l.qtyOrdered || 0), 0);
+    // A new cut is logged only when the order has just come OUT of On Order
+    // (prevStatus given and not a cut status), or the caller says so.
+    const firstCut = opts.allowCreate === true || (opts.prevStatus !== undefined && !isCutStatus(opts.prevStatus));
+    if (cut) {
       const existing = await prisma.productionCutRecord.findUnique({ where: { supplierOrderId: orderId }, select: { id: true } });
       if (existing) {
-        // Keep the piece count + descriptive fields synced while the row exists;
-        // leave productionDate alone (that's the recorded cut date, edited separately).
+        // Keep the piece count + descriptive fields synced; the cut date never moves.
         await prisma.productionCutRecord.update({
           where: { supplierOrderId: orderId },
           data: { qty, productTitle: order.productTitle ?? "(untitled)", supplier: order.supplier ?? null, productType: order.productType ?? null, productId: order.productId ?? null },
         });
-      } else if (opts.allowCreate) {
-        // First-time cut (On Order → On Production). Stamp the cut date + log it.
-        const productionDate = order.productionDate ?? new Date();
+      } else if (firstCut) {
+        const productionDate = cutDayDate();
         // Auto ETA: 30 days after the cut date (staff can still edit it afterwards).
         const eta = new Date(productionDate.getTime() + 30 * 24 * 60 * 60 * 1000);
         await prisma.supplierOrder.update({ where: { id: orderId }, data: order.productionDate ? { eta } : { productionDate, eta } });
@@ -36868,16 +36885,99 @@ async function reconcileProductionCutRecord(orderId: number, actorName: string |
           },
         });
       }
-      // In a production status but no record and not an On Order → On Production
-      // transition (e.g. jumped straight to Ready/In Shipment, or a qty sync) →
-      // deliberately do nothing, so only real cuts are logged.
+      // Already past On Order but no record and not a first cut (e.g. a split
+      // copy, or a qty sync) → do nothing, so a cut is never counted twice.
     } else {
+      // Back to On Order / Cancelled → not cut any more.
       if (order.productionDate) await prisma.supplierOrder.update({ where: { id: orderId }, data: { productionDate: null } });
       await prisma.productionCutRecord.deleteMany({ where: { supplierOrderId: orderId } });
     }
   } catch (e) {
     console.warn("[production cut reconcile]", e);
   }
+}
+
+// One-time fix of the cut log from the status history (Koku 18 Dec 2026).
+// Before this, only On Production / Ready / In Shipment counted as "cut": FO
+// cuts (On Cutting → Cutting Done …) were never logged, and a record was
+// re-made on the day an order went Ready. For every order with a cut status
+// in the history since 20 Nov:
+//   • its cut day = the first day it showed a cut status (restock order
+//     history, or its collection row's history under the same title);
+//   • an existing record dated LATER than that is moved back to it (never later);
+//   • an order that is cut now but has no record gets one — only when the
+//     first status seen was a real cut start (On Cutting / Cutting Done / On
+//     Production), so old orders aren't logged on a Ready / shipment day.
+// What changed is kept under the flag key (with old dates) to undo if needed.
+const CUT_BACKFILL_FLAG = "production-cuts-first-cut-backfill-v1";
+async function backfillProductionCutsFromHistory(): Promise<void> {
+  const done = await prisma.portalSetting.findUnique({ where: { key: CUT_BACKFILL_FLAG }, select: { key: true } });
+  if (done) return;
+  // Claim it first so two page loads never run it twice.
+  try { await prisma.portalSetting.create({ data: { key: CUT_BACKFILL_FLAG, value: { startedAt: new Date().toISOString() } } }); } catch { return; }
+  const since = new Date("2026-11-20T00:00:00.000Z");
+  const CUT_START = new Set(["on_cutting", "cutting_done", "on_production"]);
+  const logs = await prisma.activityLog.findMany({
+    where: { createdAt: { gte: since }, field: { startsWith: "Status" }, entity: { in: ["Restock Order", "Collection"] } },
+    select: { entity: true, entityId: true, entityName: true, toValue: true, createdAt: true },
+    orderBy: { createdAt: "asc" },
+  });
+  type First = { at: Date; value: string };
+  const byOrder = new Map<number, First>();
+  const byTitle = new Map<string, First>();
+  for (const l of logs as Array<{ entity: string; entityId: string | null; entityName: string | null; toValue: string | null; createdAt: Date }>) {
+    const v = String(l.toValue ?? "").trim();
+    if (!isCutStatus(v) || v.includes(" ")) continue; // status values only (skip labels like "On the way")
+    if (l.entity === "Restock Order") {
+      const id = Number(l.entityId);
+      if (id > 0 && !byOrder.has(id)) byOrder.set(id, { at: l.createdAt, value: v });
+    } else {
+      const t = String(l.entityName ?? "").trim().toLowerCase();
+      if (t && !byTitle.has(t)) byTitle.set(t, { at: l.createdAt, value: v });
+    }
+  }
+  const ids = [...byOrder.keys()];
+  const recentRecs = await prisma.productionCutRecord.findMany({ where: { productionDate: { gte: since } }, select: { supplierOrderId: true } });
+  for (const r of recentRecs as Array<{ supplierOrderId: number | null }>) if (r.supplierOrderId && !ids.includes(r.supplierOrderId)) ids.push(r.supplierOrderId);
+  const orders = ids.length ? await prisma.supplierOrder.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, shop: true, productId: true, productTitle: true, supplier: true, productType: true, totalQty: true, supplierStatus: true, lines: { select: { qtyOrdered: true } } },
+  }) : [];
+  const recs = ids.length ? await prisma.productionCutRecord.findMany({ where: { supplierOrderId: { in: ids } }, select: { id: true, supplierOrderId: true, productionDate: true, qty: true } }) : [];
+  type CutRec = { id: number; supplierOrderId: number | null; productionDate: Date; qty: number };
+  const recBy = new Map<number, CutRec>((recs as CutRec[]).map((r) => [r.supplierOrderId as number, r]));
+  const moved: Array<{ orderId: number; title: string; from: string; to: string }> = [];
+  const created: Array<{ orderId: number; title: string; qty: number; day: string }> = [];
+  for (const o of orders) {
+    if (!isCutStatus(o.supplierStatus)) continue;
+    const a = byOrder.get(o.id);
+    const b = byTitle.get(String(o.productTitle ?? "").trim().toLowerCase());
+    const first = a && b ? (b.at < a.at ? b : a) : (a ?? b);
+    if (!first) continue;
+    const day = cutDayDate(first.at);
+    const rec = recBy.get(o.id);
+    try {
+      if (rec) {
+        if (day.toISOString().slice(0, 10) < rec.productionDate.toISOString().slice(0, 10)) {
+          await prisma.productionCutRecord.update({ where: { id: rec.id }, data: { productionDate: day } });
+          await prisma.supplierOrder.update({ where: { id: o.id }, data: { productionDate: day } });
+          moved.push({ orderId: o.id, title: o.productTitle ?? "", from: rec.productionDate.toISOString(), to: day.toISOString() });
+        }
+      } else if (CUT_START.has(first.value)) {
+        const qty = (o.totalQty ?? 0) > 0 ? o.totalQty : (o.lines ?? []).reduce((s: number, l: { qtyOrdered: number }) => s + (l.qtyOrdered || 0), 0);
+        if (qty <= 0) continue;
+        await prisma.productionCutRecord.create({
+          data: { shop: o.shop, supplierOrderId: o.id, productId: o.productId ?? null, productTitle: o.productTitle ?? "(untitled)", supplier: o.supplier ?? null, productType: o.productType ?? null, qty, productionDate: day, createdByName: "Cut log fix (from status history)" },
+        });
+        await prisma.supplierOrder.update({ where: { id: o.id }, data: { productionDate: day } });
+        created.push({ orderId: o.id, title: o.productTitle ?? "", qty, day: day.toISOString().slice(0, 10) });
+      }
+    } catch (e) {
+      console.warn("[cut backfill] order", o.id, e);
+    }
+  }
+  await prisma.portalSetting.update({ where: { key: CUT_BACKFILL_FLAG }, data: { value: { doneAt: new Date().toISOString(), moved, created } as unknown as object } });
+  console.log(`[cut backfill] moved ${moved.length}, created ${created.length}`);
 }
 
 export type ProductionCutRow = { id: number; productTitle: string; supplier: string | null; productType: string | null; qty: number; productionDate: string; supplierOrderId: number | null; live: boolean };
