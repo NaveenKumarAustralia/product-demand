@@ -158,7 +158,31 @@ export async function action({ request, params }: ActionFunctionArgs) {
     if (!(snap?.[partnerKey(p.name)]?.orders ?? []).some((o) => o.key === key)) return Response.json({ ok: false, error: "Not your order" }, { status: 403 });
   }
   const progress = await pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {});
-  await pSet(PARTNER_PROGRESS_KEY, { ...(progress ?? {}), [key]: { stage, at: new Date().toISOString(), by: p.name } });
+  const before = (progress ?? {})[key];
+  // Koku 18 Dec 2026: what they cut goes into Production Cuts under their own
+  // tab — recorded once, the first time an order moves past Cutting.
+  const pastCut = PARTNER_STAGES.indexOf(stage) > PARTNER_STAGES.indexOf("cutting");
+  let cutAt = (before as { cutAt?: string } | undefined)?.cutAt;
+  if (pastCut && !cutAt) {
+    cutAt = new Date().toISOString();
+    try {
+      if (key.startsWith("r:")) {
+        const id = Number(key.slice(2));
+        const o = await prisma.supplierOrder.findUnique({ where: { id }, select: { shop: true, productId: true, productTitle: true, productType: true, lines: { select: { qtyOrdered: true } } } });
+        const exists = await prisma.productionCutRecord.findUnique({ where: { supplierOrderId: id } }).catch(() => null);
+        if (o && !exists) {
+          const qty = o.lines.reduce((a: number, l: { qtyOrdered: number }) => a + (l.qtyOrdered || 0), 0);
+          await prisma.productionCutRecord.create({ data: { shop: o.shop, supplierOrderId: id, productId: o.productId ?? null, productTitle: o.productTitle ?? "(untitled)", supplier: p.name, productType: o.productType ?? null, qty, productionDate: new Date(), createdByName: p.name } });
+        }
+      } else {
+        const snap = await pGet<PartnerSnapshot>(PARTNER_SNAPSHOT_KEY, {});
+        const so = (snap?.[partnerKey(p.name)]?.orders ?? []).find((o) => o.key === key);
+        const any = await prisma.supplierOrder.findFirst({ select: { shop: true } });
+        if (so && any) await prisma.productionCutRecord.create({ data: { shop: any.shop, supplierOrderId: null, productId: so.productId ?? null, productTitle: so.title || "(untitled)", supplier: p.name, productType: null, qty: so.total, productionDate: new Date(), createdByName: p.name } });
+      }
+    } catch (e) { console.warn("[partner cut record] skipped:", e); }
+  }
+  await pSet(PARTNER_PROGRESS_KEY, { ...(progress ?? {}), [key]: { stage, at: new Date().toISOString(), by: p.name, ...(cutAt ? { cutAt } : {}) } });
   return Response.json({ ok: true });
 }
 

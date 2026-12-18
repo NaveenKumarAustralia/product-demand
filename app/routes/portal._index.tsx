@@ -36923,6 +36923,11 @@ async function reconcileProductionCutRecord(orderId: number, actorName: string |
       // Already past On Order but no record and not a first cut (e.g. a split
       // copy, or a qty sync) → do nothing, so a cut is never counted twice.
     } else {
+      // Outside factories (Holy Fashion…) keep their order On Order here; their
+      // cut is logged from their own page (Koku 18 Dec 2026) — never remove it.
+      const links = await pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {});
+      const sup = String(order.supplier ?? "").trim().toLowerCase();
+      if (sup && order.supplierStatus !== "cancelled" && Object.values(links ?? {}).some((l) => String(l.name ?? "").trim().toLowerCase() === sup)) return;
       // Back to On Order / Cancelled → not cut any more.
       if (order.productionDate) await prisma.supplierOrder.update({ where: { id: orderId }, data: { productionDate: null } });
       await prisma.productionCutRecord.deleteMany({ where: { supplierOrderId: orderId } });
@@ -37022,6 +37027,10 @@ export type ProductionCutsData = {
   from: string; to: string;
   totals: { today: ProductionCutTotal; week: ProductionCutTotal; month: ProductionCutTotal; range: ProductionCutTotal };
   byDay: Array<{ date: string; pieces: number; orders: number }>;
+  // Koku 18 Dec 2026: one tab for our factory (Aisling) and one per outside
+  // factory (Holy Fashion…). `maker` = the open tab ("" = Aisling).
+  makers?: string[];
+  maker?: string;
 };
 
 // Builds the Production Cuts (cut log) page data: the records in the chosen date
@@ -37041,11 +37050,18 @@ async function buildProductionCutsData(searchParams: URLSearchParams): Promise<P
     ? new Date(toRaw.getFullYear(), toRaw.getMonth(), toRaw.getDate(), 23, 59, 59, 999)
     : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
-  const [records, forTotals, liveIds] = await Promise.all([
+  const [recordsAll, forTotalsAll, liveIds, partnerLinks] = await Promise.all([
     prisma.productionCutRecord.findMany({ where: { productionDate: { gte: fromD, lte: toD } }, orderBy: { productionDate: "desc" }, take: 3000 }),
-    prisma.productionCutRecord.findMany({ where: { productionDate: { gte: startMonth < startWeek ? startMonth : startWeek } }, select: { qty: true, productionDate: true } }),
+    prisma.productionCutRecord.findMany({ where: { productionDate: { gte: startMonth < startWeek ? startMonth : startWeek } }, select: { qty: true, productionDate: true, supplier: true } }),
     prisma.supplierOrder.findMany({ select: { id: true } }), // all existing rows → "row deleted" = truly gone
+    pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}).catch(() => ({} as Record<string, { name: string }>)),
   ]);
+  // Split by who cut it: our factory vs each outside factory (by supplier name).
+  const makers = Object.values(partnerLinks ?? {}).map((l) => l.name).filter(Boolean);
+  const makerOf = (supplier: string | null | undefined) => makers.find((m) => m.trim().toLowerCase() === String(supplier ?? "").trim().toLowerCase()) ?? "";
+  const wanted = makers.find((m) => m.toLowerCase() === String(searchParams.get("maker") ?? "").trim().toLowerCase()) ?? "";
+  const records = recordsAll.filter((r) => makerOf(r.supplier) === wanted);
+  const forTotals = forTotalsAll.filter((r) => makerOf(r.supplier) === wanted);
   const liveSet = new Set(liveIds.map((o) => o.id));
   const sumSince = (start: Date): ProductionCutTotal => forTotals.filter((r) => r.productionDate >= start).reduce((a, r) => ({ pieces: a.pieces + r.qty, orders: a.orders + 1 }), { pieces: 0, orders: 0 });
   const byDayMap = new Map<string, { pieces: number; orders: number }>();
@@ -37060,6 +37076,8 @@ async function buildProductionCutsData(searchParams: URLSearchParams): Promise<P
     to: toD.toISOString().slice(0, 10),
     totals: { today: sumSince(startToday), week: sumSince(startWeek), month: sumSince(startMonth), range: records.reduce((a, r) => ({ pieces: a.pieces + r.qty, orders: a.orders + 1 }), { pieces: 0, orders: 0 }) },
     byDay: Array.from(byDayMap.entries()).map(([date, v]) => ({ date, ...v })).sort((a, b) => (a.date < b.date ? 1 : -1)),
+    makers,
+    maker: wanted,
   };
 }
 

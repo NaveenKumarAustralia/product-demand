@@ -8,7 +8,7 @@ export const PARTNER_LINKS_KEY = "partner-links-v1"; // { [token]: { name, creat
 export const PARTNER_PROGRESS_KEY = "partner-progress-v1"; // { [orderKey]: { stage, at, by } }
 import { PARTNER_STAGES, type PartnerStage } from "./partner-stages";
 export { PARTNER_STAGES, type PartnerStage };
-export type PartnerProgress = Record<string, { stage: PartnerStage; at: string; by?: string }>;
+export type PartnerProgress = Record<string, { stage: PartnerStage; at: string; by?: string; cutAt?: string }>;
 
 export async function pGet<T>(key: string, fallback: T): Promise<T> {
   const row = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);

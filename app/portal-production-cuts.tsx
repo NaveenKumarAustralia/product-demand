@@ -23,8 +23,29 @@ export function ProductionCutsPanel({ data }: { data: ProductionCutsData }) {
   };
   const maxDay = Math.max(1, ...data.byDay.map((d) => d.pieces));
 
+  const setMaker = (m: string) => {
+    const next = new URLSearchParams(params);
+    next.set("page", "production-cuts");
+    if (m) next.set("maker", m); else next.delete("maker");
+    setParams(next);
+  };
+  const makers = data.makers ?? [];
   return (
     <div style={s.page}>
+      {/* Our factory / each outside factory (Koku 18 Dec 2026) */}
+      {makers.length > 0 && (
+        <div style={{ display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap" }}>
+          {["", ...makers].map((m) => {
+            const on = (data.maker ?? "") === m;
+            return (
+              <button key={m || "aisling"} type="button" onClick={() => setMaker(m)}
+                style={{ border: "none", borderRadius: 999, padding: "8px 16px", fontWeight: 800, fontSize: 14, cursor: "pointer", background: on ? "#0f172a" : "#e2e8f0", color: on ? "#fff" : "#334155" }}>
+                {m ? `🏭 ${m}` : "Aisling (our factory)"}
+              </button>
+            );
+          })}
+        </div>
+      )}
       {/* Summary cards */}
       <div style={s.cards}>
         <Card label="Cut today" pieces={data.totals.today.pieces} orders={data.totals.today.orders} accent="#0f766e" />
