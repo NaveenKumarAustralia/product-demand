@@ -6,9 +6,10 @@ import type { ActionFunctionArgs, LoaderFunctionArgs, MetaFunction } from "react
 import { useFetcher, useLoaderData } from "react-router";
 import { useState } from "react";
 import prisma from "../db.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_BOXES_KEY, partnerKey, partnerNameMatches, pGet, pSet, type PartnerProgress, type PartnerSnapshot, type PartnerSnapOrder, type PartnerFabric, type PartnerBoxes, type PartnerBoxLine } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_FABRIC_LEFT_KEY, PARTNER_BOXES_KEY, partnerKey, partnerNameMatches, pGet, pSet, type PartnerProgress, type PartnerSnapshot, type PartnerSnapOrder, type PartnerFabric, type PartnerFabricLeft, type PartnerBoxes, type PartnerBoxLine } from "../partner.server";
 import { loader as reorderFabricLoader } from "./api.reorder-fabric";
 import { PARTNER_STAGES, type PartnerStage } from "../partner-stages";
+import { PrintBarcodesModal } from "../barcode-print";
 
 export const meta: MetaFunction = () => [{ title: "Orders" }, { name: "viewport", content: "width=device-width, initial-scale=1" }];
 
@@ -22,7 +23,7 @@ async function partnerFor(token: string | undefined) {
 async function ordersFor(name: string) {
   const rows = await prisma.supplierOrder.findMany({
     where: { status: "open" },
-    select: { id: true, supplier: true, productId: true, productTitle: true, productImageUrl: true, fabricName: true, departureDate: true, eta: true, supplierStatus: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
+    select: { id: true, supplier: true, productId: true, productTitle: true, productImageUrl: true, fabricName: true, departureDate: true, eta: true, supplierStatus: true, lines: { select: { variantTitle: true, qtyOrdered: true, sku: true, barcode: true } } },
     orderBy: { departureDate: "asc" },
   });
   return rows.filter((r: { supplier: string | null }) => partnerNameMatches(r.supplier, name));
@@ -46,9 +47,9 @@ async function metersByTitle(): Promise<Map<string, { fabric: string; mpp: numbe
 export async function loader({ params }: LoaderFunctionArgs) {
   const p = await partnerFor(params.token);
   if (!p) throw new Response("This link is not valid any more.", { status: 404 });
-  const [orders, progress, snap, fabricLog, mpp, boxesAll] = await Promise.all([ordersFor(p.name), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {}), pGet<PartnerSnapshot>(PARTNER_SNAPSHOT_KEY, {}), pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {}), metersByTitle(), pGet<PartnerBoxes>(PARTNER_BOXES_KEY, {})]);
-  const restockList = orders.map((o: { id: number; productTitle: string; productImageUrl: string | null; fabricName: string | null; departureDate: Date | null; eta: Date | null; lines: Array<{ variantTitle: string; qtyOrdered: number }> }) => {
-    const sizes = o.lines.filter((l) => l.qtyOrdered > 0).map((l) => ({ size: l.variantTitle, qty: l.qtyOrdered }));
+  const [orders, progress, snap, fabricLog, mpp, boxesAll, leftAll] = await Promise.all([ordersFor(p.name), pGet<PartnerProgress>(PARTNER_PROGRESS_KEY, {}), pGet<PartnerSnapshot>(PARTNER_SNAPSHOT_KEY, {}), pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {}), metersByTitle(), pGet<PartnerBoxes>(PARTNER_BOXES_KEY, {}), pGet<PartnerFabricLeft>(PARTNER_FABRIC_LEFT_KEY, {})]);
+  const restockList = orders.map((o: { id: number; productTitle: string; productImageUrl: string | null; fabricName: string | null; departureDate: Date | null; eta: Date | null; lines: Array<{ variantTitle: string; qtyOrdered: number; sku?: string | null; barcode?: string | null }> }) => {
+    const sizes = o.lines.filter((l) => l.qtyOrdered > 0).map((l) => ({ size: l.variantTitle, qty: l.qtyOrdered, sku: l.sku ?? "", barcode: l.barcode ?? "" }));
     return {
       key: `r:${o.id}`, title: o.productTitle, image: o.productImageUrl, fabric: o.fabricName ?? "",
       due: (o.departureDate ?? o.eta)?.toISOString().slice(0, 10) ?? "",
@@ -77,7 +78,14 @@ export async function loader({ params }: LoaderFunctionArgs) {
   }
   for (const e of fabricLog?.[partnerKey(p.name)] ?? []) row(e.fabric).given += e.meters;
   const r1 = (n: number) => Math.round(n * 10) / 10;
-  const fabric = [...fab.values()].map((f) => ({ ...f, given: r1(f.given), used: r1(f.used), toCut: r1(f.toCut), left: r1(f.given - f.used) }));
+  // "Left" is what THEY write after each cutting (Koku 18 Dec 2026); until
+  // they write one, the estimate (given − used) shows in grey.
+  const mineLeft = leftAll?.[partnerKey(p.name)] ?? {};
+  for (const f of Object.keys(mineLeft)) row(f);
+  const fabric = [...fab.values()].map((f) => {
+    const w = mineLeft[f.name] ?? Object.entries(mineLeft).find(([n]) => n.trim().toLowerCase() === f.name.toLowerCase())?.[1];
+    return { ...f, given: r1(f.given), used: r1(f.used), toCut: r1(f.toCut), left: w ? r1(w.meters) : r1(f.given - f.used), leftWritten: w ? w.at : "" };
+  });
   const boxes = (boxesAll?.[partnerKey(p.name)] ?? []) as PartnerBoxLine[];
   const nextBox = boxes.filter((b) => !b.merged).reduce((a, b) => Math.max(a, b.box), 0) + 1;
   return { name: p.name, orders: list, fabric, boxes: boxes.filter((b) => !b.merged || Date.parse(b.merged.at) > Date.now() - 30 * 86400000), nextBox };
@@ -88,6 +96,22 @@ export async function action({ request, params }: ActionFunctionArgs) {
   if (!p) return Response.json({ ok: false, error: "Link not valid" }, { status: 404 });
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "");
+  if (intent === "fabric_left") {
+    // They write how many meters of a fabric they still have (after cutting).
+    const fabric = String(form.get("fabric") ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
+    const meters = Number(form.get("meters"));
+    if (!fabric || !Number.isFinite(meters) || meters < 0) return Response.json({ ok: false, error: "Write the meters" }, { status: 400 });
+    const all = { ...((await pGet<PartnerFabricLeft>(PARTNER_FABRIC_LEFT_KEY, {})) ?? {}) };
+    const k = partnerKey(p.name);
+    const mine = { ...(all[k] ?? {}) };
+    const at = new Date().toISOString();
+    const prev = mine[fabric];
+    const m = Math.round(meters * 10) / 10;
+    mine[fabric] = { meters: m, at, by: p.name, history: [...(prev?.history ?? []), { meters: m, at, by: p.name }].slice(-200) };
+    all[k] = mine;
+    await pSet(PARTNER_FABRIC_LEFT_KEY, all);
+    return Response.json({ ok: true });
+  }
   if (intent === "box_add" || intent === "box_remove") {
     const all = { ...((await pGet<PartnerBoxes>(PARTNER_BOXES_KEY, {})) ?? {}) };
     const k = partnerKey(p.name);
@@ -138,8 +162,11 @@ export async function action({ request, params }: ActionFunctionArgs) {
   return Response.json({ ok: true });
 }
 
-function OrderCard({ o }: { o: { key: string; title: string; image: string | null; fabric: string; meters: number | null; collection: string; due: string; sizes: Array<{ size: string; qty: number }>; total: number; stage: PartnerStage } }) {
+function OrderCard({ o }: { o: { key: string; title: string; image: string | null; fabric: string; meters: number | null; collection: string; due: string; sizes: Array<{ size: string; qty: number; sku?: string; barcode?: string }>; total: number; stage: PartnerStage } }) {
   const f = useFetcher<{ ok: boolean; error?: string }>();
+  // Barcode labels, same printing as our restock page (Koku 18 Dec 2026).
+  const [printOpen, setPrintOpen] = useState(false);
+  const hasCodes = o.sizes.some((s) => s.barcode);
   const stage = (f.formData?.get("stage") as PartnerStage | null) ?? o.stage;
   const idx = PARTNER_STAGES.indexOf(stage);
   const next = PARTNER_STAGES[idx + 1];
@@ -160,9 +187,47 @@ function OrderCard({ o }: { o: { key: string; title: string; image: string | nul
           ))}
         </div>
         {next && <button type="button" onClick={() => f.submit({ key: o.key, stage: next }, { method: "post" })} style={{ marginTop: 10, border: "none", background: "#14b8a6", color: "#fff", borderRadius: 10, padding: "10px 16px", fontSize: 15, fontWeight: 800, cursor: "pointer" }}>→ Move to {STAGE_LABEL[next]}</button>}
+        <div style={{ marginTop: 10 }}>
+          <button type="button" disabled={!hasCodes} onClick={() => setPrintOpen(true)} title={hasCodes ? "Print barcode labels" : "No barcodes for this item yet — ask Aisling"}
+            style={{ border: "1px solid #0f766e", background: hasCodes ? "#0f766e" : "#e5e7eb", color: hasCodes ? "#fff" : "#6b7280", borderRadius: 10, padding: "8px 14px", fontSize: 14, fontWeight: 800, cursor: hasCodes ? "pointer" : "default" }}>
+            🏷 Print barcodes
+          </button>
+        </div>
+        {printOpen && (
+          <PrintBarcodesModal
+            title={o.title}
+            items={o.sizes.map((s) => ({ label: s.size, sku: s.sku ?? "", barcode: s.barcode ?? "", qty: s.qty }))}
+            onClose={() => setPrintOpen(false)}
+          />
+        )}
         {f.data?.error ? <div style={{ color: "#b91c1c", fontSize: 13 }}>{f.data.error}</div> : null}
       </div>
     </div>
+  );
+}
+
+// After cutting, they write how much of this fabric is left with them.
+function LeftCell({ fabric, left, written }: { fabric: string; left: number; written: string }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const [edit, setEdit] = useState(false);
+  const [val, setVal] = useState("");
+  if (!edit) {
+    return (
+      <button type="button" onClick={() => { setVal(String(left)); setEdit(true); }} title="Write how many meters are left"
+        style={{ border: "1px solid #0d9488", background: "#f0fdfa", color: written ? "#0f172a" : "#64748b", borderRadius: 8, padding: "3px 8px", fontWeight: 800, cursor: "pointer", fontSize: 13.5 }}>
+        {left} m ✎
+        {written ? <div style={{ fontSize: 10.5, fontWeight: 600, color: "#64748b" }}>{new Date(written).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}</div> : <div style={{ fontSize: 10.5, fontWeight: 600 }}>estimate</div>}
+      </button>
+    );
+  }
+  return (
+    <span style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
+      <input type="text" inputMode="decimal" autoFocus value={val} onChange={(e) => setVal(e.currentTarget.value.replace(/[^0-9.]/g, ""))}
+        style={{ width: 70, border: "1px solid #94a3b8", borderRadius: 6, padding: "4px 6px", fontSize: 14, fontWeight: 700, textAlign: "right" }} />
+      <button type="button" disabled={val === "" || fetcher.state !== "idle"} onClick={() => { fetcher.submit({ intent: "fabric_left", fabric, meters: val }, { method: "post" }); setEdit(false); }}
+        style={{ border: "none", background: "#0d9488", color: "#fff", borderRadius: 6, padding: "5px 8px", fontWeight: 800, cursor: "pointer" }}>Save</button>
+      <button type="button" onClick={() => setEdit(false)} style={{ border: "none", background: "none", color: "#64748b", cursor: "pointer" }}>✕</button>
+    </span>
   );
 }
 
@@ -189,7 +254,7 @@ export default function PartnerPage() {
                     <td style={{ padding: "5px 6px" }}>{f.pcs}</td>
                     <td style={{ padding: "5px 6px" }}>{f.given}</td>
                     <td style={{ padding: "5px 6px" }}>{f.used}</td>
-                    <td style={{ padding: "5px 6px", fontWeight: 800 }}>{f.left}</td>
+                    <td style={{ padding: "5px 6px", fontWeight: 800 }}><LeftCell fabric={f.name} left={f.left} written={(f as { leftWritten?: string }).leftWritten ?? ""} /></td>
                     <td style={{ padding: "5px 6px" }}>{f.toCut}{f.unknown ? ` + ${f.unknown} pcs` : ""}</td>
                     <td style={{ padding: "5px 6px", textAlign: "left" }}>{f.toCut > 0 ? (short > 0 ? <span style={{ color: "#b91c1c", fontWeight: 800 }}>Short ~{short} m</span> : <span style={{ color: "#166534", fontWeight: 700 }}>Enough ✓</span>) : null}</td>
                   </tr>

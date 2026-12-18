@@ -30,7 +30,7 @@ import { reconcilePreorderInventoryPolicyForVariants } from "../preorder/preorde
 import { unauthenticated } from "../shopify.server";
 import { realProductGid, rowVariantNodes, rowNumericKey, parseVirtualProductId, splitProductIntoRows, productGroupInfo, salesRowKey, sizeFromOptions, isGroupOptionName } from "../variant-group";
 import { stitchRatesForTitle } from "../stitch-rate.server";
-import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_BOXES_KEY, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric, type PartnerBoxes } from "../partner.server";
+import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_COLLECTIONS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_FABRIC_LEFT_KEY, PARTNER_BOXES_KEY, partnerKey, pGet, pSet, type PartnerProgress, type PartnerCollections, type PartnerSnapshot, type PartnerFabric, type PartnerFabricLeft, type PartnerBoxes } from "../partner.server";
 import { ATT_FACES_KEY, ATT_KIOSK_KEY, ATT_PINS_KEY, ATT_SHIFTS_KEY, attMakePins, attGet, attKiosk, attSet, attTodayPunches, type AttFaces, type AttShift } from "../attendance.server";
 import { download as dbxDownload, thumbnail as dbxThumbnail, fileKind as dbxFileKind, sharedLink as dbxSharedLink } from "../dropbox.server";
 import { AUTO_COVERS_KEY, GROUP_COVER_INDEX_KEY, normalizeAutoCoverIds, normalizeGroupCoverIndex, ensureAutoCover, backfillAutoCovers, coverCandidates, setGroupCoverImage, printsBySheet, type SheetPrint } from "../collection-covers.server";
@@ -3402,9 +3402,21 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   }
 
   const productionCuts = page === "production-cuts" ? await buildProductionCutsData(url.searchParams) : null;
+  // Outside factories (Holy Fashion…): their orders are locked on the restock
+  // page, and the fabric they hold shows greyed on Fabric In Stock (Koku 18 Dec 2026).
+  const partnerView = await Promise.all([
+    pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {}),
+    pGet<PartnerFabric>(PARTNER_FABRIC_KEY, {}),
+    pGet<PartnerFabricLeft>(PARTNER_FABRIC_LEFT_KEY, {}),
+  ]).then(([links, given, left]) => ({
+    names: Object.values(links && typeof links === "object" ? links : {}).map((l) => l.name).filter(Boolean),
+    given: given && typeof given === "object" ? given : {},
+    left: left && typeof left === "object" ? left : {},
+  })).catch(() => ({ names: [] as string[], given: {} as PartnerFabric, left: {} as PartnerFabricLeft }));
 
   return {
     perf,
+    partnerView,
     orders,
     productionCuts,
     factoryOps,
@@ -3560,6 +3572,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const currentUser = getCurrentPortalUser(request, users);
   const canManageUsers = currentUser?.role === "superadmin" || currentUser?.role === "admin";
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
+
+  // Koku 18 Dec 2026: orders made by an outside factory (Holy Fashion…) can't
+  // be edited by our staff on the restock page — only the super admin. Notes
+  // and Factory Operations / partner actions have their own rules.
+  {
+    const it = String(form.get("intent") ?? "");
+    if (orderId > 0 && currentUser?.role !== "superadmin" && !/note|^factory_|^partner_|^mcp_/.test(it)) {
+      const o = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { supplier: true } }).catch(() => null);
+      const sup = String(o?.supplier ?? "").trim().toLowerCase();
+      if (sup && sup !== "karma east" && sup !== "jj") {
+        const links = await pGet<Record<string, { name: string }>>(PARTNER_LINKS_KEY, {});
+        if (Object.values(links ?? {}).some((l) => String(l.name ?? "").trim().toLowerCase() === sup)) {
+          return jsonResponse({ ok: false, error: `This order is made by ${o?.supplier} — it can't be changed here.` });
+        }
+      }
+    }
+  }
 
   // Koku's manual "Run marking" button (Super Admin only): re-check every cut
   // order by his rules now, then put the shipment dates on.
@@ -18145,6 +18174,7 @@ export default function PortalDashboard() {
     perf,
     orders,
     factoryOps,
+    partnerView,
     collectionCalendar,
     sizes,
     productGroups,
@@ -19483,6 +19513,8 @@ export default function PortalDashboard() {
             allFabrics={allFabrics}
           />
         ) : page === "fabric" ? (
+          <>
+          <PartnerFabricHeld view={partnerView as { names: string[]; given: PartnerFabric; left: PartnerFabricLeft } | undefined} />
           <CombinedFabricStockPanel
             sheets={fabricSheets}
             fabricSettings={fabricSettings}
@@ -19492,6 +19524,7 @@ export default function PortalDashboard() {
             inrToAudRate={inrToAudRate}
             nameSearch={searchTitleInput}
           />
+          </>
         ) : page === "productinfo" ? (
           <ProductInformationPanel
             productInfo={productInfo}
@@ -19695,6 +19728,8 @@ export default function PortalDashboard() {
                     costBreakdown={styleCostLookup.breakdownForTitle(order.productTitle)}
                     costWarning={styleCostLookup.warningForTitle(order.productTitle)}
                     costBlocker={styleCostLookup.blockerForTitle(order.productTitle)}
+                    partnerMaker={(() => { const sup = String(order.supplier ?? "").trim().toLowerCase(); return ((partnerView?.names ?? []) as string[]).find((n) => n.trim().toLowerCase() === sup) ?? null; })()}
+                    partnerLocked={currentUser?.role !== "superadmin"}
                     inrPerAudCachedRate={inrPerAudCachedRate}
                     fxRupeeBuffer={fxRupeeBuffer}
                     productInfo={productInfo}
@@ -41041,6 +41076,8 @@ function OrderRow({
   costBreakdown,
   costWarning,
   costBlocker,
+  partnerMaker,
+  partnerLocked,
   inrPerAudCachedRate,
   fxRupeeBuffer,
   productInfo,
@@ -41070,6 +41107,9 @@ function OrderRow({
   costBreakdown: CostBreakdown | null;
   costWarning: string | null;
   costBlocker?: CostBlocker;
+  // Made by an outside factory (Holy Fashion…): greyed; locked unless super admin.
+  partnerMaker?: string | null;
+  partnerLocked?: boolean;
   inrPerAudCachedRate: number | null;
   fxRupeeBuffer: number;
   productInfo: ProductInfo;
@@ -41243,7 +41283,7 @@ function OrderRow({
   return (
     <>
       {celebrating && <RowFireworks anchorRef={trRef} />}
-      <tr ref={trRef} id={`order-${order.id}`} style={{ ...s.row, ...(rowHeights[rowHeightKey] ? { height: rowHeights[rowHeightKey] } : {}), ...(destinationStamp ? { background: destinationStamp.rowBg } : {}) }}>
+      <tr ref={trRef} id={`order-${order.id}`} title={partnerMaker ? `Made by ${partnerMaker}${partnerLocked ? " — only they / the super admin can change it" : ""}` : undefined} style={{ ...s.row, ...(rowHeights[rowHeightKey] ? { height: rowHeights[rowHeightKey] } : {}), ...(destinationStamp ? { background: destinationStamp.rowBg } : {}), ...(partnerMaker ? { background: "#e5e7eb", opacity: 0.75, ...(partnerLocked ? { pointerEvents: "none" as const } : {}) } : {}) }}>
         <RowNumberCell rowNumber={rowIndex} actions={[
           { label: "Split to destination…", onClick: () => setSplitOpen(true) },
           { label: "Duplicate row", onClick: () => (onDuplicate ? onDuplicate(order.id) : submitPortalCell(fetcher, { intent: "duplicate_order", orderId: order.id })) },
@@ -41311,6 +41351,7 @@ function OrderRow({
             to add position:relative (which would break sticky). */}
         <Td rowIndex={rowIndex} colIndex={3} overflowVisible historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Product name" historyEntityName={order.productTitle} stickyLeft={frozenOffsets?.[3]} isLastFrozen style={destinationRowBg}>
           <span style={s.productName}>{order.productTitle}</span>
+          {partnerMaker ? <div style={{ marginTop: 3, fontSize: 11, fontWeight: 800, color: "#fff", background: "#475569", borderRadius: 6, padding: "2px 6px", display: "inline-block" }}>🔒 Made by {partnerMaker}</div> : null}
           {(order.productId ?? "").trim() && (
             <button
               type="button"
@@ -44880,6 +44921,63 @@ function FactoryPartnerBoxes({ partners }: { partners: NonNullable<FactoryOpsDat
           </div>
         );
       })}
+    </div>
+  );
+}
+
+// Fabric held by outside factories (Koku 18 Dec 2026): shown greyed on our
+// Fabric In Stock page. Given = what we handed over; Left = what THEY wrote on
+// their own page after cutting. Only they can change "Left"; we only read it.
+function PartnerFabricHeld({ view }: { view?: { names: string[]; given: PartnerFabric; left: PartnerFabricLeft } }) {
+  if (!view || !view.names.length) return null;
+  const blocks = view.names.map((name) => {
+    const k = name.trim().toLowerCase().replace(/\s+/g, " ");
+    const given = new Map<string, number>();
+    const lastGiven = new Map<string, string>();
+    for (const e of view.given[k] ?? []) {
+      given.set(e.fabric, (given.get(e.fabric) ?? 0) + e.meters);
+      if (!lastGiven.has(e.fabric) || e.at > (lastGiven.get(e.fabric) ?? "")) lastGiven.set(e.fabric, e.at);
+    }
+    const left = view.left[k] ?? {};
+    const fabrics = [...new Set([...given.keys(), ...Object.keys(left)])].sort();
+    return { name, fabrics, given, left, lastGiven };
+  }).filter((b) => b.fabrics.length);
+  if (!blocks.length) return null;
+  const r1 = (n: number) => Math.round(n * 10) / 10;
+  const day = (iso?: string) => (iso ? new Date(iso).toLocaleDateString("en-AU", { day: "2-digit", month: "short" }) : "—");
+  return (
+    <div style={{ margin: "0 0 12px", display: "flex", flexDirection: "column", gap: 10 }}>
+      {blocks.map((b) => (
+        <div key={b.name} style={{ background: "#f1f5f9", border: "1px dashed #94a3b8", borderRadius: 10, padding: "10px 12px", color: "#475569" }}>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+            <strong style={{ fontSize: 14, color: "#334155" }}>🔒 Fabric with {b.name}</strong>
+            <span style={{ fontSize: 12 }}>Only {b.name} can change "Left" — they write it on their own page after each cutting.</span>
+          </div>
+          <table style={{ borderCollapse: "collapse", fontSize: 13, minWidth: 420 }}>
+            <thead>
+              <tr style={{ textAlign: "right", fontSize: 11.5, color: "#64748b" }}>
+                <th style={{ textAlign: "left", padding: "3px 8px" }}>Fabric</th>
+                <th style={{ padding: "3px 8px" }}>Given (m)</th>
+                <th style={{ padding: "3px 8px" }}>Left (m)</th>
+                <th style={{ padding: "3px 8px" }}>Left updated</th>
+              </tr>
+            </thead>
+            <tbody>
+              {b.fabrics.map((f) => {
+                const l = b.left[f];
+                return (
+                  <tr key={f} style={{ borderTop: "1px solid #e2e8f0", textAlign: "right" }}>
+                    <td style={{ textAlign: "left", padding: "4px 8px", fontWeight: 700 }}>{f}</td>
+                    <td style={{ padding: "4px 8px" }}>{b.given.has(f) ? r1(b.given.get(f) ?? 0) : "—"}</td>
+                    <td style={{ padding: "4px 8px", fontWeight: 800 }}>{l ? r1(l.meters) : "not written yet"}</td>
+                    <td style={{ padding: "4px 8px" }}>{l ? day(l.at) : "—"}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ))}
     </div>
   );
 }

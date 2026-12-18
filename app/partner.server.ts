@@ -42,3 +42,11 @@ export const partnerKey = (name: string) => name.trim().toLowerCase().replace(/\
 export const PARTNER_BOXES_KEY = "partner-boxes-v1";
 export type PartnerBoxLine = { id: string; box: number; orderKey: string; title: string; image: string | null; productId: string | null; qtys: Record<string, number>; at: string; merged?: { packingId: number; boxNumber: string; at: string } };
 export type PartnerBoxes = Record<string, PartnerBoxLine[]>; // by partner name, lower-case
+
+// Fabric left with an outside factory, written by THEM on their page after
+// each cutting (Koku 18 Dec 2026). Only they can change it; we see it greyed
+// on Fabric In Stock. By partner (lower-case) → fabric name → latest figure,
+// with the history kept so the record is complete.
+export const PARTNER_FABRIC_LEFT_KEY = "partner-fabric-left-v1";
+export type PartnerFabricLeftEntry = { meters: number; at: string; by?: string };
+export type PartnerFabricLeft = Record<string, Record<string, { meters: number; at: string; by?: string; history?: PartnerFabricLeftEntry[] }>>;
