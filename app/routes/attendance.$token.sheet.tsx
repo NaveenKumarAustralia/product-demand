@@ -10,7 +10,7 @@ import ExcelJS from "exceljs";
 import prisma from "../db.server";
 import { ATT_DEFAULT_SHIFT, ATT_SHIFTS_KEY, attDay, attGet, attKiosk, attLateCut, attLeave, attPunchKey, attStaff, indiaDayOf, indiaToday, type AttPunch, type AttShift } from "../attendance.server";
 
-const STAGE_KEYS = ["factory-cutting-v1", "factory-stitching-v1", "factory-finishing-v1", "factory-checking-v1", "factory-ironing-v1", "factory-labelling-v1", "factory-packing-v1"];
+const STAGE_KEYS = ["factory-cutting-v1", "factory-stitching-v1", "factory-kaaj-v1", "factory-finishing-v1", "factory-checking-v1", "factory-ironing-v1", "factory-labelling-v1", "factory-packing-v1"];
 
 export const loader = async ({ params, request }: LoaderFunctionArgs) => {
   const k = await attKiosk();

@@ -246,15 +246,22 @@ type FactoryStaffResult = { staff: FactoryStaffMember[]; error: string | null };
 type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number; at: string; by: string; returnedAt?: string; returnedBy?: string; productTitle?: string;
   // Stitching only: in-house tailor or outside fabricator, and the ₹/piece
   // rate from Product Information at the time it was given (Koku 17 Dec 2026).
-  where?: "inhouse" | "outside"; rate?: number };
+  where?: "inhouse" | "outside"; rate?: number;
+  // Kaaj Button only (Koku 21 Dec 2026): "No buttons" — the order had no
+  // kaaj-button work and went straight on to Finishing. Not a real hand-over
+  // (no person, no time), so it never counts in speed or work lists.
+  skip?: boolean };
 // Factory flow, in order. Pieces marked "<Stage> Done" at one stage become
 // what the next stage can give out.
-const FACTORY_STAGES = ["cutting", "stitching", "finishing", "checking", "ironing", "labelling", "packing"] as const;
+// Koku 21 Dec 2026: "Kaaj Button" sits between Stitching and Finishing (Pooja's
+// team). Items with buttons get kaaj-button first; the rest are passed straight
+// on with "No buttons → Finishing".
+const FACTORY_STAGES = ["cutting", "stitching", "kaaj", "finishing", "checking", "ironing", "labelling", "packing"] as const;
 // orderKey → the status an order had before giving moved it (so ✕ can undo it).
 const FACTORY_AUTO_STATUS_KEY = "factory-auto-status-v1";
 type FactoryStage = typeof FACTORY_STAGES[number];
 const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = {
-  cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", finishing: "factory-finishing-v1",
+  cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", kaaj: "factory-kaaj-v1", finishing: "factory-finishing-v1",
   checking: "factory-checking-v1", ironing: "factory-ironing-v1", labelling: "factory-labelling-v1", packing: "factory-packing-v1",
 };
 // The rule order (before the AI looks at it): Koku's ⬆ pins, then restock
@@ -355,7 +362,31 @@ async function factoryMergeRecords(baseKey: string, otherKey: string): Promise<v
 async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<FactoryCutMap> {
   const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS[stage] }, select: { value: true } }).catch(() => null);
   const v = row?.value;
-  return v && typeof v === "object" && !Array.isArray(v) ? (v as FactoryCutMap) : {};
+  const map = v && typeof v === "object" && !Array.isArray(v) ? (v as FactoryCutMap) : {};
+  if (stage === "kaaj") await factoryKaajLegacyPass(map);
+  return map;
+}
+// Orders that were already in Finishing (or further) before the Kaaj Button
+// stage existed: treat Kaaj Button as passed ("No buttons"), so they keep
+// flowing exactly as before — status and pieces unchanged.
+async function factoryKaajLegacyPass(map: FactoryCutMap): Promise<void> {
+  try {
+    const [fin, sti] = await Promise.all([loadFactoryCutting("finishing"), loadFactoryCutting("stitching")]);
+    for (const [k, finBy] of Object.entries(fin)) {
+      if (map[k] && Object.values(map[k]).some((l) => l.length)) continue;
+      const finList = Object.values(finBy ?? {}).flat();
+      if (!finList.length) continue;
+      const firstAt = finList.map((e) => e.at).filter(Boolean).sort()[0] ?? new Date(0).toISOString();
+      const out: Record<string, FactoryCutEntry[]> = {};
+      for (const sz of new Set([...Object.keys(finBy ?? {}), ...Object.keys(sti[k] ?? {})])) {
+        const back = (sti[k]?.[sz] ?? []).filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+        const given = (finBy?.[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+        const qty = Math.max(back, given);
+        if (qty > 0) out[sz] = [{ id: `skip_legacy_${sz}`, staffId: 0, name: "No buttons", qty, at: firstAt, by: "Before Kaaj Button", returnedAt: firstAt, returnedBy: "Before Kaaj Button", skip: true }];
+      }
+      if (Object.keys(out).length) map[k] = out;
+    }
+  } catch (e) { console.warn("[kaaj legacy] skipped:", e); }
 }
 
 // ─── FO status from the hand-over records ───────────────────────────────────
@@ -1177,7 +1208,7 @@ async function factoryAiOrder(stages: Record<FactoryStage, FactoryPlanItem[]>, r
     }));
   }
   const prompt = `You plan tomorrow's work in a garment factory (Aisling, India) that makes clothes for the Karma East online store in Australia.
-For each stage (cutting, stitching, finishing, checking, ironing, labelling, packing) decide the order to work on the items listed, most important first.
+For each stage (cutting, stitching, kaaj (kaaj-button, only items with buttons), finishing, checking, ironing, labelling, packing) decide the order to work on the items listed, most important first.
 Principles from the owner (Koku):
 - What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 3-day, 7-day, 30-day and 90-day sales rates (a 3-day jump is an early warning), and how many pieces are waiting.
 - Cutting: an item with fabricMissing can't be cut (no fabric in stock) — put it at the bottom.
@@ -1517,7 +1548,7 @@ const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arr
 // Rough days of work left from each stage to Ready.
 const ETD_DAYS_LEFT: Record<string, number> = {
   // Koku 11 Dec 2026: from cutting 30 days; On Production (with tailors) or stitching 15 days.
-  on_production: 15, cutting_done: 30, on_stitching: 15, stitching_done: 13, on_finishing: 12, finishing_done: 10,
+  on_production: 15, cutting_done: 30, on_stitching: 15, stitching_done: 13, on_kaaj: 13, kaaj_done: 12, on_finishing: 12, finishing_done: 10,
   on_checking: 8, checking_done: 7, on_ironing: 6, ironing_done: 5, on_labelling: 4, labelling_done: 3, on_packing: 2, ready: 0,
 };
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
@@ -2564,6 +2595,39 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   } catch (e) {
     console.warn("[labelling chip] skipped:", e);
+  }
+  // One-time (Koku 21 Dec 2026): "On Kaaj Button" + "Kaaj Button Done" STATUS
+  // chips, right after Stitching Done. Only the chip list changes — no order
+  // or row moves to them until Factory Operations gives pieces at that stage.
+  try {
+    const KAAJ_FLAG = "factory-kaaj-chips-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: KAAJ_FLAG }, select: { key: true } });
+    if (!done) {
+      const add: Array<{ after: string[]; chip: RestockOption }> = [
+        { after: ["stitching_done", "on_stitching"], chip: { value: "on_kaaj", label: "On Kaaj Button", bg: "#ede9fe", color: "#5b21b6" } as RestockOption },
+        { after: ["on_kaaj"], chip: { value: "kaaj_done", label: "Kaaj Button Done", bg: "#dcfce7", color: "#166534" } as RestockOption },
+      ];
+      let list = [...restockSettings.statusOptions];
+      for (const { after, chip } of add) {
+        if (list.some((o) => o.value === chip.value)) continue;
+        let at = -1;
+        for (const a of after) { at = list.findIndex((o) => o.value === a); if (at >= 0) break; }
+        const fin = list.findIndex((o) => o.value === "on_finishing");
+        const i = at >= 0 ? at + 1 : fin >= 0 ? fin : list.length;
+        list = [...list.slice(0, i), chip, ...list.slice(i)];
+      }
+      if (list.length !== restockSettings.statusOptions.length) {
+        const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
+        const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+        await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: { ...rBase, statusOptions: list } as object }, update: { value: { ...rBase, statusOptions: list } as object } });
+        restockSettings.statusOptions = list;
+        await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, list);
+        collectionSettings.statusOptions = normalizeCollectionSettings((await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value).statusOptions;
+      }
+      await prisma.portalSetting.upsert({ where: { key: KAAJ_FLAG }, create: { key: KAAJ_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[kaaj chips] skipped:", e);
   }
   // One-time: "<Stage> Done" STATUS chips (Cutting Done … Tagging Done), each
   // right after its "On <Stage>" chip. Set by Factory Operations when every
@@ -6857,6 +6921,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!orderKey) return Response.json({ ok: false, error: "Missing order" }, { status: 400 });
     const stage = factoryStageOf(form.get("stage"));
     const si = FACTORY_STAGES.indexOf(stage);
+    // Undo Finishing on an order that skipped Kaaj Button ("No buttons", or
+    // from before Kaaj Button existed): the pass-through goes too and the
+    // order goes back to the Kaaj Button tab at Stitching Done.
+    let kaajWasSkipped = false;
+    if (stage === "finishing") {
+      const kMap = await loadFactoryCutting("kaaj");
+      const kList = Object.values(kMap[orderKey] ?? {}).flat();
+      kaajWasSkipped = kList.every((e) => e.skip);
+      if (kaajWasSkipped) {
+        const raw = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS.kaaj }, select: { value: true } }).catch(() => null);
+        const stored = raw?.value && typeof raw.value === "object" && !Array.isArray(raw.value) ? { ...(raw.value as FactoryCutMap) } : {};
+        if (stored[orderKey]) {
+          delete stored[orderKey];
+          await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS.kaaj }, create: { key: FACTORY_STAGE_KEYS.kaaj, value: stored }, update: { value: stored } });
+        }
+      }
+    }
     for (let i = si; i < FACTORY_STAGES.length; i++) {
       const st = FACTORY_STAGES[i];
       const map = await loadFactoryCutting(st);
@@ -6864,7 +6945,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       delete map[orderKey];
       await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: map }, update: { value: map } });
     }
-    if (si > 0) {
+    if (si > 0 && !kaajWasSkipped) {
       const prevSt = FACTORY_STAGES[si - 1];
       const map = await loadFactoryCutting(prevSt);
       if (map[orderKey]) {
@@ -6872,7 +6953,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[prevSt] }, create: { key: FACTORY_STAGE_KEYS[prevSt], value: map }, update: { value: map } });
       }
     }
-    const target = si === 0 ? "on_order" : `on_${FACTORY_STAGES[si - 1]}`;
+    const target = si === 0 ? "on_order" : kaajWasSkipped ? "stitching_done" : `on_${FACTORY_STAGES[si - 1]}`;
     const field = `Status (undo ${FACTORY_STAGE_META[stage].label.toLowerCase()} in Factory Operations)`;
     // Any factory-flow status, Ready, or the old On Production can be stepped back; never In Shipment / Arrived.
     const canSet = (cur: string, blankOk: boolean) => factoryStatusRank(cur, blankOk) !== null || cur === "ready" || cur === "on_production";
@@ -6918,6 +6999,33 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       }
     } catch { /* fine */ }
     return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_kaaj_skip") {
+    // Koku 21 Dec 2026: Kaaj Button tab → "No buttons → straight to Finishing".
+    // Every piece back from Stitching that isn't at Kaaj Button yet is passed
+    // through at once (no person), so the order moves to the Finishing tab.
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    if (!orderKey) return Response.json({ ok: false, error: "Missing order" }, { status: 400 });
+    const [sti, kaaj] = await Promise.all([loadFactoryCutting("stitching"), loadFactoryCutting("kaaj")]);
+    const byOrder: Record<string, FactoryCutEntry[]> = { ...(kaaj[orderKey] ?? {}) };
+    const at = new Date().toISOString();
+    const title = String(form.get("productTitle") ?? "") || undefined;
+    let added = 0;
+    for (const [sz, list] of Object.entries(sti[orderKey] ?? {})) {
+      const back = (list ?? []).filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+      const given = (byOrder[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+      const qty = back - given;
+      if (qty <= 0) continue;
+      byOrder[sz] = [...(byOrder[sz] ?? []), { id: `skip_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId: 0, name: "No buttons", qty, at, by: currentUser.name, returnedAt: at, returnedBy: currentUser.name, skip: true, productTitle: title }];
+      added += qty;
+    }
+    if (!added) return Response.json({ ok: false, error: "Nothing waiting for Kaaj Button on this order." }, { status: 400 });
+    kaaj[orderKey] = byOrder;
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS.kaaj }, create: { key: FACTORY_STAGE_KEYS.kaaj, value: kaaj }, update: { value: kaaj } });
+    await factoryReconcileStatus(orderKey, currentUser.name);
+    return jsonResponse({ ok: true, passed: added });
   }
 
   if (intent === "factory_cut_return_all") {
@@ -44317,6 +44425,7 @@ function usaAdminProductUrl(productId: string, shopDomain: string | null): strin
 const FACTORY_TABS = [
   { id: "cutting", label: "Cutting" },
   { id: "stitching", label: "Stitching" },
+  { id: "kaaj", label: "Kaaj Button" },
   { id: "finishing", label: "Finishing" },
   { id: "checking", label: "Checking" },
   { id: "ironing", label: "Ironing & Folding" },
@@ -44333,6 +44442,8 @@ type FactoryTabId = typeof FACTORY_TABS[number]["id"];
 const FACTORY_STAGE_META: Record<FactoryStage, { label: string; done: string; icon: string; dept: string | null }> = {
   cutting: { label: "Cutting", done: "Cutting Done", icon: "✂", dept: null },
   stitching: { label: "Stitching", done: "Stitching Done", icon: "🧵", dept: null },
+  // Pooja's Finishing team does kaaj-button too, so they come first.
+  kaaj: { label: "Kaaj Button", done: "Kaaj Button Done", icon: "🔘", dept: "Finishing" },
   finishing: { label: "Finishing", done: "Finishing Done", icon: "✨", dept: "Finishing" },
   checking: { label: "Checking", done: "Checking Done", icon: "🔍", dept: "Checking" },
   ironing: { label: "Ironing & Folding", done: "Ironing Done", icon: "👔", dept: "Ironing" },
@@ -44477,7 +44588,7 @@ function factorySpeedRows(stages: Record<FactoryStage, FactoryCutMap>, orders: F
   const titles = new Map(orders.map((o) => [o.key, o.productTitle]));
   const all: Array<{ e: FactoryCutEntry; st: FactoryStage; title: string }> = [];
   for (const st of FACTORY_STAGES) for (const [orderKey, bySize] of Object.entries(stages[st] ?? {})) for (const list of Object.values(bySize)) for (const e of list) {
-    if (!e.returnedAt || !(e.qty > 0)) continue;
+    if (!e.returnedAt || !(e.qty > 0) || e.skip) continue;
     all.push({ e, st, title: e.productTitle || titles.get(orderKey) || orderKey });
   }
   const styleOf = factoryStyleNamer([...all.map((x) => x.title), ...orders.map((o) => o.productTitle)], known);
@@ -45741,6 +45852,19 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
               </div>
             ) : null}
 
+            {/* Kaaj Button only (Koku 21 Dec 2026): no buttons on this item →
+                pass every waiting piece straight on to Finishing. */}
+            {stage === "kaaj" && !editQty && totals.left > 0 ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => markDone({ intent: "factory_kaaj_skip", orderKey: order.key, productTitle: order.productTitle }, openGiven.length === 0)}
+                style={{ minHeight: 60, padding: "0 22px", borderRadius: 12, border: "2px solid #7c3aed", background: "#f5f3ff", color: "#5b21b6", fontSize: 18, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 10 }}
+              >
+                {busy ? "Saving…" : `बटन नहीं — सीधे Finishing (${totals.left} pcs)`}
+              </button>
+            ) : null}
+
             {/* Who gets it. */}
             {!editQty ? (people.length === 0 ? (
               <div style={{ padding: 10, borderRadius: 8, background: "#fef2f2", color: "#991b1b", fontSize: 13 }}>{stitching ? "No tailors or fabricators in Aisling yet. Add them in Aisling → Employees → Tailors & Fabricators." : "No staff found from Aisling. Check the Staff tab."}</div>
@@ -45851,7 +45975,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => markDone({ intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id }, !done && stageFullyGiven && openGiven.length === 1)}
+                          onClick={() => { if (e.skip) return; markDone({ intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id }, !done && stageFullyGiven && openGiven.length === 1); }}
                           title={done ? `${doneLabel} ${new Date(e.returnedAt as string).toLocaleString()} by ${e.returnedBy ?? ""} — tap to undo` : `Tap when all ${e.qty} pcs are back`}
                           style={{ width: "100%", minHeight: 150, borderRadius: 14, border: `2px solid ${done ? "#86efac" : "#e5e7eb"}`, background: done ? "#f0fdf4" : "#fff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, cursor: "pointer", padding: "10px 6px" }}
                         >
@@ -46861,7 +46985,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}><strong>What&rsquo;s here:</strong> every open order (Existing Products Restock and Collections) at <strong>On Order</strong> or <strong>On Cutting</strong>. Giving cutting to a master moves the order to On Cutting; it stays in this list until every size is cut.</p>
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
             <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
-            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Label &amp; Tagging → Packing → Ready.</p>
+            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Kaaj Button (only items with buttons) → Finishing → Checking → Ironing &amp; Folding → Label &amp; Tagging → Packing → Ready.</p>
             <FactoryPlanRebuild stage="cutting" />
             <FactoryOrderHelp cutting />
           </FactoryHelp>
@@ -46898,6 +47022,7 @@ function FactoryOperationsPanel({
             <FactoryHelp>
               <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
+              {st === "kaaj" ? <p style={fo.sectionNote}><strong>No buttons on this item?</strong> Open it and press <strong>बटन नहीं — सीधे Finishing</strong>. All its pieces go straight to the <strong>Finishing</strong> tab.</p> : null}
               <FactoryPlanRebuild stage={st} />
               <FactoryOrderHelp />
             </FactoryHelp>
