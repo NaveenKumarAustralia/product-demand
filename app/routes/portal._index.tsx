@@ -5532,8 +5532,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const openOrders = pageIds.length
       ? await prisma.supplierOrder.findMany({
           where: { productId: { in: pageIds }, status: "open" },
-          select: { id: true, productId: true, supplier: true, supplierStatus: true, priority: true, destination: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
-        }).catch(() => [] as Array<{ id: number; productId: string | null; supplier: string | null; supplierStatus: string | null; priority: string | null; destination: string | null; lines: Array<{ variantTitle: string | null; qtyOrdered: number }> }>)
+          select: { id: true, productId: true, supplier: true, supplierStatus: true, priority: true, destination: true, departureDate: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
+        }).catch(() => [] as Array<{ id: number; productId: string | null; supplier: string | null; supplierStatus: string | null; priority: string | null; destination: string | null; departureDate: Date | null; lines: Array<{ variantTitle: string | null; qtyOrdered: number }> }>)
       : [];
     const ordersByProduct = new Map<string, typeof openOrders>();
     for (const o of openOrders) { if (!o.productId) continue; const arr = ordersByProduct.get(o.productId) ?? []; arr.push(o); ordersByProduct.set(o.productId, arr); }
@@ -5551,7 +5551,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const preorderActivatedIds = new Set(preorderRegistry.map((entry) => entry.supplierOrderId));
     const slice = sliceRaw.map((p) => {
       const normToSize = new Map(p.sizes.map((sz) => [normalizeVariantSizeLabel(sz.size), sz.size]));
-      const entries: Array<{ orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number }> = [];
+      const entries: Array<{ orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; departure: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number }> = [];
       const bySize: Record<string, number> = {};
       for (const o of ordersByProduct.get(p.id) ?? []) {
         const eBySize: Record<string, number> = {};
@@ -5565,7 +5565,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           bySize[sizeLabel] = (bySize[sizeLabel] ?? 0) + qc;
           total += qc;
         }
-        if (total > 0) entries.push({ orderId: o.id, label: pageLabelFor(o.supplier), supplierStatus: o.supplierStatus ?? null, priority: o.priority ?? null, destination: (o.destination ?? "").trim() || null, supplier: o.supplier ?? null, preorderEnabled: preorderSettingByOrder.get(o.id)?.enabled === true, preorderActivated: preorderActivatedIds.has(o.id), preorderShipDate: preorderSettingByOrder.get(o.id)?.shipDate ? preorderSettingByOrder.get(o.id)!.shipDate!.toISOString() : null, bySize: eBySize, total });
+        if (total > 0) entries.push({ orderId: o.id, label: pageLabelFor(o.supplier), supplierStatus: o.supplierStatus ?? null, priority: o.priority ?? null, destination: (o.destination ?? "").trim() || null, departure: o.departureDate ? new Date(o.departureDate).toISOString() : null, supplier: o.supplier ?? null, preorderEnabled: preorderSettingByOrder.get(o.id)?.enabled === true, preorderActivated: preorderActivatedIds.has(o.id), preorderShipDate: preorderSettingByOrder.get(o.id)?.shipDate ? preorderSettingByOrder.get(o.id)!.shipDate!.toISOString() : null, bySize: eBySize, total });
       }
       return {
         ...p,
@@ -47048,7 +47048,7 @@ function UsaStockPanel({ orders, shopDomain, search = "" }: { orders: Order[]; s
 // breakdown and edit suggested quantities. "Place order" auto-routes to Existing
 // Products Restock or JJ On Order based on the product's vendor. Stock is live
 // Shopify; sell-through comes from the analytics dashboard.
-type ReorderOnOrderEntry = { orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number };
+type ReorderOnOrderEntry = { orderId: number; label: string; supplierStatus: string | null; priority: string | null; destination: string | null; departure?: string | null; supplier: string | null; preorderEnabled: boolean; preorderActivated: boolean; preorderShipDate: string | null; bySize: Record<string, number>; total: number };
 type ReorderOverviewProduct = { id: string; title: string; productType?: string; vendor?: string; imageUrl: string | null; shop: string; sizes: Array<{ size: string; stock: number; unitsSold: number }>; totalStock: number; totalSold: number; effectiveDays?: number; weeksCover: number | null; firstSoldDate?: string | null; daysSource?: "sold" | "release" | "window"; avgPrice?: number | null; fullPrice?: number | null; onOrder?: { entries: ReorderOnOrderEntry[]; bySize: Record<string, number> } };
 function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = false }: { search?: string; restockSettings: RestockSettings; canManagePreorder?: boolean }) {
   const overviewFetcher = useFetcher<{ ok?: boolean; products?: ReorderOverviewProduct[]; productTypes?: string[]; productTags?: string[]; page?: number; pageCount?: number; totalProducts?: number; pageSize?: number; lookbackDays?: number; salesAvailable?: boolean }>();
@@ -47098,6 +47098,8 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
   const [orderChip, setOrderChip] = useState<Record<number, { status?: string; priority?: string; destination?: string }>>({});
   const chipVal = (id: number, field: "status" | "priority" | "destination", fallback: string | null) => orderChip[id]?.[field] ?? (fallback ?? "");
   const setChip = (id: number, field: "status" | "priority" | "destination", v: string) => setOrderChip((prev) => ({ ...prev, [id]: { ...prev[id], [field]: v } }));
+  // Shipment date picked with the destination (dated chips, same as Existing Products Restock).
+  const [plannerDeparture, setPlannerDeparture] = useState<Record<number, string | null>>({});
   // Local preorder-enabled override per on-order batch, so the chip reflects a
   // toggle instantly (the overview isn't revalidated after /api/preorder-manage).
   const [preorderOn, setPreorderOn] = useState<Record<number, boolean>>({});
@@ -47668,7 +47670,7 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
                                         <div style={{ display: "flex", alignItems: "center", gap: 5, justifyContent: "flex-end", flexWrap: "wrap" }}>
                                           <span style={{ fontSize: 10, color: "#94a3b8", fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.3 }}>{e.label}</span>
                                           <RestockOptionChipDropdown compact orderId={e.orderId} value={chipVal(e.orderId, "status", e.supplierStatus)} options={restockSettings.statusOptions} optionKind="statusOptions" restockSettings={restockSettings} updateIntent="update_status" undoLabel="Undo status" controlled onChange={(v) => setChip(e.orderId, "status", v)} />
-                                          <RestockOptionChipDropdown compact orderId={e.orderId} value={chipVal(e.orderId, "destination", e.destination)} options={restockSettings.destinationOptions} optionKind="destinationOptions" restockSettings={restockSettings} updateIntent="update_destination" undoLabel="Undo destination" emptyLabel="Destination" controlled onChange={(v) => setChip(e.orderId, "destination", v)} />
+                                          <RestockOptionChipDropdown compact orderId={e.orderId} value={chipVal(e.orderId, "destination", e.destination)} options={restockSettings.destinationOptions} optionKind="destinationOptions" restockSettings={restockSettings} updateIntent="update_destination" undoLabel="Undo destination" emptyLabel="Destination" controlled onChange={(v) => setChip(e.orderId, "destination", v)} departure={plannerDeparture[e.orderId] !== undefined ? plannerDeparture[e.orderId] : (e.departure ?? null)} onDepartureChange={(d) => setPlannerDeparture((prev) => ({ ...prev, [e.orderId]: d }))} />
                                           {canManagePreorder && (() => {
                                             const dest = chipVal(e.orderId, "destination", e.destination);
                                             const mkt = dest === "send_to_au" ? "AU" : dest === "send_to_usa" ? "USA" : null;
