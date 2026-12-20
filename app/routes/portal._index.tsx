@@ -286,6 +286,20 @@ function factoryStatusRank(status: string, blankOk = false): number | null {
 // Stitching … On Packing). Koku 19 Dec 2026: on the restock page staff can't
 // pick these by hand, and an order sitting at one of them is locked there —
 // FO moves it. Only the Super Admin can still change it.
+const FACTORY_BEFORE_FO_CLEANUP_KEY = "factory-before-fo-cleanup-v1";
+// Ids of restock orders cut through FO (a real cutting hand-over, not an
+// auto "Before FO" entry). Only these are locked on the restock page.
+async function loadFactoryCutOrderIds(): Promise<Set<number>> {
+  const ids = new Set<number>();
+  try {
+    const map = await loadFactoryCutting("cutting");
+    for (const [k, bySz] of Object.entries(map)) {
+      if (!k.startsWith("r:")) continue;
+      if (Object.values(bySz).some((l) => l.some((e) => !(String(e.id ?? "").startsWith("pre_") && e.name === "Before FO")))) ids.add(Number(k.slice(2)));
+    }
+  } catch { /* none */ }
+  return ids;
+}
 const FACTORY_FLOW_STATUSES: string[] = FACTORY_STAGES.flatMap((st) => (st === "packing" ? [`on_${st}`] : [`on_${st}`, `${st}_done`]));
 const factoryStatusLockedOnRestock = (status: string) => FACTORY_FLOW_STATUSES.includes(String(status ?? ""));
 type FactoryCutMap = Record<string, Record<string, FactoryCutEntry[]>>;
@@ -1036,34 +1050,32 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     }
     pSet(PARTNER_SNAPSHOT_KEY, snap).catch(() => {});
   } catch (e) { console.warn("[partner collections] skipped:", e); }
-  // An order that reached Cutting Done / On Stitching … outside FO (status set
-  // by hand, or carried over from Collections) has no FO hand-overs, so no tab
-  // would show it. Record the finished stages as done ("Before FO") so it shows
-  // in the tab its status says and moves on normally from there.
+  // Koku 20 Dec 2026: only orders CUT THROUGH FO belong in FO. On 19 Dec 29
+  // orders whose status had been set outside FO were given "Before FO" records
+  // so they'd show in FO — that was wrong. Take those records out again (once),
+  // unless staff have since given that order out in FO (then it's an FO order).
   try {
-    const maps = await stagesPromise;
-    const partnerNames = new Set(((await partnersPromise).links ?? []).map((l) => l.name.trim().toLowerCase()));
-    const givenCols: PartnerCollections = ((await pGet<PartnerCollections>(PARTNER_COLLECTIONS_KEY, {}).catch(() => ({} as PartnerCollections))) ?? {}) as PartnerCollections;
-    const changedStages = new Set<FactoryStage>();
-    const filled: string[] = [];
-    const now = new Date().toISOString();
-    for (const o of orders) {
-      const rank = factoryStatusRank(o.supplierStatus ?? "");
-      if (rank === null || rank < 1 || o.total <= 0) continue;
-      if (partnerNames.has(String(o.supplier ?? "").trim().toLowerCase())) continue;
-      if (o.source === "collection" && o.collectionId != null && givenCols[String(o.collectionId)]) continue;
-      if (o.source === "restock" && o.partnerColId != null && givenCols[String(o.partnerColId)]) continue;
-      if (FACTORY_STAGES.some((st) => maps[st][o.key])) continue;
-      FACTORY_STAGES.forEach((st, i) => {
-        if (2 * i + 1 > rank) return;
-        maps[st][o.key] = Object.fromEntries(Object.entries(o.bySize).filter(([, n]) => n > 0).map(([sz, n]) => [sz, [{ id: `pre_${st}_${Math.random().toString(36).slice(2, 8)}`, staffId: 0, name: "Before FO", qty: n, at: now, by: "Auto", returnedAt: now, returnedBy: "Auto", productTitle: o.productTitle }]]));
-        changedStages.add(st);
-      });
-      filled.push(`${o.productTitle} (${o.supplierStatus})`);
+    const done: { at?: string } = (await pGet<{ at?: string }>(FACTORY_BEFORE_FO_CLEANUP_KEY, {}).catch(() => ({} as { at?: string }))) ?? {};
+    if (!done?.at) {
+      const maps = await stagesPromise;
+      const isPre = (e: FactoryCutEntry) => String(e.id ?? "").startsWith("pre_") && e.name === "Before FO";
+      const keys = new Set<string>();
+      for (const st of FACTORY_STAGES) for (const [k, bySz] of Object.entries(maps[st])) if (Object.values(bySz).some((l) => l.some(isPre))) keys.add(k);
+      const removed: string[] = []; const kept: string[] = [];
+      const changed = new Set<FactoryStage>();
+      for (const k of keys) {
+        const hasReal = FACTORY_STAGES.some((st) => Object.values(maps[st][k] ?? {}).some((l) => l.some((e) => !isPre(e))));
+        const title = orders.find((o) => o.key === k)?.productTitle ?? k;
+        if (hasReal) { kept.push(title); continue; }
+        for (const st of FACTORY_STAGES) if (maps[st][k]) { delete maps[st][k]; changed.add(st); }
+        removed.push(title);
+      }
+      for (const st of changed) await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: maps[st] }, update: { value: maps[st] } });
+      const stamp = { at: new Date().toISOString(), removed, kept };
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_BEFORE_FO_CLEANUP_KEY }, create: { key: FACTORY_BEFORE_FO_CLEANUP_KEY, value: stamp }, update: { value: stamp } });
+      await prisma.activityLog.create({ data: { userName: "Factory Operations", action: "Updated", entity: "Factory Operations", entityId: "before-fo-removed", entityName: `${removed.length} removed, ${kept.length} kept`, field: "Orders not cut through FO taken out of FO (old way)", toValue: `Removed: ${removed.join(", ")} | Kept (given out in FO since): ${kept.join(", ")}`.slice(0, 1000) } }).catch(() => {});
     }
-    for (const st of changedStages) await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: maps[st] }, update: { value: maps[st] } });
-    if (filled.length) await prisma.activityLog.create({ data: { userName: "Factory Operations", action: "Updated", entity: "Factory Operations", entityId: "before-fo", entityName: `${filled.length} order(s)`, field: "Stages done before FO recorded (status was set outside FO)", toValue: filled.join(", ").slice(0, 500) } }).catch(() => {});
-  } catch (e) { console.warn("[FO before-FO fill] skipped:", e); }
+  } catch (e) { console.warn("[FO before-FO cleanup] skipped:", e); }
   // Orders with no quantities at all are empty rows — leave them out.
   return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
@@ -3561,10 +3573,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     left: left && typeof left === "object" ? left : {},
   })).catch(() => ({ names: [] as string[], given: {} as PartnerFabric, left: {} as PartnerFabricLeft }));
 
+  const foCutIds = page === "restock" ? await loadFactoryCutOrderIds() : new Set<number>();
   return {
     perf,
     partnerView,
-    orders,
+    orders: orders.map((o) => ({ ...o, foCut: foCutIds.has(o.id) })),
     productionCuts,
     factoryOps,
     collectionCalendar,
@@ -10735,11 +10748,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // Factory Operations owns its statuses (Koku 19 Dec 2026): staff can't set
     // On Cutting / Cutting Done / On Stitching … by hand, or change an order
     // that is at one of them. JJ orders aren't in FO, so they're free.
+    // Koku 20 Dec 2026: an order cut through FO gets its status from FO; on
+    // the restock page staff can only move it to In Shipment. Orders not cut
+    // through FO go the old way (any status, by hand).
     const isJJ = String(existingOrder?.supplier ?? "").trim().toLowerCase() === "jj";
     if (!isJJ && currentUser?.role !== "superadmin"
-      && newStatus !== (existingOrder?.supplierStatus ?? null)
-      && (factoryStatusLockedOnRestock(existingOrder?.supplierStatus ?? "") || factoryStatusLockedOnRestock(newStatus ?? ""))) {
-      return Response.json({ ok: false, error: "This status is set by Factory Operations — change it there." }, { status: 403 });
+      && newStatus !== (existingOrder?.supplierStatus ?? null) && newStatus !== "in_shipment"
+      && (await loadFactoryCutOrderIds()).has(orderId)) {
+      return Response.json({ ok: false, error: "This order was cut through Factory Operations — its status changes there. Here you can only set In Shipment." }, { status: 403 });
     }
     updates.supplierStatus = form.get("value");
   }
@@ -41628,7 +41644,7 @@ function OrderRow({
         </Td>
 
         {/* Status */}
-        <Td rowIndex={rowIndex} colIndex={statusCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Status" historyEntityName={order.productTitle}><StatusCell orderId={order.id} value={order.supplierStatus} restockSettings={restockSettings} packingListBadges={packingListBadges} linkedPackingListId={order.packingListId ?? null} openPackingLists={openPackingLists} canManagePreorder={canManagePreorder} preorderMarket={preorderMarket} preorderActivated={preorder?.activated ?? false} preorderShipDate={preorder?.shipDate ?? null} preorderEnabled={preorderEnabledLocal} onPreorderEnabledChange={setPreorderEnabledLocal} productTitle={order.productTitle} orderEta={order.eta ?? null} onStatusCommit={onStatusCommit} foLocked={!!partnerLocked && String(order.supplier ?? "").trim().toLowerCase() !== "jj"} /></Td>
+        <Td rowIndex={rowIndex} colIndex={statusCol} historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Status" historyEntityName={order.productTitle}><StatusCell orderId={order.id} value={order.supplierStatus} restockSettings={restockSettings} packingListBadges={packingListBadges} linkedPackingListId={order.packingListId ?? null} openPackingLists={openPackingLists} canManagePreorder={canManagePreorder} preorderMarket={preorderMarket} preorderActivated={preorder?.activated ?? false} preorderShipDate={preorder?.shipDate ?? null} preorderEnabled={preorderEnabledLocal} onPreorderEnabledChange={setPreorderEnabledLocal} productTitle={order.productTitle} orderEta={order.eta ?? null} onStatusCommit={onStatusCommit} foLocked={!!partnerLocked && !!(order as { foCut?: boolean }).foCut && String(order.supplier ?? "").trim().toLowerCase() !== "jj"} /></Td>
 
         {/* Notes (from order) */}
         <Td rowIndex={rowIndex} colIndex={notesCol} overflowVisible historyEntity="Restock Order" historyEntityId={String(order.id)} historyField="Notes" historyEntityName={order.productTitle} style={{ height: 1, padding: 0, position: "relative", verticalAlign: "top" }}><NotesCell orderId={order.id} field="notes" value={order.notes ?? ""} users={users} /></Td>
@@ -42622,7 +42638,7 @@ function StatusCell({
   productTitle?: string;
   orderEta?: string | null;
   onStatusCommit?: (newStatus: string) => void;
-  // Not the Super Admin: FO statuses can't be picked, and an order at one is locked.
+  // Not the Super Admin and the order was cut through FO: only In Shipment can be picked.
   foLocked?: boolean;
 }) {
   const linkFetcher = useFetcher();
@@ -42699,8 +42715,7 @@ function StatusCell({
         undoLabel="Undo status"
         onChange={(v) => { setStatusLocal(v); onStatusCommit?.(v); }}
         controlled
-        blockedValues={[...(preorderEnabled ? ["cancelled"] : []), ...(foLocked ? FACTORY_FLOW_STATUSES : [])]}
-        lockedTitle={foLocked && factoryStatusLockedOnRestock(statusLocal) ? "Set by Factory Operations — this status changes there automatically" : undefined}
+        blockedValues={[...(preorderEnabled ? ["cancelled"] : []), ...(foLocked ? restockSettings.statusOptions.map((o) => o.value).filter((v) => v !== "in_shipment" && v !== statusLocal) : [])]}
       />
       {showLinkUI && (
         linkedBadge ? (
