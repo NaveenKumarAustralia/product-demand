@@ -46111,6 +46111,8 @@ function FactoryOrderTable({
   pins?: { overrides: Record<string, FactoryPrioOverride>; aiReason: (o: FactoryOpsOrder) => string | null };
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
+  // "किसने बनाया" column: which order's flow popup is open.
+  const [flowKey, setFlowKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
   // Rows whose Shopify stock / sold dropdown is open (arrow in the Product cell).
   const [stockOpen, setStockOpen] = useState<Set<string>>(new Set());
@@ -46289,6 +46291,7 @@ function FactoryOrderTable({
             {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, ...FO_SIZE_COL, textAlign: "center", padding: "8px 2px", fontSize: 13, color: "#111827" }}>{k}</th>)}
             <th style={{ ...fo.gth, textAlign: "center", width: 96, fontSize: 14, color: "#111827" }}>Total</th>
             <th style={fo.gth}>Stage</th>
+            {cutting?.history ? <th style={{ ...fo.gth, textAlign: "center" }}>किसने बनाया</th> : null}
           </tr>
         </thead>
         <tbody>
@@ -46494,6 +46497,12 @@ function FactoryOrderTable({
                 <td style={fo.gtd}>
                   {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
                 </td>
+                {cutting?.history ? (
+                  <td style={{ ...fo.gtd, textAlign: "center" }}>
+                    <button type="button" onClick={() => setFlowKey(o.key)} title="Who did each stage of this order, with dates" style={{ border: "1px solid #0f766e", background: "#fff", color: "#0f766e", borderRadius: 8, padding: "8px 12px", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>👥 Flow</button>
+                    {flowKey === o.key ? <FactoryFlowPopup order={o} history={cutting.history} onClose={() => setFlowKey(null)} /> : null}
+                  </td>
+                ) : null}
               </tr>
               {isStockOpen ? (
                 <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} stockNote={urgNode} salesNote={aiNode} showNotes={Boolean(notes)} />
@@ -46505,6 +46514,77 @@ function FactoryOrderTable({
       </table>
     </div>
     </>
+  );
+}
+
+// Koku 21 Dec 2026: "किसने बनाया" — the order's whole flow: who did each stage
+// (cutting, stitching, Kaaj Button, finishing …), which sizes, how many, and
+// when it was given and came back.
+function FactoryFlowPopup({ order, history, onClose }: { order: FactoryOpsOrder; history: Record<FactoryStage, FactoryCutMap>; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  if (typeof document === "undefined") return null;
+  const when = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "");
+  const sections = FACTORY_STAGES.map((st) => {
+    const rows = Object.entries(history[st]?.[order.key] ?? {}).flatMap(([sz, list]) => (list ?? []).map((e) => ({ ...e, sz })));
+    rows.sort((a, b) => String(a.at).localeCompare(String(b.at)) || factorySortSizes({ [a.sz]: 1, [b.sz]: 1 }).indexOf(a.sz) - factorySortSizes({ [a.sz]: 1, [b.sz]: 1 }).indexOf(b.sz));
+    return { st, rows };
+  });
+  const any = sections.some((x) => x.rows.length);
+  const th: React.CSSProperties = { fontSize: 11, fontWeight: 800, color: "#6b7280", textTransform: "uppercase", padding: "6px 8px", textAlign: "left", borderBottom: "1px solid #e5e7eb" };
+  const td: React.CSSProperties = { padding: "7px 8px", borderBottom: "1px solid #f1f5f9", fontSize: 14, color: "#111827", verticalAlign: "top" };
+  return createPortal(
+    <div style={{ position: "fixed", inset: 0, zIndex: 1600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, background: "rgba(15,23,42,0.55)" }} onClick={onClose}>
+      <div style={{ background: "#fff", borderRadius: 14, width: 860, maxWidth: "96vw", maxHeight: "90vh", overflow: "auto", boxShadow: "0 24px 60px rgba(0,0,0,0.3)", textAlign: "left" }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", padding: "20px 24px 8px", gap: 16 }}>
+          <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
+            {order.productImageUrl ? <img src={order.productImageUrl} alt={order.productTitle} style={{ width: 56, height: 70, objectFit: "cover", borderRadius: 8 }} /> : null}
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", letterSpacing: "0.04em" }}>👥 किसने बनाया</div>
+              <div style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{order.productTitle}</div>
+            </div>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close" style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 28, lineHeight: 1, color: "#6b7280", width: 44, height: 44 }}>×</button>
+        </div>
+        <div style={{ padding: "4px 24px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
+          {!any ? <div style={{ padding: 14, borderRadius: 10, background: "#f8fafc", color: "#6b7280", fontSize: 14 }}>Nothing given out yet for this order.</div> : null}
+          {sections.filter((x) => x.rows.length).map(({ st, rows }) => {
+            const meta = FACTORY_STAGE_META[st];
+            const total = rows.filter((e) => !e.skip).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+            const skipped = rows.length > 0 && rows.every((e) => e.skip);
+            return (
+              <div key={st}>
+                <div style={{ fontSize: 16, fontWeight: 800, color: "#111827", marginBottom: 6 }}>{meta.icon} {meta.label}{!skipped ? <span style={{ fontSize: 13, fontWeight: 600, color: "#6b7280" }}> · {total} pcs</span> : null}</div>
+                {skipped ? (
+                  <div style={{ fontSize: 14, color: "#5b21b6", background: "#f5f3ff", borderRadius: 8, padding: "8px 10px" }}>
+                    बटन नहीं — सीधे Finishing{rows[0].id.startsWith("skip_legacy_") ? " (Kaaj Button से पहले का ऑर्डर)" : ` · ${when(rows[0].at)}${rows[0].by ? ` · ${rows[0].by}` : ""}`}
+                  </div>
+                ) : (
+                  <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                    <thead><tr><th style={th}>Who</th><th style={th}>Size</th><th style={th}>Pcs</th><th style={th}>Given</th><th style={th}>Back (Done)</th></tr></thead>
+                    <tbody>
+                      {rows.filter((e) => !e.skip).map((e) => (
+                        <tr key={`${e.id}-${e.sz}`}>
+                          <td style={{ ...td, fontWeight: 700 }}>{e.name}{e.where ? <span style={{ fontSize: 12, fontWeight: 600, color: e.where === "outside" ? "#b45309" : "#475569" }}> · {e.where === "outside" ? "Outside" : "In-house"}</span> : null}</td>
+                          <td style={td}>{e.sz}</td>
+                          <td style={td}>{e.qty}</td>
+                          <td style={td}>{when(e.at)}</td>
+                          <td style={{ ...td, color: e.returnedAt ? "#166534" : "#b45309", fontWeight: 700 }}>{e.returnedAt ? when(e.returnedAt) : "अभी उनके पास"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -47007,7 +47087,7 @@ function FactoryOperationsPanel({
             restockSettings={restockSettings}
             shopDomain={shopDomain}
             emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."}
-            cutting={{ stage: "packing", map: data.stages.packing, staff: data.staff.staff, capacity: doneAt("packing"), readOnly: true }}
+            cutting={{ stage: "packing", map: data.stages.packing, staff: data.staff.staff, capacity: doneAt("packing"), readOnly: true, history: data.stages }}
           />
         </div>
       ) : (() => {
