@@ -1251,6 +1251,10 @@ function factoryGroupSameProduct<T>(list: T[], titleOf: (x: T) => string): T[] {
   });
   return order.flatMap((k) => groups.get(k)!);
 }
+// Some pieces of this order are out with someone at this stage (given, not all back).
+function factoryStageInProgress(forOrder: Record<string, FactoryCutEntry[]> | undefined): boolean {
+  return Object.values(forOrder ?? {}).some((list) => (list ?? []).some((e) => !e.returnedAt && (Number(e.qty) || 0) > 0));
+}
 function factoryCuttingInProgressFirst<T extends { key: string }>(list: T[], inProgress: (x: T) => boolean): T[] {
   return [...list.filter(inProgress), ...list.filter((x) => !inProgress(x))];
 }
@@ -1350,7 +1354,10 @@ async function factoryApplyLowFabricNotes(cutting: FactoryPlanItem[], byTitle: M
   await prisma.portalSetting.upsert({ where: { key: FACTORY_LOW_FABRIC_NOTES_KEY }, create: { key: FACTORY_LOW_FABRIC_NOTES_KEY, value: nextPrev }, update: { value: nextPrev } });
 }
 const indiaDate = (offsetDays = 0) => new Date(Date.now() + 5.5 * 3600 * 1000 + offsetDays * 86400000).toISOString().slice(0, 10);
-async function buildFactoryPlan(): Promise<FactoryPlan> {
+// onlyStage (Koku 20 Dec 2026): Rebuild / Reset re-sorts ONLY the tab it was
+// pressed on; every other tab keeps its list and hand moves as they are. The
+// 7 am morning build (no onlyStage) still re-sorts every tab.
+async function buildFactoryPlan(onlyStage?: FactoryStage): Promise<FactoryPlan> {
   // Orders whose cut pieces already moved past Cutting but weren't fully cut:
   // split the uncut rest off to its own On Order order first (Koku 17 Dec 2026).
   try {
@@ -1454,10 +1461,28 @@ async function buildFactoryPlan(): Promise<FactoryPlan> {
   {
     const statusByKey = new Map(data.orders.map((o) => [o.key, o.supplierStatus]));
     stages.cutting = factoryCuttingInProgressFirst(stages.cutting, (x) => factoryCuttingInProgress(statusByKey.get(x.key), data.stages.cutting[x.key]));
+    // Every other tab too: orders already given out at that stage sit on top.
+    for (const st of FACTORY_STAGES) if (st !== "cutting") stages[st] = factoryCuttingInProgressFirst(stages[st], (x) => factoryStageInProgress(data.stages[st][x.key]));
   }
   for (const st of FACTORY_STAGES) stages[st] = factoryGroupSameProduct(stages[st], (x) => x.title);
   await factoryApplyLowFabricNotes(stages.cutting, fabricInfo.byTitle).catch((e) => console.warn("[factory-plan] low-fabric notes failed", e));
   for (const x of stages.cutting) delete x.sizeStock; // only needed for the note
+  if (onlyStage) {
+    // One tab only: drop its full hand order, keep its pinned rows; leave every
+    // other tab's list, hand order and pins exactly as they were.
+    const pinsNow: FactoryManualPins = { ...(pinsAll as FactoryManualPins) };
+    if (keptPins[onlyStage]) pinsNow[onlyStage] = keptPins[onlyStage]; else delete pinsNow[onlyStage];
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: pinsNow as unknown as object }, update: { value: pinsNow as unknown as object } });
+    const manualNow = { ...((await loadFactoryJson<Record<string, string[]>>(FACTORY_MANUAL_ORDER_KEY, {})) ?? {}) };
+    delete manualNow[onlyStage];
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_ORDER_KEY }, create: { key: FACTORY_MANUAL_ORDER_KEY, value: manualNow }, update: { value: manualNow } });
+    const old = await loadFactoryJson<FactoryPlan | null>(FACTORY_PLAN_KEY, null);
+    const mergedStages = { ...(old?.stages ?? stages), [onlyStage]: stages[onlyStage] } as Record<FactoryStage, FactoryPlanItem[]>;
+    for (const st of FACTORY_STAGES) if (!mergedStages[st]) mergedStages[st] = stages[st];
+    const planOne: FactoryPlan = { builtAt: old?.builtAt ?? new Date().toISOString(), forDate: old?.forDate ?? indiaDate(0), ai: old?.ai ?? ai, stages: mergedStages };
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_PLAN_KEY }, create: { key: FACTORY_PLAN_KEY, value: planOne as unknown as object }, update: { value: planOne as unknown as object } });
+    return planOne;
+  }
   await prisma.portalSetting.upsert({ where: { key: FACTORY_MANUAL_PINS_KEY }, create: { key: FACTORY_MANUAL_PINS_KEY, value: keptPins as unknown as object }, update: { value: keptPins as unknown as object } });
   // Follow pins live until the order has left every stage.
   const keptFollow: FactoryFollowPins = {};
@@ -6143,7 +6168,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     for (const [key, value] of writes) {
       await prisma.portalSetting.upsert({ where: { key }, create: { key, value: value as object }, update: { value: value as object } });
     }
-    const rebuilt = await buildFactoryPlan().then(() => true).catch((e) => { console.warn("[factory] rebuild after reset failed:", e instanceof Error ? e.message : e); return false; });
+    const rebuilt = await buildFactoryPlan(stage as FactoryStage).then(() => true).catch((e) => { console.warn("[factory] rebuild after reset failed:", e instanceof Error ? e.message : e); return false; });
     return Response.json({ ok: true, rebuilt });
   }
   if (intent === "factory_manual_order") {
@@ -6222,7 +6247,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 
   if (intent === "factory_plan_rebuild") {
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
-    const plan = await buildFactoryPlan();
+    const st = String(form.get("stage") ?? "");
+    const only = (FACTORY_STAGES as readonly string[]).includes(st) ? (st as FactoryStage) : undefined;
+    const plan = await buildFactoryPlan(only);
     return jsonResponse({ ok: true, builtAt: plan.builtAt, forDate: plan.forDate });
   }
 
@@ -46477,12 +46504,12 @@ function FactoryStockRows({
   );
 }
 
-function FactoryPlanRebuild() {
+function FactoryPlanRebuild({ stage }: { stage: FactoryStage }) {
   const fetcher = useFetcher<{ ok?: boolean; builtAt?: string; error?: string }>();
   return (
     <p style={fo.sectionNote}>
-      📋 Every morning at 7 am Adelaide time (about 2:30 am India) the list on every stage tab re-sorts itself. Heads hand out work from the top. Press the button to re-sort right now.{" "}
-      <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild" })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
+      📋 Every morning at 7 am Adelaide time (about 2:30 am India) the list on every stage tab re-sorts itself. Heads hand out work from the top. Press the button to re-sort <strong>this tab only</strong> right now (other tabs stay as they are).{" "}
+      <button type="button" disabled={fetcher.state !== "idle"} onClick={() => submitPortalCell(fetcher, { intent: "factory_plan_rebuild", stage })} style={{ border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 6, padding: "2px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>
         {fetcher.state !== "idle" ? "Building…" : "Rebuild now"}
       </button>
       {fetcher.data?.ok && fetcher.data.builtAt ? <span style={{ marginLeft: 8, color: "#166534", fontWeight: 700 }}>Done ✓</span> : null}
@@ -46736,7 +46763,8 @@ function FactoryOperationsPanel({
     FACTORY_STAGES.forEach((st, i) => {
       if (i === 0) { m[st] = { orders: cuttingOrders }; return; }
       const prev = FACTORY_STAGES[i - 1];
-      m[st] = { orders: prioritySort(readyFor(prev), st), capacity: doneAt(prev) };
+      // Orders already given out at this stage first (Koku), then the priority order.
+      m[st] = { orders: factoryGroupSameProduct(factoryCuttingInProgressFirst(prioritySort(readyFor(prev), st), (o) => factoryStageInProgress(data?.stages[st][o.key])), (o) => o.productTitle), capacity: doneAt(prev) };
     });
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -46834,7 +46862,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
             <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
             <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Finishing → Checking → Ironing &amp; Folding → Label &amp; Tagging → Packing → Ready.</p>
-            <FactoryPlanRebuild />
+            <FactoryPlanRebuild stage="cutting" />
             <FactoryOrderHelp cutting />
           </FactoryHelp>
           <FactoryOrderTable notes={notesProp} orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
@@ -46870,7 +46898,7 @@ function FactoryOperationsPanel({
             <FactoryHelp>
               <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
-              <FactoryPlanRebuild />
+              <FactoryPlanRebuild stage={st} />
               <FactoryOrderHelp />
             </FactoryHelp>
             <FactoryOrderTable
