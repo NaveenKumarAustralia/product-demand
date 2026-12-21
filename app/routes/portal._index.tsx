@@ -880,7 +880,7 @@ type FactoryOpsData = {
   // Koku 21 Dec 2026: Ready → In Shipment → History.
   // Shipments (packing lists) that can still take goods, plus the names of
   // every shipment an order on these pages is in.
-  shipments?: { open: Array<{ id: number; title: string }>; names: Record<string, string> };
+  shipments?: { open: Array<{ id: number; title: string }>; names: Record<string, string>; invoices?: Record<string, string> };
   // Orders whose shipment was loaded on Shopify (closed) and that went through
   // FO — kept with their whole FO record (who did what), newest first.
   history?: FactoryOpsOrder[];
@@ -1322,7 +1322,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     if (m) return `Shipment ${m[1]}`;
     return inv || l.title || `#${l.id}`;
   };
-  const shipments = { open: openLists.map((l) => ({ id: l.id, title: plName(l) })), names: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), plName(l)])) };
+  const shipments = { open: openLists.map((l) => ({ id: l.id, title: plName(l) })), names: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), plName(l)])), invoices: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), String(l.invoiceNumber ?? "").replace(/\s+/g, " ").trim() || plName(l)])) };
   return { shipments, history, orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: stagesNow, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
 
@@ -47035,7 +47035,9 @@ function FactoryOrderTable({
                   </div>
                 </td>
                 <td style={fo.gtd}>
-                  {so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
+                  {o.supplierStatus === "in_shipment" && o.packingListId ? (
+                    <span style={{ ...fo.chip, background: so?.bg ?? "#e0f2fe", color: so?.color ?? "#075985", whiteSpace: "normal" }}>{so?.label ?? "In Shipment"} · {factoryShipmentInvoices[String(o.packingListId)] ?? `#${o.packingListId}`}</span>
+                  ) : so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
                 </td>
                 {cutting?.history ? (
                   <td style={{ ...fo.gtd, textAlign: "center" }}>
@@ -47330,6 +47332,8 @@ let factoryPresentToday: Set<number> | null = null;
 // Outside factories: their orders (Supplier = their name) are greyed and
 // locked in FO, with the stage they set on their own link.
 let factoryPartners: { names: string[]; progress: PartnerProgress } = { names: [], progress: {} };
+// Shipment id → its invoice number, for the Stage column ("In Shipment · AEPL 31 / 26-27").
+let factoryShipmentInvoices: Record<string, string> = {};
 const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
   const sup = String(o.supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ");
   return sup ? factoryPartners.names.find((n) => n.toLowerCase() === sup) ?? null : null;
@@ -47698,6 +47702,7 @@ function FactoryOperationsPanel({
   }
 
   factoryPartners = { names: (data.partners?.links ?? []).map((l) => l.name), progress: data.partners?.progress ?? {} };
+  factoryShipmentInvoices = data.shipments?.invoices ?? {};
   // Who's IN today from the iPad attendance (used by the Give popups).
   factoryPresentToday = (() => {
     const t = data.attendance?.today ?? [];
