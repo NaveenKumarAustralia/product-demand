@@ -260,17 +260,22 @@ type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number;
 // each with its own hand-overs: Kaaj Marking ("kaaj" — the old Kaaj Button tab
 // and its records) → Kaaj ("kaajsew") → Button Marking ("btnmark") → Button
 // ("button") → Finishing. "No buttons" on Kaaj Marking passes all four.
-const FACTORY_STAGES = ["cutting", "stitching", "kaaj", "kaajsew", "btnmark", "button", "finishing", "checking", "ironing", "labelling", "packing"] as const;
+const FACTORY_STAGES = ["cutting", "stitching", "kaaj", "kaajsew", "btnmark", "button", "finishing", "checking", "ironing", "folding", "labelling", "packing"] as const;
 // The three stages after Kaaj Marking: pieces passed through ("No buttons", or
 // Kaaj Button work started before the split) flow straight across them.
 const KAAJ_SPLIT_STAGES = ["kaajsew", "btnmark", "button"] as const;
+// Koku 21 Dec 2026: "Ironing & Folding" split into Ironing → Folding. Ironing
+// given before the split was the whole job, so it passes straight across Folding.
+// Every stage that can be passed through (same pass-through as above).
+const PASS_THROUGH_STAGES = [...KAAJ_SPLIT_STAGES, "folding"] as const;
+const FOLDING_SPLIT_CUTOFF_KEY = "factory-folding-split-v1";
 const KAAJ_SPLIT_CUTOFF_KEY = "factory-kaaj-split-v1";
 // orderKey → the status an order had before giving moved it (so ✕ can undo it).
 const FACTORY_AUTO_STATUS_KEY = "factory-auto-status-v1";
 type FactoryStage = typeof FACTORY_STAGES[number];
 const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = {
   cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", kaaj: "factory-kaaj-v1", kaajsew: "factory-kaajsew-v1", btnmark: "factory-btnmark-v1", button: "factory-button-v1", finishing: "factory-finishing-v1",
-  checking: "factory-checking-v1", ironing: "factory-ironing-v1", labelling: "factory-labelling-v1", packing: "factory-packing-v1",
+  checking: "factory-checking-v1", ironing: "factory-ironing-v1", folding: "factory-folding-v1", labelling: "factory-labelling-v1", packing: "factory-packing-v1",
 };
 // The rule order (before the AI looks at it): Koku's ⬆ pins, then restock
 // items by days of store stock left, then restock with no recent sales, then
@@ -410,24 +415,25 @@ async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<Fact
   const v = row?.value;
   const map = v && typeof v === "object" && !Array.isArray(v) ? (v as FactoryCutMap) : {};
   if (stage === "kaaj") await factoryKaajLegacyPass(map);
-  if ((KAAJ_SPLIT_STAGES as readonly string[]).includes(stage)) await factoryKaajSplitPass(stage, map);
+  if ((PASS_THROUGH_STAGES as readonly string[]).includes(stage)) await factoryKaajSplitPass(stage, map);
   return map;
 }
 // When the four Kaaj Button stages started (first run of this code). Kaaj
 // Button hand-overs given before it were the whole kaaj-button job, so those
 // pieces pass straight across Kaaj / Button Marking / Button.
-async function factoryKaajSplitCutoff(): Promise<string> {
-  const g = globalThis as unknown as { __kaajSplitCutoff?: string };
-  if (g.__kaajSplitCutoff) return g.__kaajSplitCutoff;
-  const row = await prisma.portalSetting.findUnique({ where: { key: KAAJ_SPLIT_CUTOFF_KEY }, select: { value: true } }).catch(() => null);
+async function factoryKaajSplitCutoff(key: string = KAAJ_SPLIT_CUTOFF_KEY): Promise<string> {
+  const g = globalThis as unknown as { __splitCutoffs?: Record<string, string> };
+  g.__splitCutoffs ??= {};
+  if (g.__splitCutoffs[key]) return g.__splitCutoffs[key];
+  const row = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);
   let at = (row?.value as { at?: string } | null)?.at;
   if (!at) {
     at = new Date().toISOString();
-    await prisma.portalSetting.upsert({ where: { key: KAAJ_SPLIT_CUTOFF_KEY }, create: { key: KAAJ_SPLIT_CUTOFF_KEY, value: { at } }, update: {} }).catch(() => {});
-    const again = await prisma.portalSetting.findUnique({ where: { key: KAAJ_SPLIT_CUTOFF_KEY }, select: { value: true } }).catch(() => null);
+    await prisma.portalSetting.upsert({ where: { key }, create: { key, value: { at } }, update: {} }).catch(() => {});
+    const again = await prisma.portalSetting.findUnique({ where: { key }, select: { value: true } }).catch(() => null);
     at = (again?.value as { at?: string } | null)?.at ?? at;
   }
-  g.__kaajSplitCutoff = at;
+  g.__splitCutoffs[key] = at;
   return at;
 }
 // Pass-through for Kaaj / Button Marking / Button: every piece back from the
@@ -438,7 +444,7 @@ async function factoryKaajSplitPass(stage: FactoryStage, map: FactoryCutMap): Pr
   try {
     const prevStage = FACTORY_STAGES[FACTORY_STAGES.indexOf(stage) - 1];
     const prev = await loadFactoryCutting(prevStage);
-    const cutoff = stage === "kaajsew" ? await factoryKaajSplitCutoff() : "";
+    const cutoff = stage === "kaajsew" ? await factoryKaajSplitCutoff() : stage === "folding" ? await factoryKaajSplitCutoff(FOLDING_SPLIT_CUTOFF_KEY) : "";
     const keys = new Set([...Object.keys(prev), ...Object.keys(map)]);
     for (const k of keys) {
       const sizes = new Set([...Object.keys(prev[k] ?? {}), ...Object.keys(map[k] ?? {})]);
@@ -451,7 +457,9 @@ async function factoryKaajSplitPass(stage: FactoryStage, map: FactoryCutMap): Pr
           const firstAt = passed.map((e) => e.at).filter(Boolean).sort()[0] ?? new Date(0).toISOString();
           const lastBack = passed.map((e) => e.returnedAt as string).filter(Boolean).sort().slice(-1)[0] ?? firstAt;
           const legacy = passed.every((e) => !e.skip);
-          own.push({ id: `skip_split_${sz}`, staffId: 0, name: legacy ? "Kaaj Button (before split)" : "No buttons", qty, at: firstAt, by: "Kaaj Button", returnedAt: lastBack, returnedBy: "Kaaj Button", skip: true, productTitle: passed.find((e) => e.productTitle)?.productTitle });
+          const fold = stage === "folding";
+          const label = fold ? "Ironing & Folding (before split)" : legacy ? "Kaaj Button (before split)" : "No buttons";
+          own.push({ id: `skip_split_${sz}`, staffId: 0, name: label, qty, at: firstAt, by: fold ? "Ironing & Folding" : "Kaaj Button", returnedAt: lastBack, returnedBy: fold ? "Ironing & Folding" : "Kaaj Button", skip: true, productTitle: passed.find((e) => e.productTitle)?.productTitle });
         }
         if (own.length) out[sz] = own; else delete out[sz];
       }
@@ -1368,7 +1376,7 @@ async function factoryAiOrder(stages: Record<FactoryStage, FactoryPlanItem[]>, r
     }));
   }
   const prompt = `You plan tomorrow's work in a garment factory (Aisling, India) that makes clothes for the Karma East online store in Australia.
-For each stage (cutting, stitching, kaaj (Kaaj Marking), kaajsew (Kaaj), btnmark (Button Marking), button (Button) — these four only for items with buttons, finishing, checking, ironing, labelling, packing) decide the order to work on the items listed, most important first.
+For each stage (cutting, stitching, kaaj (Kaaj Marking), kaajsew (Kaaj), btnmark (Button Marking), button (Button) — these four only for items with buttons, finishing, checking, ironing, folding, labelling, packing) decide the order to work on the items listed, most important first.
 Principles from the owner (Koku):
 - What sells fastest and will run out soonest in the store comes first. Use all the numbers: daysOfStockLeft, soldPerDay, the 3-day, 7-day, 30-day and 90-day sales rates (a 3-day jump is an early warning), and how many pieces are waiting.
 - Cutting: an item with fabricMissing can't be cut (no fabric in stock) — put it at the bottom.
@@ -1709,7 +1717,7 @@ const ETD_SKIP_STATUSES = new Set(["on_order", "on_cutting", "in_shipment", "arr
 const ETD_DAYS_LEFT: Record<string, number> = {
   // Koku 11 Dec 2026: from cutting 30 days; On Production (with tailors) or stitching 15 days.
   on_production: 15, cutting_done: 30, on_stitching: 15, stitching_done: 13, on_kaaj: 13, kaaj_done: 13, on_kaajsew: 13, kaajsew_done: 12, on_btnmark: 12, btnmark_done: 12, on_button: 12, button_done: 12, on_finishing: 12, finishing_done: 10,
-  on_checking: 8, checking_done: 7, on_ironing: 6, ironing_done: 5, on_labelling: 4, labelling_done: 3, on_packing: 2, ready: 0,
+  on_checking: 8, checking_done: 7, on_ironing: 6, ironing_done: 5, on_folding: 5, folding_done: 5, on_labelling: 4, labelling_done: 3, on_packing: 2, ready: 0,
 };
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 // Air shipments (Koku, 11 Dec 2026): this month 15 Dec and 30 Dec, then the
@@ -2744,22 +2752,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   } catch (e) {
     console.warn("[status chip merge] skipped:", e);
   }
-  // If the stage chips were added before the rename, "On Ironing" becomes
-  // "On Ironing & Folding" (label only, same chip) on both pages.
-  if (restockSettings.statusOptions.some((o) => o.value === "on_ironing" && o.label === "On Ironing")) {
-    try {
-      const relabeled = restockSettings.statusOptions.map((o) => (o.value === "on_ironing" && o.label === "On Ironing" ? { ...o, label: "On Ironing & Folding" } : o));
-      const rRaw = restockSettingsSetting?.value;
-      const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
-      const rNext = { ...rBase, statusOptions: relabeled };
-      await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: rNext as object }, update: { value: rNext as object } });
-      restockSettings.statusOptions = relabeled;
-      await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, relabeled);
-      collectionSettings.statusOptions = collectionSettings.statusOptions.map((o) => (o.value === "on_ironing" ? { ...o, label: "On Ironing & Folding" } : o));
-    } catch (e) {
-      console.warn("[ironing relabel] skipped:", e);
-    }
-  }
+  // (The old "On Ironing" → "On Ironing & Folding" relabel is gone: Koku split
+  // Ironing and Folding into two stages on 21 Dec 2026.)
   // One-time: add the "On Label & Tagging" STATUS chip (new factory stage
   // between Ironing & Folding and Packing) to the shared status list, right
   // after On Ironing & Folding. Only the chip list changes — no order or row
@@ -2856,6 +2850,37 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   } catch (e) {
     console.warn("[kaaj split chips] skipped:", e);
+  }
+  // One-time (Koku 21 Dec 2026): Ironing & Folding split in two. "On Ironing &
+  // Folding" is renamed "On Ironing" (same value — no order changes) and "On
+  // Folding" / "Folding Done" go right after Ironing Done.
+  try {
+    const FOLD_FLAG = "factory-folding-split-chips-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: FOLD_FLAG }, select: { key: true } });
+    if (!done) {
+      let list = restockSettings.statusOptions.map((o) => (o.value === "on_ironing" ? { ...o, label: "On Ironing" } : o));
+      const add: RestockOption[] = [
+        { value: "on_folding", label: "On Folding", bg: "#e2e8f0", color: "#334155" } as RestockOption,
+        { value: "folding_done", label: "Folding Done", bg: "#dcfce7", color: "#166534" } as RestockOption,
+      ];
+      const fresh = add.filter((c) => !list.some((o) => o.value === c.value));
+      if (fresh.length) {
+        let at = list.findIndex((o) => o.value === "ironing_done");
+        if (at < 0) at = list.findIndex((o) => o.value === "on_ironing");
+        const lab = list.findIndex((o) => o.value === "on_labelling");
+        const i = at >= 0 ? at + 1 : lab >= 0 ? lab : list.length;
+        list = [...list.slice(0, i), ...fresh, ...list.slice(i)];
+      }
+      const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
+      const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+      await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: { ...rBase, statusOptions: list } as object }, update: { value: { ...rBase, statusOptions: list } as object } });
+      restockSettings.statusOptions = list;
+      await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, list);
+      collectionSettings.statusOptions = normalizeCollectionSettings((await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value).statusOptions;
+      await prisma.portalSetting.upsert({ where: { key: FOLD_FLAG }, create: { key: FOLD_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[folding split chips] skipped:", e);
   }
   // One-time: "<Stage> Done" STATUS chips (Cutting Done … Tagging Done), each
   // right after its "On <Stage>" chip. Set by Factory Operations when every
@@ -7162,7 +7187,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // passed through ("No buttons" / before the split) are skipped over.
     let kaajWasSkipped = false;
     let pi = si - 1;
-    while (pi > 0 && (KAAJ_SPLIT_STAGES as readonly string[]).includes(FACTORY_STAGES[pi])) {
+    while (pi > 0 && (PASS_THROUGH_STAGES as readonly string[]).includes(FACTORY_STAGES[pi])) {
       const list = Object.values((await loadFactoryCutting(FACTORY_STAGES[pi]))[orderKey] ?? {}).flat();
       if (list.length && list.every((e) => e.skip)) pi--; else break;
     }
@@ -44852,7 +44877,8 @@ const FACTORY_TABS = [
   { id: "button", label: "Button" },
   { id: "finishing", label: "Finishing" },
   { id: "checking", label: "Checking" },
-  { id: "ironing", label: "Ironing & Folding" },
+  { id: "ironing", label: "Ironing" },
+  { id: "folding", label: "Folding" },
   { id: "labelling", label: "Label & Tagging" },
   { id: "packing", label: "Packing" },
   { id: "ready", label: "Ready" },
@@ -44873,7 +44899,8 @@ const FACTORY_STAGE_META: Record<FactoryStage, { label: string; done: string; ic
   button: { label: "Button", done: "Button Done", icon: "🔘", dept: "Finishing" },
   finishing: { label: "Finishing", done: "Finishing Done", icon: "✨", dept: "Finishing" },
   checking: { label: "Checking", done: "Checking Done", icon: "🔍", dept: "Checking" },
-  ironing: { label: "Ironing & Folding", done: "Ironing Done", icon: "👔", dept: "Ironing" },
+  ironing: { label: "Ironing", done: "Ironing Done", icon: "👔", dept: "Ironing" },
+  folding: { label: "Folding", done: "Folding Done", icon: "🧺", dept: "Ironing" },
   labelling: { label: "Label & Tagging", done: "Tagging Done", icon: "🏷", dept: "Label" },
   packing: { label: "Packing", done: "Packing Done", icon: "📦", dept: "Packing" },
 };
@@ -45278,7 +45305,7 @@ function FactoryPhoneLink({ member, token: raw }: { member: FactoryStaffMember; 
     // Which stage's list this person sees first on their phone.
     const d = `${member.department} ${member.position}`.toLowerCase();
     const stage: FactoryStage = ["Tailor", "Fabricator"].includes(member.employee_type) ? "stitching"
-      : /cut|layer/.test(d) ? "cutting" : /finish|thread|kaj|button/.test(d) ? "finishing" : /check/.test(d) ? "checking" : /iron|fold/.test(d) ? "ironing" : /label|tag/.test(d) ? "labelling" : /pack/.test(d) ? "packing" : "cutting";
+      : /cut|layer/.test(d) ? "cutting" : /finish|thread|kaj|button/.test(d) ? "finishing" : /check/.test(d) ? "checking" : /iron/.test(d) ? "ironing" : /fold/.test(d) ? "folding" : /label|tag/.test(d) ? "labelling" : /pack/.test(d) ? "packing" : "cutting";
     submitPortalCell(fetcher, { intent: "factory_link_make", staffId: member.id, name: member.full_name, stage });
   };
   const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#fff", color: "#0d9488", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", textDecoration: "none" };
@@ -47215,7 +47242,7 @@ const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
   const sup = String(o.supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ");
   return sup ? factoryPartners.names.find((n) => n.toLowerCase() === sup) ?? null : null;
 };
-const FACTORY_PARTNER_STAGE_LABEL: Record<string, string> = { waiting: "Not started", cutting: "Cutting", stitching: "Stitching", finishing: "Finishing", checking: "Checking", ironing: "Ironing", labelling: "Tagging", packing: "Packing", ready: "Ready" };
+const FACTORY_PARTNER_STAGE_LABEL: Record<string, string> = { waiting: "Not started", cutting: "Cutting", stitching: "Stitching", finishing: "Finishing", checking: "Checking", ironing: "Ironing", folding: "Folding", labelling: "Tagging", packing: "Packing", ready: "Ready" };
 const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && m.employee_type !== "Tailor" && !factoryPresentToday.has(m.id); // fixed staff only
 
 function FactoryOperationsPanel({
@@ -47514,7 +47541,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}><strong>What&rsquo;s here:</strong> every open order (Existing Products Restock and Collections) at <strong>On Order</strong> or <strong>On Cutting</strong>. Giving cutting to a master moves the order to On Cutting; it stays in this list until every size is cut.</p>
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
             <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
-            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Kaaj Marking → Kaaj → Button Marking → Button (only items with buttons) → Finishing → Checking → Ironing &amp; Folding → Label &amp; Tagging → Packing → Ready.</p>
+            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Kaaj Marking → Kaaj → Button Marking → Button (only items with buttons) → Finishing → Checking → Ironing → Folding → Label &amp; Tagging → Packing → Ready.</p>
             <FactoryPlanRebuild stage="cutting" />
             <FactoryOrderHelp cutting />
           </FactoryHelp>
