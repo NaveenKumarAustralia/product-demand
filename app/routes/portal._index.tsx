@@ -314,6 +314,44 @@ type FactoryCutMap = Record<string, Record<string, FactoryCutEntry[]>>;
 // destination, Run marking) made a new order with the same status but none of
 // its FO hand-overs, so the split part vanished from FO; merging dropped the
 // other order's hand-overs. These move the records along with the pieces.
+// Koku 21 Dec 2026: splitting an order that's already cut (Cutting Done etc.)
+// keeps its cut on the SAME day: the split part gets the original's cut date
+// and its own Production Cuts record for the moved pieces, and the original's
+// record shrinks by the same amount — total for that day unchanged, never twice.
+async function splitCutRecord(fromId: number, toId: number, moved: number): Promise<void> {
+  try {
+    if (!toId || moved <= 0) return;
+    const [src, rec] = await Promise.all([
+      prisma.supplierOrder.findUnique({ where: { id: fromId }, select: { productionDate: true } }),
+      prisma.productionCutRecord.findUnique({ where: { supplierOrderId: fromId } }),
+    ]);
+    if (src?.productionDate) await prisma.supplierOrder.update({ where: { id: toId }, data: { productionDate: src.productionDate } });
+    if (!rec) return;
+    const take = Math.min(moved, rec.qty);
+    if (take <= 0) return;
+    await prisma.productionCutRecord.update({ where: { supplierOrderId: fromId }, data: { qty: rec.qty - take } });
+    await prisma.productionCutRecord.create({
+      data: {
+        shop: rec.shop, supplierOrderId: toId, productId: rec.productId, productTitle: rec.productTitle,
+        supplier: rec.supplier, productType: rec.productType, qty: take, productionDate: rec.productionDate, createdByName: rec.createdByName,
+      },
+    });
+  } catch (e) { console.warn("[split cut record] skipped:", e); }
+}
+
+// Undo of a split: the split part's cut pieces go back onto the original's
+// Production Cuts record, and the split part's record is removed.
+async function mergeCutRecord(baseId: number, otherId: number): Promise<void> {
+  try {
+    const other = await prisma.productionCutRecord.findUnique({ where: { supplierOrderId: otherId } });
+    if (!other) return;
+    const base = await prisma.productionCutRecord.findUnique({ where: { supplierOrderId: baseId }, select: { id: true } });
+    if (base) await prisma.productionCutRecord.update({ where: { supplierOrderId: baseId }, data: { qty: { increment: other.qty } } });
+    else await prisma.productionCutRecord.update({ where: { supplierOrderId: otherId }, data: { supplierOrderId: baseId } });
+    if (base) await prisma.productionCutRecord.delete({ where: { supplierOrderId: otherId } });
+  } catch (e) { console.warn("[merge cut record] skipped:", e); }
+}
+
 async function factoryMoveRecordsForSplit(fromKey: string, toKey: string, moved: Array<{ variantTitle: string; qty: number }>): Promise<void> {
   try {
     const want: Record<string, number> = {};
@@ -1950,6 +1988,7 @@ async function amMergeInto(baseId: number, otherId: number): Promise<boolean> {
     await tx.supplierOrder.update({ where: { id: baseId }, data: { totalQty: sl.reduce((s, x) => s + x.qtyOrdered, 0) } });
   });
   await factoryMergeRecords(`r:${baseId}`, `r:${otherId}`);
+  await mergeCutRecord(baseId, otherId);
   return true;
 }
 // Same as the portal's "Split to destination": move per-size pieces to a new
@@ -1978,6 +2017,7 @@ async function amSplitOrder(orderId: number, destination: string, qtys: Record<s
     await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: sl.reduce((s, l) => s + l.qtyOrdered, 0) } });
   });
   if (newId) await factoryMoveRecordsForSplit(`r:${orderId}`, `r:${newId}`, create.map((l) => ({ variantTitle: l.variantTitle, qty: l.qtyOrdered })));
+  if (newId) await splitCutRecord(orderId, newId, moving);
   return newId || null;
 }
 // Build the list every morning at 7 am Adelaide time (~2 am India, so it's
@@ -5460,6 +5500,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       await tx.supplierOrder.update({ where: { id: orderId }, data: { totalQty: srcLines.reduce((s, l) => s + l.qtyOrdered, 0) } });
     });
     if (createdSplitId) await factoryMoveRecordsForSplit(`r:${orderId}`, `r:${createdSplitId}`, linesToCreate.map((l) => ({ variantTitle: l.variantTitle, qty: l.qtyOrdered })));
+    if (createdSplitId) await splitCutRecord(orderId, createdSplitId, linesToCreate.reduce((t, l) => t + l.qtyOrdered, 0));
     // A split changes how many pieces this batch can still pre-order: re-apply
     // "continue selling" for its sizes NOW (DENY if the batch is now full), so
     // express / Shop Pay checkouts can't oversell in the gap. Fire-and-forget.
@@ -5475,6 +5516,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     let restore: Record<string, number> = {};
     try { restore = normalizeQtys(JSON.parse(String(form.get("restoreQtys") ?? "{}"))); } catch { restore = {}; }
     if (Number.isFinite(newOrderId) && newOrderId > 0) {
+      await mergeCutRecord(orderId, newOrderId);
       await prisma.portalMessage.deleteMany({ where: { orderId: newOrderId } }).catch(() => {});
       await prisma.supplierOrder.delete({ where: { id: newOrderId } }).catch(() => {});
     }
