@@ -47673,10 +47673,11 @@ function FactoryOperationsPanel({
     return new Set([...last.entries()].filter(([, k]) => k === "in").map(([id]) => id));
   })();
   return (
-    <div style={fo.wrap}>
+    <div>
       {titleCountNode}
       <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
-      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 8, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12 }}>
+      {/* Koku 21 Dec 2026: the stages bar sits outside the white table card, with a gap of page background between. */}
+      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 14, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12, boxShadow: "0 1px 3px rgba(0,0,0,0.08)" }}>
         {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff").map((t) => {
           const active = t.id === tab;
           let badge = 0;
@@ -47691,6 +47692,7 @@ function FactoryOperationsPanel({
           );
         })}
       </div>
+      <div style={fo.wrap}>
       {/* Koku 21 Dec 2026: Styles / Staff / Reset sit on their own, small, right
           under the stages bar (Koku: below, not above); the stages get their own coloured bar below (may wrap to two
           lines on a small screen — that's fine). */}
@@ -47803,6 +47805,7 @@ function FactoryOperationsPanel({
           </div>
         );
       })()}
+      </div>
     </div>
   );
 }
