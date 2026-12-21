@@ -1296,8 +1296,10 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const stagesNow = await stagesPromise;
   const foKeys = new Set<string>();
   for (const st of FACTORY_STAGES) for (const [k, bySize] of Object.entries(stagesNow[st] ?? {})) if (Object.values(bySize ?? {}).some((l) => Array.isArray(l) && l.length)) foKeys.add(k);
-  const historyRows = await prisma.supplierOrder.findMany({
-    where: { status: "closed", NOT: { supplier: "JJ" } },
+  // Only orders that have FO records (r:<id> keys) — not every closed order.
+  const foOrderIds = [...foKeys].filter((k) => k.startsWith("r:")).map((k) => Number(k.slice(2))).filter((n) => Number.isFinite(n) && n > 0);
+  const historyRows = foOrderIds.length === 0 ? [] : await prisma.supplierOrder.findMany({
+    where: { id: { in: foOrderIds }, status: "closed", NOT: { supplier: "JJ" } },
     select: {
       id: true, productId: true, productTitle: true, productImageUrl: true,
       supplier: true, supplierStatus: true, priority: true, destination: true,
@@ -7333,7 +7335,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!list) return Response.json({ ok: false, error: "Shipment not found." }, { status: 404 });
     if (list.masterInventoryLoadedAt) return Response.json({ ok: false, error: "That shipment is already loaded on Shopify." }, { status: 400 });
     const cur = order.supplierStatus ?? "";
-    if (!(cur === "ready" || cur === "in_shipment" || factoryStatusRank(cur, true) !== null)) return Response.json({ ok: false, error: "This order isn't in the factory flow." }, { status: 400 });
+    // Only packed goods go into a shipment (Ready / packing, or moving it to another shipment).
+    if (!(cur === "ready" || cur === "in_shipment" || cur === "on_packing")) return Response.json({ ok: false, error: "Only packed orders (Ready) can go into a shipment." }, { status: 400 });
     await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: "in_shipment", packingListId: listId } });
     const listName = list.title || list.invoiceNumber || `#${list.id}`;
     await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Status (put in shipment in Factory Operations)", toValue: `in_shipment · ${listName}` } }).catch(() => {});
