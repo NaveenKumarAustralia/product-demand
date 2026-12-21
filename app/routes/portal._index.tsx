@@ -47509,29 +47509,44 @@ function FactoryOperationsPanel({
     <div style={fo.wrap}>
       {titleCountNode}
       <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
-      <div style={fo.tabBar} role="tablist">
-        {FACTORY_TABS.map((t) => {
+      {/* Koku 21 Dec 2026: Styles / Staff / Reset sit on their own, top right,
+          small; the stages get their own coloured bar below (may wrap to two
+          lines on a small screen — that's fine). */}
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "4px 0 8px" }}>
+        {FACTORY_TABS.filter((t) => t.id === "styles" || t.id === "staff").map((t) => {
           const active = t.id === tab;
-          let badge = 0;
-          if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
-          else if (t.id === "ready") badge = readyPacked.length;
           return (
-            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)} style={{ ...fo.tabBtn, ...(t.id === "styles" ? { marginLeft: "auto" } : {}), ...(active ? fo.tabBtnActive : {}), ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
-              {t.label}{t.id === "staff" && data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{data.staff.staff.length}</span> : null}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{badge}</span> : null}
+            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
+              style={{ border: `1px solid ${active ? "#0d9488" : "#d1d5db"}`, background: active ? "#f0fdfa" : "#fff", color: active ? "#0f766e" : "#374151", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
+              {t.label}{t.id === "staff" && data.staff.staff.length ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, color: active ? "#0d9488" : "#9ca3af" }}>{data.staff.staff.length}</span> : null}
             </button>
           );
         })}
-        {/* Koku (17 Dec 2026): small "Reset" next to Staff, only he sees it —
-            clears every hand move on every tab and the AI re-sorts. */}
+        {/* Koku (17 Dec 2026): small "Reset", only he sees it — clears the hand
+            moves on the open tab and the AI re-sorts. */}
         {isSuperAdmin && (FACTORY_STAGES as readonly string[]).includes(tab) ? (
           <button
             type="button"
             disabled={resettingAll}
             title={`Only you see this. Clears the moves you made on the ${FACTORY_TABS.find((t) => t.id === tab)?.label ?? tab} tab only (row order, Move to top / later); the AI re-sorts this tab by its own priority. Other tabs stay as they are.`}
             onClick={() => { const label = FACTORY_TABS.find((t) => t.id === tab)?.label ?? tab; if (window.confirm(`Reset your moves on the ${label} tab only? The AI will re-sort this tab by its own priority. Other tabs stay as they are.`)) resetAllMoves(tab as FactoryStage); }}
-            style={{ alignSelf: "center", marginLeft: 6, border: "1px solid #fca5a5", background: "#fff", color: "#b91c1c", borderRadius: 6, padding: "3px 10px", fontSize: 12, fontWeight: 700, cursor: resettingAll ? "wait" : "pointer", whiteSpace: "nowrap" }}
+            style={{ border: "1px solid #fca5a5", background: "#fff", color: "#b91c1c", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: resettingAll ? "wait" : "pointer", whiteSpace: "nowrap" }}
           >{resettingAll ? "⏳ Reset…" : "↺ Reset"}</button>
         ) : null}
+      </div>
+      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 18, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12 }}>
+        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff").map((t) => {
+          const active = t.id === tab;
+          let badge = 0;
+          if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
+          else if (t.id === "ready") badge = readyPacked.length;
+          return (
+            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
+              style={{ border: "none", font: "inherit", fontSize: 14, fontWeight: 700, borderRadius: 8, padding: "8px 14px", cursor: "pointer", whiteSpace: "nowrap", background: active ? "#0d9488" : "transparent", color: active ? "#fff" : "#134e4a", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
+              {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.25)" : "#ccfbf1", color: active ? "#fff" : "#0f766e" }}>{badge}</span> : null}
+            </button>
+          );
+        })}
       </div>
 
       {tab === "cutting" ? (
