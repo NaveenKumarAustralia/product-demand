@@ -19162,6 +19162,12 @@ export default function PortalDashboard() {
   // AI assistant popup (opens from the ✨ icon in the header; same conversation
   // as the full AI Assistant page).
   const [aiOpen, setAiOpen] = useState(false);
+  // FO ❓ Help popup → "✨ Ask the AI assistant" opens this same popup.
+  useEffect(() => {
+    const open = () => setAiOpen(true);
+    document.addEventListener("portal-ai-open", open);
+    return () => document.removeEventListener("portal-ai-open", open);
+  }, []);
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
   // Optimistic copy of the restock orders so "Split to destination" shows
   // instantly instead of waiting ~5s for the (heavy) loader to revalidate. The
@@ -44948,6 +44954,10 @@ const FACTORY_TABS = [
   { id: "labelling", label: "Label & Tagging" },
   { id: "packing", label: "Packing" },
   { id: "ready", label: "Ready" },
+  // Koku 21 Dec 2026: Ready → pick a shipment → In Shipment (view only) →
+  // History once the shipment is loaded on Shopify (record kept).
+  { id: "inshipment", label: "In Shipment" },
+  { id: "history", label: "History" },
   // Styles + Staff sit at the far right of the tab bar and open their own pages.
   { id: "styles", label: "📊 Styles" },
   { id: "staff", label: "👥 Staff" },
@@ -47134,13 +47144,18 @@ function FactoryFlowPopup({ order, history, onClose }: { order: FactoryOpsOrder;
 // rebuilds it right now (e.g. after big changes).
 // The long "how this tab works" notes, folded into a small dropdown so the
 // table sits right under the title. Closed by default.
+// Koku 21 Dec 2026: "How this page works" lives in the ❓ Help popup (button
+// next to Styles / Staff / Reset), not above the table. The open tab's help
+// text is rendered into that popup.
 function FactoryHelp({ children }: { children: React.ReactNode }) {
-  return (
-    <details style={{ margin: "0 0 12px", maxWidth: 720 }}>
-      <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 700, color: "#0f766e", userSelect: "none", padding: "2px 0" }}>ℹ️ How this page works</summary>
-      <div style={{ paddingTop: 10 }}>{children}</div>
-    </details>
-  );
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    const find = () => setSlot(document.getElementById("fo-help-slot"));
+    find();
+    document.addEventListener("fo-help-open", find);
+    return () => document.removeEventListener("fo-help-open", find);
+  }, []);
+  return slot ? createPortal(<div>{children}</div>, slot) : null;
 }
 
 // Under a Factory Operations row: Shopify stock left per size + units sold in
@@ -47310,6 +47325,78 @@ const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
 };
 const FACTORY_PARTNER_STAGE_LABEL: Record<string, string> = { waiting: "Not started", cutting: "Cutting", stitching: "Stitching", finishing: "Finishing", checking: "Checking", ironing: "Ironing", folding: "Folding", labelling: "Tagging", packing: "Packing", ready: "Ready" };
 const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && m.employee_type !== "Tailor" && !factoryPresentToday.has(m.id); // fixed staff only
+
+// Koku 21 Dec 2026: Ready (pick a shipment) / In Shipment (view only) /
+// History (shipment loaded; FO record kept).
+function FactoryShipmentTable({ mode, orders, sizesOf, shipments, history, emptyText }: {
+  mode: "ready" | "inshipment" | "history";
+  orders: FactoryOpsOrder[];
+  sizesOf: (o: FactoryOpsOrder) => Record<string, number>;
+  shipments?: FactoryOpsData["shipments"];
+  history: Record<FactoryStage, FactoryCutMap>;
+  emptyText: string;
+}) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; shipment?: string }>();
+  const [pick, setPick] = useState<Record<string, string>>({});
+  const [flowKey, setFlowKey] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  useEffect(() => { if (fetcher.state === "idle") setBusyKey(null); }, [fetcher.state]);
+  const open = shipments?.open ?? [];
+  const nameOf = (id?: number | null) => (id ? shipments?.names?.[String(id)] ?? `#${id}` : "—");
+  if (!orders.length) return <div style={{ padding: 16, borderRadius: 10, background: "#f8fafc", color: "#6b7280", fontSize: 14 }}>{emptyText}</div>;
+  const th: React.CSSProperties = { fontSize: 12, fontWeight: 800, color: "#6b7280", textTransform: "uppercase", padding: "8px 10px", textAlign: "left", borderBottom: "1px solid #e5e7eb", background: "#f8fafc" };
+  const td: React.CSSProperties = { padding: "10px", borderBottom: "1px solid #f1f5f9", fontSize: 14, color: "#111827", verticalAlign: "middle" };
+  return (
+    <div style={{ overflowX: "auto" }}>
+      {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontWeight: 700, marginBottom: 8 }}>{fetcher.data.error}</div> : null}
+      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+        <thead><tr>
+          <th style={th}>Picture</th><th style={th}>Product</th><th style={th}>Pieces</th>
+          <th style={th}>{mode === "ready" ? "Shipment" : "Shipment"}</th>
+          {mode === "history" ? <th style={th}>Loaded</th> : null}
+          <th style={th}>Who made it</th>
+        </tr></thead>
+        <tbody>
+          {orders.map((o) => {
+            const sz = sizesOf(o);
+            const order = factorySortSizes(sz);
+            const total = Object.values(sz).reduce((a, n) => a + n, 0);
+            const chosen = pick[o.key] ?? (o.packingListId && open.some((l) => l.id === o.packingListId) ? String(o.packingListId) : "");
+            return (
+              <tr key={o.key}>
+                <td style={td}>{o.productImageUrl ? <img src={o.productImageUrl} alt={o.productTitle} style={{ width: 56, height: 70, objectFit: "cover", borderRadius: 8 }} /> : null}</td>
+                <td style={{ ...td, fontWeight: 700 }}>{o.productTitle}</td>
+                <td style={td}><div style={{ fontWeight: 800 }}>{total} pcs</div><div style={{ fontSize: 12.5, color: "#6b7280" }}>{order.map((k) => `${k} ${sz[k]}`).join(" · ")}</div></td>
+                <td style={td}>
+                  {mode === "ready" ? (o.source !== "restock" ? (
+                    <span style={{ fontSize: 13, color: "#b45309" }}>Create in Shopify first (no restock order yet)</span>
+                  ) : (
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <select value={chosen} onChange={(e) => setPick((m) => ({ ...m, [o.key]: e.target.value }))} style={{ border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 10px", fontSize: 14, minWidth: 170 }}>
+                        <option value="">Choose shipment…</option>
+                        {open.map((l) => <option key={l.id} value={l.id}>{l.title}</option>)}
+                      </select>
+                      <button type="button" disabled={!chosen || busyKey === o.key}
+                        onClick={() => { const name = open.find((l) => String(l.id) === chosen)?.title ?? chosen; if (!window.confirm(`Put ${o.productTitle} (${total} pcs) in shipment ${name}? It becomes In Shipment on Existing Products Restock.`)) return; setBusyKey(o.key); submitPortalCell(fetcher, { intent: "factory_put_in_shipment", orderKey: o.key, packingListId: chosen }); }}
+                        style={{ border: "none", borderRadius: 8, padding: "9px 14px", fontSize: 14, fontWeight: 800, background: chosen ? "#0d9488" : "#e5e7eb", color: chosen ? "#fff" : "#9ca3af", cursor: chosen ? "pointer" : "not-allowed", whiteSpace: "nowrap" }}>
+                        {busyKey === o.key ? "Saving…" : "🚚 Put in shipment"}
+                      </button>
+                    </div>
+                  )) : <span style={{ fontWeight: 700 }}>{nameOf(o.packingListId)}</span>}
+                </td>
+                {mode === "history" ? <td style={td}>{o.closedAt ? new Date(o.closedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : ""}</td> : null}
+                <td style={td}>
+                  <button type="button" onClick={() => setFlowKey(o.key)} style={{ border: "1px solid #99f6e4", background: "#f0fdfa", color: "#0f766e", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>👥 किसने बनाया</button>
+                  {flowKey === o.key ? <FactoryFlowPopup order={o} history={history} onClose={() => setFlowKey(null)} /> : null}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 function FactoryOperationsPanel({
   data, restockSettings, shopDomain, search = "", users = [], isSuperAdmin = false,
@@ -47515,8 +47602,9 @@ function FactoryOperationsPanel({
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cuttingOrders, prio, data, manualOrder, manualPins]);
-  const readyPacked = useMemo(() => readyFor("packing"), // eslint-disable-next-line react-hooks/exhaustive-deps
+  const readyPacked = useMemo(() => readyFor("packing").filter((o) => o.supplierStatus !== "in_shipment"), // eslint-disable-next-line react-hooks/exhaustive-deps
     [data]);
+  const inShipment = useMemo(() => (data?.orders ?? []).filter((o) => o.source === "restock" && o.supplierStatus === "in_shipment"), [data]);
   const stageView = (st: FactoryStage) => stageViews[st];
   // Opened from the bell / All Notes (?thread=factory_order:0:<key>:notes):
   // switch to the tab where that order is, so its note cell can open.
@@ -47536,6 +47624,8 @@ function FactoryOperationsPanel({
   const [titleSlot, setTitleSlot] = useState<HTMLElement | null>(null);
   // A popup that flew into a tab ("All Cutting Done" → Stitching) makes it blink.
   const [blinkTab, setBlinkTab] = useState<string | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  useEffect(() => { if (helpOpen) requestAnimationFrame(() => document.dispatchEvent(new CustomEvent("fo-help-open"))); else document.dispatchEvent(new CustomEvent("fo-help-open")); }, [helpOpen, tab]);
   useEffect(() => {
     let t: ReturnType<typeof setTimeout> | undefined;
     const on = (e: Event) => {
@@ -47550,12 +47640,23 @@ function FactoryOperationsPanel({
     return () => { document.removeEventListener("fo-tab-blink", on); if (t) clearTimeout(t); };
   }, []);
   useEffect(() => { setTitleSlot(document.getElementById("fo-title-count")); }, []);
+  // Koku 21 Dec 2026: the tab's heading ("Stitching pieces ready for Kaaj
+  // Marking") sits up by the page title, with the rows · pcs count.
   const titleCount = (() => {
     if (!data || tab === "staff" || tab === "styles") return null;
+    const rp = (n: number, pcs: number) => `${n} ${n === 1 ? "row" : "rows"} · ${pcs.toLocaleString()} pcs`;
+    if (tab === "inshipment" || tab === "history") {
+      const list = tab === "inshipment" ? inShipment : (data.history ?? []);
+      return `${tab === "inshipment" ? "In shipment — on the way" : "History — shipments loaded on Shopify"} · ${rp(list.length, list.reduce((a, o) => a + o.total, 0))}`;
+    }
     const list = tab === "ready" ? readyPacked : stageView(tab as FactoryStage).orders;
     const capOf = tab === "ready" ? doneAt("packing") : stageView(tab as FactoryStage).capacity;
     const pcs = list.reduce((sum, o) => sum + (capOf ? Object.values(capOf(o)).reduce((a, b) => a + b, 0) : o.total), 0);
-    return `${list.length} ${list.length === 1 ? "row" : "rows"} · ${pcs.toLocaleString()} pcs`;
+    let head = "";
+    if (tab === "cutting") head = "Waiting to be cut";
+    else if (tab === "ready") head = "Packing done — ready for shipment";
+    else { const i = FACTORY_STAGES.indexOf(tab as FactoryStage); head = `${FACTORY_STAGE_META[FACTORY_STAGES[i - 1]].label} pieces ready for ${FACTORY_STAGE_META[tab as FactoryStage].label}`; }
+    return `${head} · ${rp(list.length, pcs)}`;
   })();
   const titleCountNode = titleSlot && titleCount ? createPortal(titleCount, titleSlot) : null;
   if (!data) {
@@ -47581,6 +47682,7 @@ function FactoryOperationsPanel({
           let badge = 0;
           if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
           else if (t.id === "ready") badge = readyPacked.length;
+          else if (t.id === "inshipment") badge = inShipment.length;
           return (
             <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
               style={{ border: "none", font: "inherit", fontSize: 14, fontWeight: 700, borderRadius: 8, padding: "8px 14px", cursor: "pointer", whiteSpace: "nowrap", background: active ? "#0d9488" : "transparent", color: active ? "#fff" : "#134e4a", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
@@ -47613,11 +47715,27 @@ function FactoryOperationsPanel({
             style={{ border: "1px solid #fca5a5", background: "#fff", color: "#b91c1c", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: resettingAll ? "wait" : "pointer", whiteSpace: "nowrap" }}
           >{resettingAll ? "⏳ Reset…" : "↺ Reset"}</button>
         ) : null}
+        {/* Koku 21 Dec 2026: ❓ Help drops down — "Ask AI" first (opens the AI
+            Assistant page), then how the open tab works. */}
+        <div style={{ position: "relative" }}>
+          <button type="button" onClick={() => setHelpOpen((v) => !v)} aria-expanded={helpOpen}
+            style={{ border: "1px solid #93c5fd", background: helpOpen ? "#dbeafe" : "#eff6ff", color: "#1d4ed8", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>❓ Help {helpOpen ? "▴" : "▾"}</button>
+          {helpOpen ? (
+            <>
+              <div style={{ position: "fixed", inset: 0, zIndex: 40 }} onClick={() => setHelpOpen(false)} />
+              <div style={{ position: "absolute", right: 0, top: "calc(100% + 6px)", zIndex: 41, width: 560, maxWidth: "92vw", maxHeight: "70vh", overflow: "auto", background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, boxShadow: "0 16px 40px rgba(0,0,0,0.18)", padding: 14, textAlign: "left" }}>
+                <a href="/portal?page=ai" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, textDecoration: "none", borderRadius: 10, padding: "12px 14px", fontSize: 16, fontWeight: 800, background: "#7c3aed", color: "#fff", marginBottom: 6 }}>✨ Ask AI</a>
+                <div style={{ fontSize: 12.5, color: "#6b7280", textAlign: "center", marginBottom: 12 }}>Ask the AI assistant anything about this page — Hindi or English.</div>
+                <div style={{ fontSize: 15, fontWeight: 800, color: "#111827", margin: "4px 0 8px", borderTop: "1px solid #f1f5f9", paddingTop: 10 }}>How this page works — {FACTORY_TABS.find((t) => t.id === tab)?.label ?? ""}</div>
+                <div id="fo-help-slot" />
+              </div>
+            </>
+          ) : null}
+        </div>
       </div>
 
       {tab === "cutting" ? (
         <div>
-          <div style={fo.sectionTitle}>Cutting — waiting to be cut</div>
           <FactoryHelp>
             <p style={fo.sectionNote}><strong>What&rsquo;s here:</strong> every open order (Existing Products Restock and Collections) at <strong>On Order</strong> or <strong>On Cutting</strong>. Giving cutting to a master moves the order to On Cutting; it stays in this list until every size is cut.</p>
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
@@ -47634,18 +47752,27 @@ function FactoryOperationsPanel({
         <FactoryStaffPage search={q} result={data.staff} stages={data.stages} mistakes={data.mistakes} orders={data.orders} logs={data.logs} tasks={data.tasks} links={data.links} attendance={data.attendance} partners={data.partners} />
       ) : tab === "ready" ? (
         <div>
-          <div style={fo.sectionTitle}>Ready — packing done</div>
           <FactoryHelp>
-            <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Next they go into a shipment; once the shipment is loaded on Shopify they drop off this page.</p>
+            <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Pick the <strong>shipment</strong> on each row and press <strong>🚚 Put in shipment</strong>: the order becomes <strong>In Shipment</strong> on Existing Products Restock, linked to that shipment, and moves to the <strong>In Shipment</strong> tab.</p>
           </FactoryHelp>
-          <FactoryOrderTable
-            notes={notesProp}
-            orders={searchOrders(readyPacked, data.stages.packing)}
-            restockSettings={restockSettings}
-            shopDomain={shopDomain}
-            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."}
-            cutting={{ stage: "packing", map: data.stages.packing, staff: data.staff.staff, capacity: doneAt("packing"), readOnly: true, history: data.stages }}
-          />
+          <FactoryShipmentTable mode="ready" orders={searchOrders(readyPacked, data.stages.packing)} sizesOf={doneAt("packing")} shipments={data.shipments} history={data.stages}
+            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."} />
+        </div>
+      ) : tab === "inshipment" ? (
+        <div>
+          <FactoryHelp>
+            <p style={fo.sectionNote}>View only. Every order that&rsquo;s In Shipment, with its shipment. When the shipment is loaded on Shopify the order moves to <strong>History</strong>.</p>
+          </FactoryHelp>
+          <FactoryShipmentTable mode="inshipment" orders={searchOrders(inShipment, data.stages.packing)} sizesOf={(o) => o.bySize} shipments={data.shipments} history={data.stages}
+            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing in a shipment right now."} />
+        </div>
+      ) : tab === "history" ? (
+        <div>
+          <FactoryHelp>
+            <p style={fo.sectionNote}>Orders that went through Factory Operations and whose shipment is loaded on Shopify, newest first. Press <strong>👥 किसने बनाया</strong> to see who did each stage and when. Kept for good.</p>
+          </FactoryHelp>
+          <FactoryShipmentTable mode="history" orders={searchOrders(data.history ?? [], data.stages.packing)} sizesOf={(o) => o.bySize} shipments={data.shipments} history={data.stages}
+            emptyText={q ? `Nothing matches “${search.trim()}”.` : "No loaded shipments with Factory Operations records yet."} />
         </div>
       ) : (() => {
         const st = tab as FactoryStage;
@@ -47655,7 +47782,6 @@ function FactoryOperationsPanel({
         const next = FACTORY_STAGES[FACTORY_STAGES.indexOf(st) + 1];
         return (
           <div>
-            <div style={fo.sectionTitle}>{meta.label} — pieces ready from {FACTORY_STAGE_META[prev].label.toLowerCase()}</div>
             <FactoryHelp>
               <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
