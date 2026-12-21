@@ -1347,10 +1347,9 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   // Koku 21 Dec 2026: show the shipment NUMBER (from the invoice, e.g. "AEPL 31 / 26-27" → Shipment 31),
   // not the list's title date.
   const plName = (l: { id: number; title: string; invoiceNumber: string | null }) => {
-    const inv = String(l.invoiceNumber ?? "").trim();
-    const m = /(\d+)\s*\/\s*\d{2}\s*-\s*\d{2}/.exec(inv);
-    if (m) return `Shipment ${m[1]}`;
-    return inv || l.title || `#${l.id}`;
+    // Koku 22 Dec 2026: same name as on the Packing Lists page.
+    const inv = String(l.invoiceNumber ?? "").replace(/\s+/g, " ").trim();
+    return inv || `Packing list #${l.id}`;
   };
   const shipments = { open: openLists.map((l) => ({ id: l.id, title: plName(l) })), names: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), plName(l)])), invoices: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), String(l.invoiceNumber ?? "").replace(/\s+/g, " ").trim() || plName(l)])) };
   return { shipments, history, orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: stagesNow, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
