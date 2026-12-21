@@ -4292,6 +4292,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (form.has("canSeeProductStatus")) updated.canSeeProductStatus = form.get("canSeeProductStatus") === "on";
     if (form.has("canSendDailyReport")) updated.canSendDailyReport = form.get("canSendDailyReport") === "on";
     if (form.has("canSeeDailyReports")) updated.canSeeDailyReports = form.get("canSeeDailyReports") === "on";
+    if (form.has("dailyReportPoints")) updated.dailyReportPoints = String(form.get("dailyReportPoints") ?? "").slice(0, 3000);
     await savePortalUsers(users.map((u) => u.id === userId ? updated : u));
     return null;
   }
@@ -12794,6 +12795,8 @@ type PortalUser = {
   // Daily Reports (Koku 21 Dec 2026): head who writes a daily report / reads everyone's reports.
   canSendDailyReport?: boolean;
   canSeeDailyReports?: boolean;
+  // Points shown on this head's report form, one per line (blank = default points).
+  dailyReportPoints?: string;
 };
 type ActivePortalUser = PortalUser & { initials: string; lastSeen: number };
 type RestockOption = { value: string; label: string; bg: string; color: string };
@@ -12924,6 +12927,7 @@ function normalizePortalUsers(value: unknown): PortalUser[] {
         canSeeProductStatus: Boolean(user.canSeeProductStatus),
         canSendDailyReport: Boolean(user.canSendDailyReport),
         canSeeDailyReports: Boolean(user.canSeeDailyReports),
+        dailyReportPoints: typeof user.dailyReportPoints === "string" ? user.dailyReportPoints : "",
         active: user.active !== false,
         pageAccess: (user.pageAccess && typeof user.pageAccess === "object" && !Array.isArray(user.pageAccess))
           ? user.pageAccess as Record<string, boolean>
@@ -38822,6 +38826,7 @@ function UserEditForm({
   const [canSeeProductStatus, setCanSeeProductStatus] = useState(Boolean(user.canSeeProductStatus));
   const [canSendDailyReport, setCanSendDailyReport] = useState(Boolean(user.canSendDailyReport));
   const [canSeeDailyReports, setCanSeeDailyReports] = useState(Boolean(user.canSeeDailyReports));
+  const [dailyReportPoints, setDailyReportPoints] = useState(user.dailyReportPoints ?? "");
   const allowedRoles: PortalUserRole[] = currentUser?.role === "superadmin" ? ["superadmin", "admin", "user"] : ["admin", "user"];
   const showPageAccess = role !== "superadmin";
   // Own fetcher so the Save button can show real Saving…/Saved ✓ state and
@@ -38882,6 +38887,12 @@ function UserEditForm({
         <input type="checkbox" checked={canSendDailyReport} onChange={(e) => { setJustSaved(false); setCanSendDailyReport(e.target.checked); }} />
         Head — sends a Daily Report
       </label>
+      {canSendDailyReport && (
+        <label style={{ display: "flex", flexDirection: "column" as const, gap: 4, fontSize: 12, fontWeight: 600, marginLeft: 24 }}>
+          Report points for this head <span style={{ fontWeight: 400, color: "#9ca3af" }}>(one per line — leave blank for the standard points)</span>
+          <textarea value={dailyReportPoints} onChange={(e) => { setJustSaved(false); setDailyReportPoints(e.target.value); }} rows={5} style={{ ...s.addUserInput, fontFamily: "inherit", resize: "vertical" as const }} placeholder={"आज टीम ने मोटा-मोटा क्या पूरा किया\nआज बटन में कितने लोग थे और थ्रेडिंग में कितने"} />
+        </label>
+      )}
 
       <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
         <input type="checkbox" checked={canSeeDailyReports} onChange={(e) => { setJustSaved(false); setCanSeeDailyReports(e.target.checked); }} />
@@ -38937,7 +38948,7 @@ function UserEditForm({
           disabled={saving}
           style={{ ...s.loginButton, flex: 1, ...(saving ? { opacity: 0.7, cursor: "wait" } : {}) }}
           onClick={() => {
-            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
+            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", dailyReportPoints, pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
             if (password) fields.password = password;
             setJustSaved(false);
             saveFetcher.submit(fields, { method: "post" });

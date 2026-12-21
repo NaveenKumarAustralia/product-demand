@@ -11,10 +11,18 @@ import { PORTAL_USERS_KEY } from "../portal-messages.server";
 export const DAILY_REPORTS_KEY = "daily-reports-v1";
 const PORTAL_USER_COOKIE = "supplier_portal_user";
 
-export const DAILY_REPORT_FIELDS = [
-  "done", "team", "masters", "myWork", "stuck", "portal", "fabric", "tomorrow", "ideas",
-] as const;
-export type DailyReportField = typeof DAILY_REPORT_FIELDS[number];
+// Standard points (used when a head's account has no own points set in Settings → Users).
+export const DEFAULT_DAILY_REPORT_POINTS = [
+  "आज टीम ने क्या पूरा किया (कुल पीस, हर ऑर्डर अलग नहीं)",
+  "टीम में किसने क्या किया",
+  "मास्टरों और स्टाफ के साथ काम कैसा रहा",
+  "आज मैंने हेड के तौर पर क्या किया",
+  "क्या अटका और कैसे सुलझाया",
+  "पोर्टल में क्या दिक्कत आई",
+  "कल का प्लान",
+  "सुझाव",
+];
+export type DailyReportAnswer = { q: string; a: string; own?: boolean };
 export type DailyReport = {
   id: string;
   userId: string;
@@ -22,10 +30,10 @@ export type DailyReport = {
   date: string; // YYYY-MM-DD, India date
   at: string; // ISO of last save
   createdAt: string;
-  fields: Partial<Record<DailyReportField, string>>;
+  answers: DailyReportAnswer[];
 };
 
-type RawUser = { id: string; name: string; role: string; active: boolean; canSendDailyReport: boolean; canSeeDailyReports: boolean };
+type RawUser = { id: string; name: string; role: string; active: boolean; canSendDailyReport: boolean; canSeeDailyReports: boolean; points: string[] };
 
 function cookieValue(request: Request, name: string): string | null {
   const cookie = request.headers.get("cookie") ?? "";
@@ -50,6 +58,10 @@ async function currentUser(request: Request): Promise<RawUser | null> {
     active: true,
     canSendDailyReport: Boolean(u.canSendDailyReport),
     canSeeDailyReports: Boolean(u.canSeeDailyReports),
+    points: (() => {
+      const own = String(u.dailyReportPoints ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
+      return own.length ? own : DEFAULT_DAILY_REPORT_POINTS;
+    })(),
   };
 }
 
@@ -76,7 +88,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   return Response.json({
     reports: visible,
     today: indiaToday(),
-    me: { id: u.id, name: u.name, canSend: u.canSendDailyReport, canSeeAll: canSeeAll(u) },
+    me: { id: u.id, name: u.name, canSend: u.canSendDailyReport, canSeeAll: canSeeAll(u), points: u.points },
   });
 };
 
@@ -85,20 +97,26 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (!u) return Response.json({ error: "Please log in" }, { status: 401 });
   if (!u.canSendDailyReport) return Response.json({ error: "Only heads can send a daily report" }, { status: 403 });
   const form = await request.formData();
-  const fields: Partial<Record<DailyReportField, string>> = {};
-  for (const f of DAILY_REPORT_FIELDS) {
-    const v = String(form.get(f) ?? "").trim().slice(0, 4000);
-    if (v) fields[f] = v;
-  }
-  if (!Object.keys(fields).length) return Response.json({ error: "Report is empty" }, { status: 400 });
+  let answers: DailyReportAnswer[] = [];
+  try {
+    const raw = JSON.parse(String(form.get("answers") ?? "[]"));
+    if (Array.isArray(raw)) {
+      answers = raw.slice(0, 40).map((x) => ({
+        q: String(x?.q ?? "").trim().slice(0, 300),
+        a: String(x?.a ?? "").trim().slice(0, 4000),
+        ...(x?.own ? { own: true } : {}),
+      })).filter((x) => x.a);
+    }
+  } catch { /* empty */ }
+  if (!answers.length) return Response.json({ error: "Report is empty" }, { status: 400 });
   const date = indiaToday();
   const now = new Date().toISOString();
   const all = await loadReports();
   const i = all.findIndex((r) => r.userId === u.id && r.date === date);
   if (i >= 0) {
-    all[i] = { ...all[i], userName: u.name, at: now, fields };
+    all[i] = { ...all[i], userName: u.name, at: now, answers };
   } else {
-    all.push({ id: `${u.id}-${date}`, userId: u.id, userName: u.name, date, at: now, createdAt: now, fields });
+    all.push({ id: `${u.id}-${date}`, userId: u.id, userName: u.name, date, at: now, createdAt: now, answers });
   }
   await prisma.portalSetting.upsert({
     where: { key: DAILY_REPORTS_KEY },
