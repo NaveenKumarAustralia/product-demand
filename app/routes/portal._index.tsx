@@ -47036,7 +47036,10 @@ function FactoryOrderTable({
                 </td>
                 <td style={fo.gtd}>
                   {o.supplierStatus === "in_shipment" && o.packingListId ? (
-                    <span style={{ ...fo.chip, background: so?.bg ?? "#e0f2fe", color: so?.color ?? "#075985", whiteSpace: "normal" }}>{so?.label ?? "In Shipment"} · {factoryShipmentInvoices[String(o.packingListId)] ?? `#${o.packingListId}`}</span>
+                    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+                      <span style={{ ...fo.chip, background: so?.bg ?? "#e0f2fe", color: so?.color ?? "#075985" }}>{so?.label ?? "In Shipment"}</span>
+                      <span style={{ fontSize: 12.5, fontWeight: 700, color: "#334155", whiteSpace: "nowrap" }}>{factoryShipmentInvoices[String(o.packingListId)] ?? `#${o.packingListId}`}</span>
+                    </div>
                   ) : so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
                 </td>
                 {cutting?.history ? (
