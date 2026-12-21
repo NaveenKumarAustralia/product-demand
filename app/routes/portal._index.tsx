@@ -389,6 +389,73 @@ async function factoryKaajLegacyPass(map: FactoryCutMap): Promise<void> {
   } catch (e) { console.warn("[kaaj legacy] skipped:", e); }
 }
 
+// ─── Kaaj Button: pass-through and auto-skip (Koku 21 Dec 2026) ─────────────
+// Every piece back from Stitching that isn't at Kaaj Button yet is passed
+// through as "No buttons", so the order moves on to Finishing. Returns pieces passed.
+async function factoryKaajPassThrough(orderKey: string, by: string, title?: string, name = "No buttons"): Promise<number> {
+  const [sti, kaaj] = await Promise.all([loadFactoryCutting("stitching"), loadFactoryCutting("kaaj")]);
+  const byOrder: Record<string, FactoryCutEntry[]> = { ...(kaaj[orderKey] ?? {}) };
+  const at = new Date().toISOString();
+  let added = 0;
+  for (const [sz, list] of Object.entries(sti[orderKey] ?? {})) {
+    const back = (list ?? []).filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+    const given = (byOrder[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+    const qty = back - given;
+    if (qty <= 0) continue;
+    byOrder[sz] = [...(byOrder[sz] ?? []), { id: `skip_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId: 0, name, qty, at, by, returnedAt: at, returnedBy: by, skip: true, productTitle: title }];
+    added += qty;
+  }
+  if (!added) return 0;
+  kaaj[orderKey] = byOrder;
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS.kaaj }, create: { key: FACTORY_STAGE_KEYS.kaaj, value: kaaj }, update: { value: kaaj } });
+  return added;
+}
+
+// The system learns which products have Kaaj Button from what the factory did
+// before: an order given to someone at Kaaj Button → that product HAS buttons;
+// an order sent "No buttons → straight to Finishing" by hand → it has NONE.
+// The latest decision wins. Matched by full product name first, then by style
+// (name without the colour, e.g. "Tulsi Top Nila" → "Tulsi Top").
+const kaajTitleKey = (t?: string) => String(t ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+const kaajStyleKey = (t?: string) => kaajTitleKey(t).split(" ").slice(0, -1).join(" ");
+function factoryKaajLearned(kaaj: FactoryCutMap): { byTitle: Map<string, { has: boolean; at: string }>; byStyle: Map<string, { has: boolean; at: string }> } {
+  const byTitle = new Map<string, { has: boolean; at: string }>();
+  const byStyle = new Map<string, { has: boolean; at: string }>();
+  const note = (m: Map<string, { has: boolean; at: string }>, k: string, has: boolean, at: string) => {
+    if (!k) return;
+    const cur = m.get(k);
+    if (!cur || at > cur.at) m.set(k, { has, at });
+  };
+  for (const bySize of Object.values(kaaj ?? {})) {
+    for (const e of Object.values(bySize ?? {}).flat()) {
+      // Old orders from before Kaaj Button existed and the system's own auto-skips teach nothing.
+      if (!e?.productTitle || e.id.startsWith("skip_legacy_") || e.id.startsWith("skip_auto_") || (e.skip && e.name === "Auto: no buttons")) continue;
+      const has = !e.skip;
+      note(byTitle, kaajTitleKey(e.productTitle), has, e.at || "");
+      note(byStyle, kaajStyleKey(e.productTitle), has, e.at || "");
+    }
+  }
+  return { byTitle, byStyle };
+}
+
+// After Stitching comes back: if the system has learned this product has no
+// Kaaj Button, send the pieces straight to Finishing. Unknown products and
+// products with buttons wait on the Kaaj Button tab as before.
+async function factoryKaajAutoSkip(orderKey: string, userName: string): Promise<void> {
+  try {
+    const [sti, kaaj, cut] = await Promise.all([loadFactoryCutting("stitching"), loadFactoryCutting("kaaj"), loadFactoryCutting("cutting")]);
+    // Already someone at Kaaj Button on this order → leave it alone.
+    if (Object.values(kaaj[orderKey] ?? {}).flat().some((e) => !e.skip)) return;
+    const title = [...Object.values(sti[orderKey] ?? {}).flat(), ...Object.values(cut[orderKey] ?? {}).flat()].map((e) => e.productTitle).find(Boolean);
+    if (!title) return;
+    const { byTitle, byStyle } = factoryKaajLearned(kaaj);
+    const learned = byTitle.get(kaajTitleKey(title)) ?? byStyle.get(kaajStyleKey(title));
+    if (!learned || learned.has) return;
+    const added = await factoryKaajPassThrough(orderKey, "Auto (no buttons)", title, "Auto: no buttons");
+    if (added) await factoryReconcileStatus(orderKey, userName);
+  } catch (e) { console.warn("[kaaj auto-skip] skipped:", e); }
+}
+
 // ─── FO status from the hand-over records ───────────────────────────────────
 // The order's status follows where its pieces really are: the furthest stage
 // that has hand-overs (and whose previous stage has pieces back). All pieces
@@ -6907,6 +6974,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (intent === "factory_cut_remove" && !map[orderKey]) await factoryUndoStage(orderKey, stage);
     await factoryReconcileStatus(orderKey, currentUser.name);
     if (intent === "factory_cut_assign" && stage !== "cutting") await factorySplitUncutRemainder(orderKey, currentUser.name);
+    if (intent === "factory_cut_return" && stage === "stitching") await factoryKaajAutoSkip(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
@@ -7008,22 +7076,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
     const orderKey = String(form.get("orderKey") ?? "").trim();
     if (!orderKey) return Response.json({ ok: false, error: "Missing order" }, { status: 400 });
-    const [sti, kaaj] = await Promise.all([loadFactoryCutting("stitching"), loadFactoryCutting("kaaj")]);
-    const byOrder: Record<string, FactoryCutEntry[]> = { ...(kaaj[orderKey] ?? {}) };
-    const at = new Date().toISOString();
-    const title = String(form.get("productTitle") ?? "") || undefined;
-    let added = 0;
-    for (const [sz, list] of Object.entries(sti[orderKey] ?? {})) {
-      const back = (list ?? []).filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
-      const given = (byOrder[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0);
-      const qty = back - given;
-      if (qty <= 0) continue;
-      byOrder[sz] = [...(byOrder[sz] ?? []), { id: `skip_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, staffId: 0, name: "No buttons", qty, at, by: currentUser.name, returnedAt: at, returnedBy: currentUser.name, skip: true, productTitle: title }];
-      added += qty;
-    }
+    const added = await factoryKaajPassThrough(orderKey, currentUser.name, String(form.get("productTitle") ?? "") || undefined);
     if (!added) return Response.json({ ok: false, error: "Nothing waiting for Kaaj Button on this order." }, { status: 400 });
-    kaaj[orderKey] = byOrder;
-    await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS.kaaj }, create: { key: FACTORY_STAGE_KEYS.kaaj, value: kaaj }, update: { value: kaaj } });
     await factoryReconcileStatus(orderKey, currentUser.name);
     return jsonResponse({ ok: true, passed: added });
   }
@@ -7042,6 +7096,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     map[orderKey] = Object.fromEntries(Object.entries(bySize).map(([sz, list]) => [sz, list.map((e) => (e.returnedAt ? e : { ...e, returnedAt: at, returnedBy: currentUser.name }))]));
     await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[stage] }, create: { key: FACTORY_STAGE_KEYS[stage], value: map }, update: { value: map } });
     await factoryReconcileStatus(orderKey, currentUser.name);
+    if (stage === "stitching") await factoryKaajAutoSkip(orderKey, currentUser.name);
     return jsonResponse({ ok: true });
   }
 
