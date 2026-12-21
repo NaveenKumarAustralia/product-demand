@@ -1068,6 +1068,16 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
 
   // Collection products whose STATUS is On Order (or further along). Rows
   // already linked to an open restock order show once, through that order.
+  // Products that already have a (closed) restock order — made the restock way.
+  const closedProductIds = new Set<string>();
+  for (const o of await prisma.supplierOrder.findMany({ where: { status: { not: "open" } }, select: { productId: true, supplier: true }, distinct: ["productId"] }).catch(() => [] as Array<{ productId: string; supplier: string }>)) {
+    if ((o.supplier ?? "").trim().toLowerCase() === "jj") continue;
+    const pid = String(o.productId ?? "").trim();
+    if (!pid) continue;
+    closedProductIds.add(pid);
+    const n = pid.replace(/[^0-9]/g, "");
+    if (n) closedProductIds.add(n);
+  }
   const linkedProductIds = new Set<string>();
   const openOrderIds = new Set<string>();
   const openOrderTitles = new Set<string>();
@@ -1139,6 +1149,11 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       const linkedOrderId = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
       if (linkedOrderId && openOrderIds.has(linkedOrderId)) { relink(); return; }
       if (rowTitle && (openOrderTitles.has(rowTitle) || openOrderTitles.has(foLooseTitle(rowTitle)))) { relink(); return; }
+      // Koku 22 Dec 2026: the product was already made through Existing Products
+      // Restock (its orders are closed — shipped / in shipment), e.g. Billie &
+      // Scarlett Dress Folklore. Collections shows that order's status, so the
+      // row's own old "On Order" must not put it back in FO Cutting.
+      if (pid && (closedProductIds.has(pid) || (pidNumeric && closedProductIds.has(pidNumeric)))) return;
       const bySize: Record<string, number> = {};
       for (const [col, label] of FACTORY_COLLECTION_SIZE_COLS) {
         const qty = parseFloat(String(row[col] ?? "").replace(/[, ]/g, ""));
