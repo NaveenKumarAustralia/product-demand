@@ -2028,6 +2028,34 @@ const adelaideNow = () => {
   return { date: `${get("year")}-${get("month")}-${get("day")}`, hour: Number(get("hour")) };
 };
 const adelaideDateOf = (iso: string) => new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Adelaide", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(iso));
+// Koku 21 Dec 2026: restock orders keep their own copy of the product name, so
+// a product renamed in Shopify / Collections (e.g. "Shacket Corduroy Jacket" →
+// "Shacket Corduroy Jacket Chai") must be brought across. Runs with the
+// 15-minute background tick; only open, non-JJ orders; only the title changes.
+async function syncRestockTitlesFromShopify(): Promise<number> {
+  const session = await prisma.session.findFirst({ where: { accessToken: { not: "" } }, orderBy: { isOnline: "asc" } }).catch(() => null);
+  if (!session?.shop || !session.accessToken) return 0;
+  const orders = await prisma.supplierOrder.findMany({
+    where: { status: "open", productId: { not: "" }, NOT: { supplier: "JJ" } },
+    select: { id: true, productId: true, productTitle: true },
+  });
+  const gidOf = (id: string) => (id.startsWith("gid://") ? id : `gid://shopify/Product/${id.replace(/\D/g, "")}`);
+  const ids = Array.from(new Set(orders.map((o) => gidOf(String(o.productId))).filter((g) => /Product\/\d+$/.test(g))));
+  const titles = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const r = await shopifyGraphql<any>(session.shop, session.accessToken, `query KeTitles($ids: [ID!]!) { nodes(ids: $ids) { ... on Product { id title } } }`, { ids: ids.slice(i, i + 100) });
+    for (const n of (r?.data?.nodes ?? []) as Array<{ id?: string; title?: string } | null>) if (n?.id && n.title?.trim()) titles.set(n.id, n.title.trim());
+  }
+  let changed = 0;
+  for (const o of orders) {
+    const t = titles.get(gidOf(String(o.productId)));
+    if (!t || t === o.productTitle) continue;
+    await prisma.supplierOrder.update({ where: { id: o.id }, data: { productTitle: t } }).catch(() => {});
+    changed++;
+  }
+  if (changed) console.log(`[restock title sync] ${changed} order title(s) updated from Shopify`);
+  return changed;
+}
 function ensureFactoryPlanScheduler() {
   const g = globalThis as unknown as { __factoryPlanTimer?: boolean };
   if (g.__factoryPlanTimer) return;
@@ -2035,6 +2063,7 @@ function ensureFactoryPlanScheduler() {
   g.__factoryPlanTimer = true;
   const tick = async () => {
     try {
+      await syncRestockTitlesFromShopify().catch((e) => console.warn("[restock title sync] failed", e));
       const now = adelaideNow();
       if (now.hour < 7) return;
       const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_PLAN_KEY }, select: { value: true } }).catch(() => null);
