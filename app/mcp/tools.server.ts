@@ -296,6 +296,50 @@ const readTools: ToolDef[] = [
     },
   },
   {
+    name: "get_fo_records",
+    title: "Factory Operations records for restock orders (raw)",
+    description: "Read-only. For open Existing Products Restock orders (non-JJ) whose status is past On Order / On Production and not In Shipment, shows each order's status and its raw FO records per stage: pieces given and pieces done (returned), and who. Use it to find orders whose status says one stage but whose FO records are missing or stuck. Optional order_ids limits it to those orders.",
+    inputSchema: { type: "object", properties: {
+      order_ids: { type: "array", items: { type: "integer" } },
+      only_with_records: { type: "boolean" },
+    }, additionalProperties: false },
+    scope: "portal:read",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    handler: async (args) => {
+      const STAGES = ["cutting", "stitching", "kaaj", "kaajsew", "btnmark", "button", "finishing", "checking", "ironing", "folding", "labelling", "packing"];
+      const ids = Array.isArray(args.order_ids) ? (args.order_ids as unknown[]).map(Number).filter((n) => Number.isFinite(n) && n > 0) : null;
+      const maps: Record<string, Record<string, Record<string, Array<Record<string, unknown>>>>> = {};
+      for (const st of STAGES) {
+        const row = await prisma.portalSetting.findUnique({ where: { key: `factory-${st}-v1` }, select: { value: true } });
+        const v = row?.value;
+        maps[st] = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, Record<string, Array<Record<string, unknown>>>>;
+      }
+      const orders = await prisma.supplierOrder.findMany({
+        where: ids ? { id: { in: ids } } : { status: "open", supplierStatus: { notIn: ["on_order", "on_production", "in_shipment", "cancelled", ""] } },
+        select: { id: true, productTitle: true, supplier: true, supplierStatus: true, status: true },
+        orderBy: { id: "asc" },
+      });
+      const out = [];
+      for (const o of orders) {
+        if ((o.supplier ?? "").trim().toLowerCase() === "jj") continue;
+        const key = `r:${o.id}`;
+        const stages: Record<string, { given: number; done: number; open: number; names: string[] }> = {};
+        for (const st of STAGES) {
+          const bySize = maps[st][key];
+          if (!bySize) continue;
+          const all = Object.values(bySize).flat();
+          if (!all.length) continue;
+          const given = all.reduce((a, e) => a + (Number(e.qty) || 0), 0);
+          const done = all.filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+          stages[st] = { given, done, open: given - done, names: [...new Set(all.map((e) => String(e.name ?? "")))].slice(0, 6) };
+        }
+        if (args.only_with_records === true && !Object.keys(stages).length) continue;
+        out.push({ order_id: o.id, product: o.productTitle, status: o.supplierStatus, open: o.status === "open", fo_stages: stages });
+      }
+      return { structured: { count: out.length, orders: out } };
+    },
+  },
+  {
     name: "list_staff_users",
     title: "Find active portal staff",
     description: "Find active staff by name and return their portal IDs for messaging. Does not expose login details or passwords.",
