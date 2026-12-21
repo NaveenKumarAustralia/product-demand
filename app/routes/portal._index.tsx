@@ -7366,6 +7366,57 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
+  if (intent === "factory_import_old_ready") {
+    // Koku 22 Dec 2026: orders that went Ready the old way (diary) have no FO
+    // records, so they're in no FO tab. This brings them into FO's Ready tab
+    // by recording every stage as done ("Old (diary)" — a pass, not a real
+    // hand-over, so it never counts in speed / staff lists). The order's
+    // status is NOT changed. mode=preview lists them; mode=confirm writes.
+    if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Super Admin only." }, { status: 403 });
+    const mode = String(form.get("mode") ?? "preview");
+    const raw = Object.fromEntries(await Promise.all(FACTORY_STAGES.map(async (st) => {
+      const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS[st] }, select: { value: true } }).catch(() => null);
+      const v = row?.value;
+      return [st, (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as FactoryCutMap] as const;
+    }))) as Record<FactoryStage, FactoryCutMap>;
+    const cand = await prisma.supplierOrder.findMany({
+      where: { status: "open", supplierStatus: "ready" },
+      select: { id: true, productTitle: true, supplier: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
+      orderBy: { id: "asc" },
+    });
+    const list = cand
+      .filter((o) => (o.supplier ?? "").trim().toLowerCase() !== "jj")
+      .filter((o) => !FACTORY_STAGES.some((st) => Object.values(raw[st][`r:${o.id}`] ?? {}).some((l) => (l ?? []).length)))
+      .map((o) => {
+        const bySize: Record<string, number> = {};
+        for (const l of o.lines) { const sz = factoryNormalizeSize(l.variantTitle ?? ""); const q = Number(l.qtyOrdered) || 0; if (sz && q > 0) bySize[sz] = (bySize[sz] ?? 0) + q; }
+        return { id: o.id, title: o.productTitle ?? `Order #${o.id}`, bySize, pcs: Object.values(bySize).reduce((a, n) => a + n, 0) };
+      })
+      .filter((o) => o.pcs > 0);
+    if (mode !== "confirm") return jsonResponse({ ok: true, orders: list.map((o) => ({ id: o.id, title: o.title, pcs: o.pcs })) });
+    let want: Set<number> | null = null;
+    try { const ids = JSON.parse(String(form.get("ids") ?? "null")); if (Array.isArray(ids)) want = new Set(ids.map(Number)); } catch { /* all */ }
+    const at = new Date().toISOString();
+    // Pass-through stages (Kaaj, Button Marking, Button, Folding) fill themselves
+    // on load from the stage before, so they get no record of their own.
+    const writeStages = FACTORY_STAGES.filter((st) => !(PASS_THROUGH_STAGES as readonly string[]).includes(st));
+    let n = 0;
+    for (const o of list) {
+      if (want && !want.has(o.id)) continue;
+      const key = `r:${o.id}`;
+      for (const st of writeStages) {
+        const byOrder: Record<string, FactoryCutEntry[]> = {};
+        for (const [sz, q] of Object.entries(o.bySize)) byOrder[sz] = [{ id: `old_diary_${st}_${sz}`, staffId: 0, name: "Old (diary)", qty: Number(q), at, by: currentUser.name, returnedAt: at, returnedBy: currentUser.name, skip: true }];
+        raw[st][key] = byOrder;
+      }
+      n++;
+    }
+    if (!n) return Response.json({ ok: false, error: "Nothing to bring in." }, { status: 400 });
+    for (const st of writeStages) await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: raw[st] }, update: { value: raw[st] } });
+    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Factory Operations", entityName: "Old Ready orders", field: "Brought into FO Ready tab (status unchanged)", toValue: `${n} orders` } }).catch(() => {});
+    return jsonResponse({ ok: true, imported: n });
+  }
+
   if (intent === "factory_put_in_shipment") {
     // Koku 21 Dec 2026: FO Ready → pick the shipment (packing list) → the
     // restock order becomes In Shipment and is linked to that shipment, same
@@ -48109,6 +48160,7 @@ function FactoryOperationsPanel({
           <FactoryHelp>
             <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Pick the <strong>shipment</strong> on each row and press <strong>🚚 Put in shipment</strong>: the order becomes <strong>In Shipment</strong> on Existing Products Restock, linked to that shipment, and moves to the <strong>In Shipment</strong> tab.</p>
           </FactoryHelp>
+          {isSuperAdmin ? <FactoryImportOldReady /> : null}
           <FactoryOrderTable
             notes={notesProp}
             orders={searchOrders(byStageFilter("ready", readyPacked), data.stages.packing)}
@@ -48185,6 +48237,54 @@ function FactoryOperationsPanel({
   );
 }
 
+
+// Koku 22 Dec 2026: bring orders that went Ready the old way (diary, no FO
+// records) into FO's Ready tab. Preview first, then Confirm. Status unchanged.
+function FactoryImportOldReady() {
+  const f = useFetcher<{ ok: boolean; error?: string; orders?: Array<{ id: number; title: string; pcs: number }>; imported?: number }>();
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState<Array<{ id: number; title: string; pcs: number }> | null>(null);
+  const [msg, setMsg] = useState("");
+  const busy = f.state !== "idle";
+  useEffect(() => {
+    if (f.state !== "idle" || !f.data) return;
+    if (!f.data.ok) { setMsg(`⚠️ ${f.data.error ?? "Something went wrong"}`); return; }
+    if (f.data.orders) { setList(f.data.orders); setOpen(true); }
+    if (typeof f.data.imported === "number") { setOpen(false); setList(null); setMsg(`✓ ${f.data.imported} old Ready orders are now in this tab.`); }
+  }, [f.state, f.data]);
+  const pcs = (list ?? []).reduce((a, o) => a + o.pcs, 0);
+  return (
+    <div style={{ margin: "0 0 12px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+      <button type="button" disabled={busy} onClick={() => { setMsg(""); f.submit({ intent: "factory_import_old_ready", mode: "preview" }, { method: "post" }); }}
+        style={{ border: "1px solid #a78bfa", background: "#f5f3ff", color: "#6d28d9", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: busy ? "wait" : "pointer" }}>
+        {busy && !open ? "⏳ Checking…" : "📥 Bring old Ready orders into FO"}
+      </button>
+      <span style={{ fontSize: 12, color: "#6b7280" }}>Only you see this. Orders marked Ready the old way (diary) that aren&rsquo;t in FO yet.</span>
+      {msg ? <span style={{ fontSize: 13, fontWeight: 700, color: msg.startsWith("✓") ? "#15803d" : "#b91c1c" }}>{msg}</span> : null}
+      {open && list ? (
+        <>
+          <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 60 }} onClick={() => !busy && setOpen(false)} />
+          <div style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%,-50%)", zIndex: 61, width: 620, maxWidth: "94vw", maxHeight: "80vh", display: "flex", flexDirection: "column", background: "#fff", borderRadius: 14, boxShadow: "0 20px 50px rgba(0,0,0,0.25)", padding: 18 }}>
+            <div style={{ fontSize: 18, fontWeight: 800 }}>Preview — bring {list.length} old Ready orders into FO</div>
+            <div style={{ fontSize: 13, color: "#6b7280", margin: "6px 0 12px" }}>{pcs.toLocaleString()} pcs. Each order gets every stage recorded as done (&ldquo;Old (diary)&rdquo;) so it shows in the <strong>Ready</strong> tab, ready to put in a shipment. Order status is not changed. Nothing is saved until you press Confirm.</div>
+            <div style={{ overflow: "auto", flex: 1, border: "1px solid #e5e7eb", borderRadius: 8 }}>
+              {list.length ? list.map((o) => (
+                <div key={o.id} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "6px 10px", borderBottom: "1px solid #f1f5f9", fontSize: 13 }}>
+                  <span>{o.title} <span style={{ color: "#9ca3af" }}>#{o.id}</span></span><span style={{ fontWeight: 700 }}>{o.pcs} pcs</span>
+                </div>
+              )) : <div style={{ padding: 14, color: "#6b7280" }}>Nothing to bring in — every Ready order is already in FO.</div>}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 14 }}>
+              <button type="button" disabled={busy} onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "8px 16px", fontWeight: 700, cursor: "pointer" }}>Cancel</button>
+              {list.length ? <button type="button" disabled={busy} onClick={() => f.submit({ intent: "factory_import_old_ready", mode: "confirm", ids: JSON.stringify(list.map((o) => o.id)) }, { method: "post" })}
+                style={{ border: "none", background: "#6d28d9", color: "#fff", borderRadius: 8, padding: "8px 18px", fontWeight: 800, cursor: busy ? "wait" : "pointer" }}>{busy ? "Saving…" : `Confirm — bring ${list.length} in`}</button> : null}
+            </div>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
 function UsaStockPanel({ orders, shopDomain, search = "" }: { orders: Order[]; shopDomain: string | null; search?: string }) {
   const [cols, setCols] = useState<number>(() => {
     if (typeof window === "undefined") return 6;
