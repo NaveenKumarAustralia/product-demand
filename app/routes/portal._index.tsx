@@ -3384,7 +3384,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const myOpenTasks = currentUser
     ? allTasksForMe
         .filter((t) => !t.done && taskAssignees(t).some((a) => a.id === currentUser.id))
-        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task" }))
+        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", baseText: t.text, forIds: taskAssignees(t).map((a) => a.id) }))
     : [];
   // Notes / To-do → "Given to others": what I gave other people (open, plus
   // what they finished/saw in the last 14 days), so I can see where it stands.
@@ -3393,7 +3393,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         .filter((t) => (t.createdBy ?? "").trim().toLowerCase() === (currentUser.name ?? "").trim().toLowerCase())
         .filter((t) => { const who = taskAssignees(t); return who.length > 0 && !who.some((a) => a.id === currentUser.id); })
         .filter((t) => !t.done || (t.doneAt && Date.now() - new Date(t.doneAt).getTime() < 14 * 86400000))
-        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", done: t.done, doneAt: t.doneAt, for: taskAssignees(t).map((a) => a.name).filter(Boolean) }))
+        .map((t) => ({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", done: t.done, doneAt: t.doneAt, for: taskAssignees(t).map((a) => a.name).filter(Boolean), baseText: t.text, forIds: taskAssignees(t).map((a) => a.id) }))
         .sort((a, b) => Number(a.done) - Number(b.done) || (a.due ?? "9999").localeCompare(b.due ?? "9999"))
         .slice(0, 200)
     : [];
@@ -3441,7 +3441,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         // ones are left to show here.
         const mine = (t.createdBy ?? "").trim().toLowerCase() === (currentUser.name ?? "").trim().toLowerCase();
         if (!mine || who.length > 0) continue;
-        everyoneOpenTasks.push({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", for: who.map((a) => a.name).filter(Boolean) });
+        everyoneOpenTasks.push({ id: t.id, text: t.title && t.title !== t.text ? `${t.title}: ${t.text}` : t.text, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName, due: t.due, createdBy: t.createdBy, createdAt: t.createdAt, kind: t.kind ?? "task", for: who.map((a) => a.name).filter(Boolean), baseText: t.text, forIds: who.map((a) => a.id) });
       }
       everyoneOpenTasks.splice(300);
       const nameById = new Map(users.map((u) => [u.id, u.name] as const));
@@ -6298,9 +6298,11 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // note) plus anyone @tagged — nobody else.
     let replyToName = String(form.get("replyToName") ?? "").trim();
     if (!replyToName) replyToName = (await readAllCollectionTasks()).find((t) => t.id === taskId)?.createdBy ?? "";
-    const replyTo = replyToName ? users.find((u) => u.name.trim().toLowerCase() === replyToName.toLowerCase()) : undefined;
+    // Several people can be pinged at once ("Jani|Koku"), e.g. a reply on a to-do given to two people.
+    const replyTos = replyToName.split("|").map((n) => n.trim().toLowerCase()).filter(Boolean)
+      .map((n) => users.find((u) => u.name.trim().toLowerCase() === n)).filter((u): u is NonNullable<typeof u> => Boolean(u));
     const taggedOnly = taggedUsersFromText(body, users);
-    const tagged = [...taggedOnly, ...(replyTo && !taggedOnly.some((u) => u.id === replyTo.id) ? [replyTo] : [])].filter((u) => u.id !== currentUser.id);
+    const tagged = [...taggedOnly, ...replyTos.filter((r, k) => !taggedOnly.some((u) => u.id === r.id) && replyTos.findIndex((x) => x.id === r.id) === k)].filter((u) => u.id !== currentUser.id);
     const rows: Array<{ userId: string; userName: string; readAt: Date | null }> = [
       { userId: currentUser.id, userName: currentUser.name, readAt: createdAt },
       ...tagged.map((u) => ({ userId: u.id, userName: u.name, readAt: null as Date | null })),
@@ -21220,6 +21222,9 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
   const ref = useRef<HTMLInputElement>(null);
   const [caret, setCaret] = useState(0);
   const [pick, setPick] = useState(0);
+  // The name list shows only while typing in the box; click away or Esc closes it.
+  const [focused, setFocused] = useState(Boolean(autoFocus));
+  const [hidden, setHidden] = useState(false);
   const before = value.slice(0, caret);
   const m = before.match(/(^|\s)@([\w.-]*)$/);
   const query = m ? m[2].toLowerCase() : null;
@@ -21228,7 +21233,7 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
   for (const u of active) { const f = u.name.split(/\s+/)[0].toLowerCase(); firstCounts.set(f, (firstCounts.get(f) ?? 0) + 1); }
   const tagFor = (u: { name: string }) => { const f = u.name.split(/\s+/)[0]; return (firstCounts.get(f.toLowerCase()) ?? 0) > 1 ? u.name.replace(/\s+/g, "") : f; };
   // The usual people come first; with just "@" typed, only they are listed.
-  const matches = query === null ? [] : active
+  const matches = query === null || !focused || hidden ? [] : active
     .filter((u) => query === "" ? isCorePerson(u) : (u.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(query)) || u.name.toLowerCase().replace(/\s+/g, "").startsWith(query)))
     .sort((a, b) => Number(isCorePerson(b)) - Number(isCorePerson(a)))
     .slice(0, 8);
@@ -21241,8 +21246,8 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
   };
   return (
     <div style={{ position: "relative", flex: (style as { flex?: number })?.flex }}>
-      <input ref={ref} autoFocus={autoFocus} value={value} placeholder={placeholder} onBlur={() => setTimeout(() => onBlur?.(), 120)}
-        onChange={(e) => { onChange(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length); setPick(0); }}
+      <input ref={ref} autoFocus={autoFocus} value={value} placeholder={placeholder} onFocus={() => setFocused(true)} onBlur={() => { setFocused(false); setTimeout(() => onBlur?.(), 120); }}
+        onChange={(e) => { onChange(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length); setPick(0); setHidden(false); }}
         onKeyUp={(e) => setCaret((e.target as HTMLInputElement).selectionStart ?? 0)}
         onClick={(e) => setCaret((e.target as HTMLInputElement).selectionStart ?? 0)}
         onKeyDown={(e) => {
@@ -21250,6 +21255,7 @@ function MentionInput({ value, onChange, onEnter, onEscape, users, placeholder, 
             if (e.key === "ArrowDown") { e.preventDefault(); setPick((p) => (p + 1) % matches.length); return; }
             if (e.key === "ArrowUp") { e.preventDefault(); setPick((p) => (p - 1 + matches.length) % matches.length); return; }
             if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); insert(matches[Math.min(pick, matches.length - 1)]); return; }
+            if (e.key === "Escape") { e.preventDefault(); setHidden(true); return; }
           }
           if (e.key === "Enter") onEnter?.();
           if (e.key === "Escape") onEscape?.();
@@ -22594,8 +22600,8 @@ function DuePicker({ value, onChange }: { value: string; onChange: (v: string) =
     </span>
   );
 }
-type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
-type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string };
+type MyOpenTaskLike = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string; baseText?: string; forIds?: string[] };
+type MyOpenTask = { id: string; text: string; scopeType: string; scopeId: string; scopeName: string | null; due: string | null; createdBy: string | null; createdAt: string; kind?: string; baseText?: string; forIds?: string[]; for?: string[] };
 function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], everyoneTags = [], messages, tasks, completed = [], currentUserName, users = [], context = {} }: { page?: string; scope?: { type: "group" | "collection"; id: string; name: string } | null; given?: Array<MyOpenTask & { for: string[]; done: boolean; doneAt: string | null }>; everyoneTasks?: Array<MyOpenTask & { for: string[] }>; everyoneTags?: Array<PortalMessageItem & { forName?: string }>; messages: PortalMessageItem[]; tasks: MyOpenTask[]; completed?: Array<{ key: string; kind: "task" | "tag"; at: string; task?: MyOpenTask; msg?: PortalMessageItem }>; currentUserName: string | null; users?: PortalUser[]; context?: Record<number, { by: string | null; text: string }> }) {
   const [open, setOpen] = useState(false);
   const [cleared, setCleared] = useState<Set<string>>(new Set());
@@ -22626,10 +22632,24 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   // collection page the button can narrow it to that collection.
   const [eventScope, setEventScope] = useState<{ type: "group" | "collection"; id: string; name: string } | null>(null);
   const [scopeOn, setScopeOn] = useState(false);
-  const [newFor, setNewFor] = useState<string>("");
+  // Who a new task/note is for: several people can be picked (Kat 21 Dec 2026).
+  const [newForIds, setNewForIds] = useState<string[]>([]);
   // "Others": type @name to filter staff, tap one to pick (Koku 14 Dec 2026).
   const [forOthers, setForOthers] = useState(false);
   const [pickQ, setPickQ] = useState("");
+  // The name list shows only while the @ box is in use; click away or Esc closes it.
+  const [pickOpen, setPickOpen] = useState(false);
+  // Edit / delete any task (Kat 21 Dec 2026): changes show straight away.
+  const [editFor, setEditFor] = useState<string | null>(null);
+  const [editText, setEditText] = useState("");
+  const [editDue, setEditDue] = useState("");
+  const [editIds, setEditIds] = useState<string[]>([]);
+  const [editEveryone, setEditEveryone] = useState(false);
+  const [changed, setChanged] = useState<Record<string, { text?: string; baseText?: string; due?: string | null; forIds?: string[]; for?: string[]; done?: boolean; doneAt?: string | null }>>({});
+  const [gone, setGone] = useState<Set<string>>(() => new Set());
+  // Undo bar: the last tick / delete can be taken back for a few seconds.
+  const [undo, setUndo] = useState<{ label: string; run: () => void } | null>(null);
+  const undoTimer = useRef<number | null>(null);
   const [resolvedIds, setResolvedIds] = useState<Set<number>>(() => new Set());
   // Just-resolved notes show a green "✓ Resolved" for a moment, then hide.
   const [justResolved, setJustResolved] = useState<Set<number>>(() => new Set());
@@ -22644,6 +22664,11 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
     }
     return out;
   })();
+  // A task with any edits made here laid over it.
+  const withEdits = <T extends MyOpenTask>(t: T): T => {
+    const c = changed[t.id];
+    return c ? { ...t, ...c } as T : t;
+  };
   // Tags only: messages from someone else. Assignment pings are covered by the tasks list.
   const tagged = (messages as M[]).filter((m) => (m.fromName ?? "").trim().toLowerCase() !== me && !(m.entityType === "collection_task" && m.field === "task"));
   const baseItems = [
@@ -22655,7 +22680,8 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   const items = [
     ...baseItems,
     ...restored.filter((r) => !baseKeys.has(r.key)).map((r) => (r.kind === "task" ? { key: r.key, kind: "task" as const, task: r.task! } : { key: r.key, kind: "tag" as const, msg: r.msg! })),
-  ].filter((i) => !cleared.has(i.key));
+  ].filter((i) => !cleared.has(i.key) && !(i.kind === "task" && gone.has(i.task.id)))
+    .map((i) => (i.kind === "task" ? { ...i, task: withEdits(i.task) } : i));
   // "My notes" button: open on demand from any page.
   useEffect(() => {
     const onOpen = (e: Event) => {
@@ -22677,6 +22703,81 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   }, []);
   if (!open || typeof document === "undefined") return null;
   const post = (data: Record<string, string>) => fetcher.submit(data, { method: "post", action: "/portal" });
+  const showUndo = (label: string, run: () => void) => {
+    if (undoTimer.current) window.clearTimeout(undoTimer.current);
+    setUndo({ label, run });
+    undoTimer.current = window.setTimeout(() => setUndo(null), 12000);
+  };
+  const short = (t: string) => (t.length > 60 ? `${t.slice(0, 60)}…` : t);
+  const nameOf = (id: string) => users.find((u) => u.id === id)?.name ?? "";
+  // Take a tick back: the task is open again / the note is unread again.
+  const untick = (key: string, task?: MyOpenTask, msg?: M) => {
+    if (task) post({ intent: "collection_task_toggle", scopeType: task.scopeType, scopeId: task.scopeId, taskId: task.id, done: "0" });
+    else if (msg) post({ intent: "mark_message_unread", messageId: String(msg.id) });
+    setCleared((c) => { const n = new Set(c); n.delete(key); return n; });
+    setSessionDone((cur) => cur.filter((x) => x.key !== key));
+  };
+  const startEdit = (t: MyOpenTask) => {
+    const e = withEdits(t);
+    setEditFor(t.id); setEditText(e.baseText ?? e.text); setEditDue(e.due ?? ""); setEditIds(e.forIds ?? []); setEditEveryone(false);
+  };
+  const saveEdit = (t: MyOpenTask) => {
+    const text = editText.trim();
+    if (!text) return;
+    const people = editIds.map((id) => ({ id, name: nameOf(id) })).filter((p) => p.name);
+    post({ intent: "collection_task_update", scopeType: t.scopeType, scopeId: t.scopeId, taskId: t.id, text, due: editDue, assigneeIds: people.map((p) => p.id).join(",") });
+    setChanged((c) => ({ ...c, [t.id]: { ...c[t.id], text, baseText: text, due: editDue || null, forIds: people.map((p) => p.id), for: people.map((p) => p.name) } }));
+    setEditFor(null);
+  };
+  const deleteTask = (t: MyOpenTask) => {
+    const e = withEdits(t);
+    post({ intent: "collection_task_delete", scopeType: t.scopeType, scopeId: t.scopeId, taskId: t.id });
+    setGone((g) => new Set(g).add(t.id));
+    setEditFor(null);
+    showUndo(`Deleted “${short(e.text)}”`, () => {
+      // Put it back with the same id, wording, people and date.
+      post({ intent: "collection_task_add", id: t.id, scopeType: t.scopeType, scopeId: t.scopeId, scopeName: t.scopeName ?? "", text: e.baseText ?? e.text, kind: t.kind === "note" ? "note" : "task", assigneeIds: (e.forIds ?? []).join(","), ...(e.due ? { due: e.due } : {}) });
+      setGone((g) => { const n = new Set(g); n.delete(t.id); return n; });
+    });
+  };
+  // Tick / untick a task given to someone else.
+  const setGivenDone = (t: MyOpenTask, done: boolean, withUndo = true) => {
+    post({ intent: "collection_task_toggle", scopeType: t.scopeType, scopeId: t.scopeId, taskId: t.id, done: done ? "1" : "0" });
+    setChanged((c) => ({ ...c, [t.id]: { ...c[t.id], done, doneAt: done ? new Date().toISOString() : null } }));
+    if (withUndo) showUndo(`${done ? "Ticked off" : "Opened again"}: “${short(withEdits(t).text)}”`, () => setGivenDone(t, !done, false));
+  };
+  // Edit panel under a task line: wording, date, people (several), delete.
+  const editPanel = (t: MyOpenTask) => {
+    const list = users.filter((u) => u.active !== false && (isCorePerson(u) || editIds.includes(u.id) || editEveryone))
+      .sort((a, b) => Number(isCorePerson(b)) - Number(isCorePerson(a)) || a.name.localeCompare(b.name));
+    return (
+      <div style={{ marginTop: 8, marginLeft: 28, padding: "12px 14px", background: "#fff", border: "1px solid #e7d8a8", borderRadius: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <input autoFocus value={editText} onChange={(e) => setEditText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") saveEdit(t); if (e.key === "Escape") setEditFor(null); }}
+            style={{ flex: "1 1 300px", border: "1px solid #eee7d6", borderRadius: 8, padding: "8px 10px", fontSize: 15, outline: "none", fontFamily: "inherit" }} />
+          {t.kind !== "note" && <DuePicker value={editDue} onChange={setEditDue} />}
+        </div>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 13, fontWeight: 800, color: "#92400e" }}>For</span>
+          {list.map((u) => {
+            const on = editIds.includes(u.id);
+            return <button key={u.id} type="button" onClick={() => setEditIds(on ? editIds.filter((x) => x !== u.id) : [...editIds, u.id])}
+              style={{ border: "none", borderRadius: 999, padding: "4px 11px", fontSize: 13.5, fontWeight: 600, cursor: "pointer", background: on ? "#0369a1" : "#f0f9ff", color: on ? "#fff" : "#075985" }}>{on ? "✓ " : ""}{u.name}</button>;
+          })}
+          {!editEveryone && users.some((u) => u.active !== false && !isCorePerson(u) && !editIds.includes(u.id)) && (
+            <button type="button" onClick={() => setEditEveryone(true)} style={{ border: "none", borderRadius: 999, padding: "4px 11px", fontSize: 13.5, cursor: "pointer", background: "#f5f5f4", color: "#57534e" }}>+ Anyone else</button>
+          )}
+        </div>
+        <div style={{ display: "flex", gap: 8, justifyContent: "space-between", alignItems: "center" }}>
+          <button type="button" onClick={() => deleteTask(t)} style={{ border: "1px solid #fecaca", background: "#fff", color: "#b91c1c", borderRadius: 999, padding: "6px 14px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>🗑 Delete</button>
+          <span style={{ display: "flex", gap: 8 }}>
+            <button type="button" onClick={() => setEditFor(null)} style={{ border: "none", background: "#f5f5f4", color: "#57534e", borderRadius: 999, padding: "6px 14px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>Cancel</button>
+            <button type="button" onClick={() => saveEdit(t)} disabled={!editText.trim()} style={{ border: "none", background: editText.trim() ? "#e0a82e" : "#f5e7c4", color: "#fff", borderRadius: 999, padding: "6px 16px", fontSize: 14, fontWeight: 800, cursor: editText.trim() ? "pointer" : "default" }}>Save</button>
+          </span>
+        </div>
+      </div>
+    );
+  };
   const tick = (i: (typeof items)[number]) => {
     setCleared((c) => new Set(c).add(i.key));
     setRestored((r) => r.filter((x) => x.key !== i.key));
@@ -22684,6 +22785,8 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
     setSessionDone((cur) => [{ key: i.key, kind: i.kind, at: new Date().toISOString(), ...(i.kind === "task" ? { task: i.task } : { msg: i.msg }) }, ...cur.filter((d) => d.key !== i.key)]);
     if (i.kind === "task") post({ intent: "collection_task_toggle", scopeType: i.task.scopeType, scopeId: i.task.scopeId, taskId: i.task.id, done: "1" });
     else post({ intent: "mark_message_read", messageId: String(i.msg.id) });
+    const text = i.kind === "task" ? withEdits(i.task).text : String(i.msg.body ?? "");
+    showUndo(`Ticked off “${short(text)}”`, () => untick(i.key, i.kind === "task" ? i.task : undefined, i.kind === "tag" ? i.msg : undefined));
   };
   const bringBack = (d: DoneEntry) => {
     if (d.kind === "task" && d.task) post({ intent: "collection_task_toggle", scopeType: d.task.scopeType, scopeId: d.task.scopeId, taskId: d.task.id, done: "0" });
@@ -22712,7 +22815,12 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
     const t = replyTarget(i); const body = replyText.trim();
     if (!t || !body) return;
     // Only the person being replied to (plus anyone @tagged) is pinged.
-    const replyToName = (i.kind === "task" ? i.task.createdBy : i.msg.fromName) ?? "";
+    let replyToName = (i.kind === "task" ? i.task.createdBy : i.msg.fromName) ?? "";
+    // Replying on a task I gave someone: ping the people it's for.
+    if (i.kind === "task" && replyToName.trim().toLowerCase() === me) {
+      const ids = withEdits(i.task).forIds ?? [];
+      replyToName = ids.map(nameOf).filter((n) => n && n.trim().toLowerCase() !== me).join("|");
+    }
     post({ ...t, body, replyToName });
     setSent((c) => new Set(c).add(i.key)); setReplyText(""); setReplyFor(null);
   };
@@ -22766,9 +22874,11 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
             <span title="Where this note is" style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(i)}</span>
             {date && <span style={{ ...chip, cursor: "default", background: "#fdf0db", color: "#b45309" }}>📅 {fmt(date)}</span>}
             {canReply && <button type="button" onClick={() => { setReplyFor(replyFor === i.key ? null : i.key); setReplyText(""); }} style={{ ...chip, background: "#f5f5f4", color: "#44403c" }}>💬 Reply {replyFor === i.key ? "▴" : "▾"}</button>}
+            {i.kind === "task" && <button type="button" onClick={() => (editFor === i.task.id ? setEditFor(null) : startEdit(i.task))} title="Edit, change who it's for, or delete" style={{ ...chip, background: editFor === i.task.id ? "#e0a82e" : "#fffbeb", color: editFor === i.task.id ? "#fff" : "#92400e" }}>✏️ Edit</button>}
             {hrefFor(i) ? <a href={hrefFor(i)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a> : null}
           </div>
         </div>
+        {i.kind === "task" && editFor === i.task.id && editPanel(i.task)}
         {replyFor === i.key && (
           <div style={{ marginTop: 6, marginLeft: 28 }}>
             <MentionInput autoFocus value={replyText} onChange={setReplyText} onEnter={() => sendReply(i)} onEscape={() => setReplyFor(null)} users={users}
@@ -22778,6 +22888,19 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
       </div>
     );
   };
+  // Reply box under a Given / Everyone line (same as on "Me" lines).
+  const replyBox = (it: (typeof items)[number]) => replyFor === it.key ? (
+    <div style={{ marginTop: 6, marginLeft: 28 }}>
+      <MentionInput autoFocus value={replyText} onChange={setReplyText} onEnter={() => sendReply(it)} onEscape={() => setReplyFor(null)} users={users}
+        placeholder="Write to them…  type @ to bring someone else in · Enter to send" style={{ border: "1px solid #eee7d6", borderRadius: 8, padding: "7px 10px", fontSize: 14, background: "#fff", outline: "none", fontFamily: "inherit" }} />
+    </div>
+  ) : null;
+  const lineTools = (it: { key: string; kind: "task"; task: MyOpenTask }) => (
+    <>
+      <button type="button" onClick={() => { setReplyFor(replyFor === it.key ? null : it.key); setReplyText(""); }} style={{ ...chip, background: "#f5f5f4", color: "#44403c" }}>💬 Reply {replyFor === it.key ? "▴" : "▾"}</button>
+      <button type="button" onClick={() => (editFor === it.task.id ? setEditFor(null) : startEdit(it.task))} title="Edit, change who it's for, or delete" style={{ ...chip, background: editFor === it.task.id ? "#e0a82e" : "#fffbeb", color: editFor === it.task.id ? "#fff" : "#92400e" }}>✏️ Edit</button>
+    </>
+  );
   // ── Mine: tasks by date (Overdue · Today · Tomorrow · Later · No date),
   // then tags, then notes. ──
   const todayIso = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; })();
@@ -22816,9 +22939,9 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
   const addNew = () => {
     const text = newText.trim();
     if (!text) return;
-    const forId = newFor || (users.find((u) => (u.name ?? "").trim().toLowerCase() === me)?.id ?? "");
-    addFetcher.submit({ intent: "collection_task_add", scopeType: sc ? sc.type : "group", scopeId: sc ? sc.id : "__mine", scopeName: sc ? sc.name : "Notes / To-do", text, kind: newKind, assigneeIds: forId, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
-    setNewText(""); setNewDue("");
+    const forIds = newForIds.length ? newForIds.join(",") : (users.find((u) => (u.name ?? "").trim().toLowerCase() === me)?.id ?? "");
+    addFetcher.submit({ intent: "collection_task_add", scopeType: sc ? sc.type : "group", scopeId: sc ? sc.id : "__mine", scopeName: sc ? sc.name : "Notes / To-do", text, kind: newKind, assigneeIds: forIds, ...(newKind === "task" && newDue ? { due: newDue } : {}) }, { method: "post", action: "/portal" });
+    setNewText(""); setNewDue(""); setPickOpen(false);
   };
   const tabBtn = (id: "mine" | "others" | "all", label: string) => (
     <button type="button" onClick={() => setTab(id)} style={{ border: "none", background: "transparent", padding: "8px 14px", fontSize: 15, fontWeight: 800, cursor: "pointer", color: tab === id ? "#1c1917" : "#a8a29e", borderBottom: tab === id ? "3px solid #e0a82e" : "3px solid transparent" }}>{label}</button>
@@ -22877,27 +23000,36 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
         {composerOpen && (
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", background: "#fff", border: "1px solid #e7d8a8", borderRadius: 12, padding: "10px 12px", margin: "0 0 8px" }}>
           <span style={{ fontSize: 13, fontWeight: 800, color: "#92400e" }}>{newKind === "task" ? "New task" : "New note"} for</span>
-          <button type="button" onClick={() => { setNewFor(""); setForOthers(false); setPickQ(""); }} style={{ border: !forOthers ? "none" : "1px solid #e7d8a8", background: !forOthers ? "#e0a82e" : "#fff", color: !forOthers ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Me</button>
+          <button type="button" onClick={() => { setNewForIds([]); setForOthers(false); setPickQ(""); setPickOpen(false); }} style={{ border: !forOthers ? "none" : "1px solid #e7d8a8", background: !forOthers ? "#e0a82e" : "#fff", color: !forOthers ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Me</button>
           <button type="button" onClick={() => { setForOthers(true); }} style={{ border: forOthers ? "none" : "1px solid #e7d8a8", background: forOthers ? "#e0a82e" : "#fff", color: forOthers ? "#fff" : "#92400e", borderRadius: 999, padding: "5px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>Others</button>
-          {forOthers && (newFor
-            ? <button type="button" onClick={() => { setNewFor(""); setPickQ(""); }} title="Pick someone else" style={{ border: "1.5px solid #e0a82e", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "5px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>@{users.find((u) => u.id === newFor)?.name ?? "?"} ✕</button>
-            : (() => {
-                const qn = pickQ.replace(/^@/, "").trim().toLowerCase();
-                const list = users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me && (!qn || (u.name ?? "").toLowerCase().includes(qn)));
-                return (
-                  <span style={{ position: "relative", display: "inline-block" }}>
-                    <input autoFocus value={pickQ} onChange={(e) => setPickQ(e.target.value)} placeholder="@ type a name"
-                      onKeyDown={(e) => { if (e.key === "Enter" && list.length > 0) { e.preventDefault(); setNewFor(list[0].id); setPickQ(""); } }}
-                      style={{ width: 150, border: "1.5px solid #e0a82e", borderRadius: 8, padding: "6px 8px", fontSize: 14, outline: "none", fontFamily: "inherit" }} />
+          {forOthers && (() => {
+            // Several people (Kat 21 Dec 2026): each pick shows as a chip (✕ removes it).
+            const qn = pickQ.replace(/^@/, "").trim().toLowerCase();
+            const list = users.filter((u) => u.active !== false && (u.name ?? "").trim().toLowerCase() !== me && !newForIds.includes(u.id) && (!qn || (u.name ?? "").toLowerCase().includes(qn)))
+              .sort((a, b) => Number(isCorePerson(b)) - Number(isCorePerson(a)) || a.name.localeCompare(b.name));
+            const add = (id: string) => { setNewForIds((cur) => (cur.includes(id) ? cur : [...cur, id])); setPickQ(""); setPickOpen(false); };
+            return (
+              <>
+                {newForIds.map((id) => (
+                  <button key={id} type="button" onClick={() => setNewForIds((cur) => cur.filter((x) => x !== id))} title="Take them off" style={{ border: "1.5px solid #e0a82e", background: "#fffbeb", color: "#92400e", borderRadius: 999, padding: "5px 12px", fontSize: 14, fontWeight: 800, cursor: "pointer" }}>@{nameOf(id) || "?"} ✕</button>
+                ))}
+                <span style={{ position: "relative", display: "inline-block" }}>
+                  <input autoFocus={!newForIds.length} value={pickQ} onChange={(e) => { setPickQ(e.target.value); setPickOpen(true); }} placeholder={newForIds.length ? "@ add someone else" : "@ type a name"}
+                    onFocus={() => setPickOpen(true)} onBlur={() => setPickOpen(false)}
+                    onKeyDown={(e) => { if (e.key === "Enter" && pickOpen && list.length > 0) { e.preventDefault(); add(list[0].id); } if (e.key === "Escape") { e.preventDefault(); setPickOpen(false); } }}
+                    style={{ width: 160, border: "1.5px solid #e0a82e", borderRadius: 8, padding: "6px 8px", fontSize: 14, outline: "none", fontFamily: "inherit" }} />
+                  {pickOpen && (
                     <div style={{ position: "absolute", top: "100%", left: 0, zIndex: 5, marginTop: 4, background: "#fff", border: "1px solid #e7d8a8", borderRadius: 8, boxShadow: "0 8px 20px rgba(0,0,0,0.12)", maxHeight: 220, overflow: "auto", minWidth: 180 }}>
                       {list.length === 0 && <div style={{ padding: "6px 10px", fontSize: 13, color: "#a8a29e" }}>No one by that name</div>}
                       {list.map((u) => (
-                        <button key={u.id} type="button" onClick={() => { setNewFor(u.id); setPickQ(""); }} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "6px 10px", fontSize: 14, cursor: "pointer" }}>@{u.name}</button>
+                        <button key={u.id} type="button" onMouseDown={(e) => { e.preventDefault(); add(u.id); }} style={{ display: "block", width: "100%", textAlign: "left", border: "none", background: "transparent", padding: "6px 10px", fontSize: 14, cursor: "pointer" }}>@{u.name}</button>
                       ))}
                     </div>
-                  </span>
-                );
-              })())}
+                  )}
+                </span>
+              </>
+            );
+          })()}
           <input autoFocus value={newText} onChange={(e) => setNewText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") addNew(); }}
             placeholder={newKind === "task" ? "New task… e.g. Order Evening Blue fabric" : "New note… e.g. Sample sent to Kat"}
             style={{ flex: "1 1 280px", minWidth: 200, border: "1px solid #eee7d6", borderRadius: 8, padding: "8px 10px", fontSize: 15, outline: "none", fontFamily: "inherit" }} />
@@ -22924,13 +23056,15 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
           <>
             {head("Given to others")}
             {tab !== "all" && given.length === 0 && <div style={{ fontSize: 15, color: "#a8a29e", padding: "10px 0" }}>You haven't given anyone a task or note yet. Use "+ Task" or "+ Note" and pick someone.</div>}
-            {given.filter((g) => taskIn(g) && kindOk(g.kind) && hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
+            {given.filter((g0) => !gone.has(g0.id)).map((g0) => withEdits(g0)).filter((g) => taskIn(g) && kindOk(g.kind) && hit(g.text, g.for.join(" "), g.scopeName)).map((g) => {
               const it = { key: `t:${g.id}`, kind: "task" as const, task: g };
               const href = hrefFor(it);
               const late = !g.done && g.due && g.due < todayIso;
               return (
-                <div key={g.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "7px 0", borderBottom: "1px solid #efe4c8", opacity: g.done ? 0.7 : 1 }}>
-                  <span style={{ width: 18, height: 18, borderRadius: 999, flexShrink: 0, marginTop: 3, display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#fff", background: g.done ? "#16a34a" : "transparent", border: g.done ? "none" : "1.6px solid #d6d3d1" }}>{g.done ? "✓" : ""}</span>
+                <div key={g.id} style={{ padding: "7px 0", borderBottom: "1px solid #efe4c8" }}>
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 10, opacity: g.done ? 0.7 : 1 }}>
+                  <button type="button" onClick={() => setGivenDone(g, !g.done)} aria-label={g.done ? "Open it again" : "Tick off"} title={g.done ? "Open it again" : "Tick off — marks it done"}
+                    style={{ width: 18, height: 18, borderRadius: 999, flexShrink: 0, marginTop: 3, padding: 0, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 12, color: "#fff", background: g.done ? "#16a34a" : "transparent", border: g.done ? "none" : "1.6px solid #c9a227" }}>{g.done ? "✓" : ""}</button>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: 15, color: "#1c1917", whiteSpace: "pre-wrap", wordBreak: "break-word", textDecoration: g.done ? "line-through" : "none" }}>{g.kind === "note" ? "📝 " : ""}{g.text}</div>
                     <div style={{ fontSize: 12, color: late ? "#b91c1c" : "#a8a29e", fontWeight: late ? 700 : 400 }}>
@@ -22938,7 +23072,11 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
                     </div>
                   </div>
                   <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
+                  {lineTools(it)}
                   {href ? <a href={href} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a> : null}
+                </div>
+                {editFor === g.id && editPanel(g)}
+                {replyBox(it)}
                 </div>
               );
             })}
@@ -22947,7 +23085,7 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
         {(tab === "others" || tab === "all") && (<>
         {/* Everyone's open to-dos, by person (Koku 14 Dec 2026: everyone sees everything). */}
         {(() => {
-          const open = everyoneTasks.filter((t) => !cleared.has(`t:${t.id}`) && taskIn(t) && kindOk(t.kind) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
+          const open = everyoneTasks.filter((t0) => !gone.has(t0.id)).map((t0) => withEdits(t0)).filter((t) => !cleared.has(`t:${t.id}`) && taskIn(t) && kindOk(t.kind) && hit(t.text, t.createdBy, t.for.join(" "), t.scopeName));
           if (!open.length) return null;
           const groups = new Map<string, typeof open>();
           for (const t of open) { const k = t.for.length ? t.for.join(", ") : "Not assigned"; groups.set(k, [...(groups.get(k) ?? []), t]); }
@@ -22960,7 +23098,8 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
                   {list.map((t) => {
                     const it = { key: `t:${t.id}`, kind: "task" as const, task: t };
                     return (
-                      <div key={t.id} style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "6px 0", borderBottom: "1px solid #efe4c8" }}>
+                      <div key={t.id} style={{ padding: "6px 0", borderBottom: "1px solid #efe4c8" }}>
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
                         <button type="button" onClick={() => tick(it)} aria-label="Tick off" title="Tick off — marks it done"
                           style={{ width: 18, height: 18, borderRadius: 999, border: "1.6px solid #c9a227", background: "transparent", cursor: "pointer", flexShrink: 0, marginTop: 3, padding: 0 }} />
                         <div style={{ flex: 1, minWidth: 0 }}>
@@ -22968,7 +23107,11 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
                           <div style={{ fontSize: 12, color: "#a8a29e" }}>{[t.createdBy ? `from ${t.createdBy}` : "", t.due ? `due ${fmt(t.due)}` : ""].filter(Boolean).join(" · ")}</div>
                         </div>
                         <span style={{ ...chip, cursor: "default", background: "#f0fdfa", color: "#0f766e", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" }}>📍 {areaOf(it)}</span>
+                        {lineTools(it)}
                         {hrefFor(it) ? <a href={hrefFor(it)} style={{ ...chip, background: "#e0f2fe", color: "#075985" }}>Open →</a> : null}
+                      </div>
+                      {editFor === t.id && editPanel(t)}
+                      {replyBox(it)}
                       </div>
                     );
                   })}
@@ -23033,6 +23176,13 @@ function TaggedPopup({ page = "", scope = null, given = [], everyoneTasks = [], 
         <div style={{ flex: 1, minHeight: 120, backgroundImage: "repeating-linear-gradient(to bottom, transparent 0, transparent 37px, #efe4c8 37px, #efe4c8 38px)" }} />
         {/* Bottom-middle: completed list (Koku 14 Dec 2026). */}
         {/* Bottom (Koku 14 Dec 2026): full to-do list on the left, completed on the right. */}
+        {undo && (
+          <div style={{ position: "sticky", bottom: 56, zIndex: 4, alignSelf: "center", display: "flex", alignItems: "center", gap: 12, background: "#1c1917", color: "#fff", borderRadius: 999, padding: "8px 10px 8px 18px", fontSize: 14, boxShadow: "0 8px 24px rgba(0,0,0,0.25)", maxWidth: "90%" }}>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{undo.label}</span>
+            <button type="button" onClick={() => { undo.run(); setUndo(null); if (undoTimer.current) window.clearTimeout(undoTimer.current); }} style={{ border: "none", background: "#e0a82e", color: "#fff", borderRadius: 999, padding: "6px 14px", fontSize: 14, fontWeight: 800, cursor: "pointer", flexShrink: 0 }}>↶ Undo</button>
+            <button type="button" onClick={() => setUndo(null)} aria-label="Hide" style={{ border: "none", background: "transparent", color: "#a8a29e", fontSize: 14, cursor: "pointer", flexShrink: 0 }}>✕</button>
+          </div>
+        )}
         <div style={{ position: "sticky", bottom: 0, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, paddingTop: 10 }}>
           <span>
             {(page === "collections" || page === "collections-yearly") && <button type="button" onClick={() => { setOpen(false); window.dispatchEvent(new Event("ke-open-todo")); }} style={{ ...chip, background: "#ecfdf5", color: "#166534", border: "1px solid #86efac", boxShadow: "0 4px 12px rgba(0,0,0,0.08)" }}>✅ Open the Collections to-do list (add / edit)</button>}
