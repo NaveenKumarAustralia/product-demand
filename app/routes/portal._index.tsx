@@ -44964,7 +44964,7 @@ const FACTORY_TABS = [
   // Koku 21 Dec 2026: Ready → pick a shipment → In Shipment (view only) →
   // History once the shipment is loaded on Shopify (record kept).
   { id: "inshipment", label: "In Shipment" },
-  { id: "history", label: "History" },
+  { id: "history", label: "📜 History" }, // small button next to Styles / Staff / Reset (Koku 21 Dec)
   // Styles + Staff sit at the far right of the tab bar and open their own pages.
   { id: "styles", label: "📊 Styles" },
   { id: "staff", label: "👥 Staff" },
@@ -47720,7 +47720,7 @@ function FactoryOperationsPanel({
       <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
       {/* Koku 21 Dec 2026: the stages bar sits outside the white table card, with a gap of page background between. */}
       <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 14, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12, boxShadow: "0 1px 3px rgba(0,0,0,0.08)" }}>
-        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff").map((t) => {
+        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff" && t.id !== "history").map((t) => {
           const active = t.id === tab;
           let badge = 0;
           if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
@@ -47739,7 +47739,7 @@ function FactoryOperationsPanel({
           under the stages bar (Koku: below, not above); the stages get their own coloured bar below (may wrap to two
           lines on a small screen — that's fine). */}
       <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "0 0 18px" }}>
-        {FACTORY_TABS.filter((t) => t.id === "styles" || t.id === "staff").map((t) => {
+        {FACTORY_TABS.filter((t) => t.id === "styles" || t.id === "staff" || t.id === "history").map((t) => {
           const active = t.id === tab;
           return (
             <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
