@@ -21,6 +21,7 @@ import { collectionCalendarPageData, saveCollectionRelease, deleteCollectionRele
 import { ProductionCutsPanel } from "../portal-production-cuts";
 import { pullShopifyProductFields } from "../collections-sync.server";
 import AiChat from "../ai/AiChat";
+import { DailyReportsPage } from "../portal-daily-reports";
 import { loadPreorderDashboardData } from "../preorder/preorder-dashboard.server";
 import { getPreorderSellingPlanRegistryEntries } from "../preorder/preorder-selling-plan-registry.server";
 import { marketFromDestination, calculatePreorderCapacity } from "../preorder/preorder-rules.server";
@@ -4289,6 +4290,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (form.has("canLoadInventory")) updated.canLoadInventory = form.get("canLoadInventory") === "on";
     if (form.has("canSeeProductStatus")) updated.canSeeProductStatus = form.get("canSeeProductStatus") === "on";
+    if (form.has("canSendDailyReport")) updated.canSendDailyReport = form.get("canSendDailyReport") === "on";
+    if (form.has("canSeeDailyReports")) updated.canSeeDailyReports = form.get("canSeeDailyReports") === "on";
     await savePortalUsers(users.map((u) => u.id === userId ? updated : u));
     return null;
   }
@@ -12682,6 +12685,7 @@ const ALL_NAV_ITEMS = [
   { id: "reorder", label: "Reorder Planner", href: "/portal?page=reorder" },
   { id: "production-cuts", label: "Production Cuts", href: "/portal?page=production-cuts" },
   { id: "factory-ops", label: "Factory Operations", href: "/portal?page=factory-ops" },
+  { id: "reports", label: "Daily Reports", href: "/portal?page=reports" },
   { id: "preorders", label: "Pre-order + Back in Stock", href: "/portal?page=preorders" },
   { id: "fabric", label: "Fabric in stock", href: "/portal?page=fabric" },
   { id: "packing", label: "Packing Lists", href: "/portal?page=packing" },
@@ -12693,7 +12697,7 @@ const ALL_NAV_ITEMS = [
   { id: "ai", label: "AI Assistant", href: "/portal?page=ai" },
 ] as const;
 type NavItemId = typeof ALL_NAV_ITEMS[number]["id"];
-const DEFAULT_NAV_ORDER: NavItemId[] = ["restock", "reorder", "production-cuts", "factory-ops", "preorders", "fabric", "packing", "productinfo", "samples", "visionboard", "collections", "dropbox", "ai", "jj-restock", "jj-new-products"];
+const DEFAULT_NAV_ORDER: NavItemId[] = ["restock", "reorder", "production-cuts", "factory-ops", "reports", "preorders", "fabric", "packing", "productinfo", "samples", "visionboard", "collections", "dropbox", "ai", "jj-restock", "jj-new-products"];
 // Always shown at the very bottom of the sidebar, below everything else,
 // whatever order was saved in Settings → Menu Order.
 const NAV_ITEMS_PINNED_LAST: NavItemId[] = ["jj-restock", "jj-new-products"];
@@ -12787,6 +12791,9 @@ type PortalUser = {
   // When true (or for any admin), this account sees the per-product status
   // chip in the Collections Name column. Off by default for regular users.
   canSeeProductStatus?: boolean;
+  // Daily Reports (Koku 21 Dec 2026): head who writes a daily report / reads everyone's reports.
+  canSendDailyReport?: boolean;
+  canSeeDailyReports?: boolean;
 };
 type ActivePortalUser = PortalUser & { initials: string; lastSeen: number };
 type RestockOption = { value: string; label: string; bg: string; color: string };
@@ -12915,6 +12922,8 @@ function normalizePortalUsers(value: unknown): PortalUser[] {
         admin: isAdmin,
         canLoadInventory: "canLoadInventory" in user ? Boolean(user.canLoadInventory) : isAdmin,
         canSeeProductStatus: Boolean(user.canSeeProductStatus),
+        canSendDailyReport: Boolean(user.canSendDailyReport),
+        canSeeDailyReports: Boolean(user.canSeeDailyReports),
         active: user.active !== false,
         pageAccess: (user.pageAccess && typeof user.pageAccess === "object" && !Array.isArray(user.pageAccess))
           ? user.pageAccess as Record<string, boolean>
@@ -19529,6 +19538,7 @@ export default function PortalDashboard() {
     : page === "search" ? "Search"
     : page === "dropbox" ? "Dropbox"
     : page === "ai" ? "AI Assistant"
+    : page === "reports" ? "Daily Reports"
     : page === "photoshoot" ? "Photo Shoots"
     : page === "newproduct" ? "New Product Orders"
     : page === "jj-restock" ? (selectedProductGroup || "JJ Order")
@@ -19538,6 +19548,8 @@ export default function PortalDashboard() {
     .filter(Boolean)
     .filter((item) => {
       if (item!.id === "ai") return true; // AI Assistant is available to every user
+      // Daily Reports: shown to heads and report readers (ticks in Settings → Users), and the Super Admin.
+      if (item!.id === "reports") return currentUser?.role === "superadmin" || Boolean(currentUser?.canSendDailyReport || currentUser?.canSeeDailyReports);
       if ((item as { superadminOnly?: boolean }).superadminOnly) return currentUser?.role === "superadmin";
       return currentUser?.role === "superadmin" || Boolean(currentUser?.pageAccess[item!.id]);
     }) as typeof ALL_NAV_ITEMS[number][];
@@ -20396,6 +20408,10 @@ export default function PortalDashboard() {
           </div>
         ) : page === "dropbox" ? (
           <DropboxPanel />
+        ) : page === "reports" ? (
+          <div style={{ height: "100%", minHeight: 0, overflowY: "auto" }}>
+            <DailyReportsPage />
+          </div>
         ) : page === "ai" ? (
           <div style={{ height: "100%", minHeight: 0, maxWidth: 860, width: "100%", margin: "0 auto" }}>
             <AiChat variant="page" />
@@ -38804,6 +38820,8 @@ function UserEditForm({
   }));
   const [canLoadInventory, setCanLoadInventory] = useState(user.canLoadInventory);
   const [canSeeProductStatus, setCanSeeProductStatus] = useState(Boolean(user.canSeeProductStatus));
+  const [canSendDailyReport, setCanSendDailyReport] = useState(Boolean(user.canSendDailyReport));
+  const [canSeeDailyReports, setCanSeeDailyReports] = useState(Boolean(user.canSeeDailyReports));
   const allowedRoles: PortalUserRole[] = currentUser?.role === "superadmin" ? ["superadmin", "admin", "user"] : ["admin", "user"];
   const showPageAccess = role !== "superadmin";
   // Own fetcher so the Save button can show real Saving…/Saved ✓ state and
@@ -38860,6 +38878,16 @@ function UserEditForm({
         Can see the product status chip (Collections Name column)
       </label>
 
+      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
+        <input type="checkbox" checked={canSendDailyReport} onChange={(e) => { setJustSaved(false); setCanSendDailyReport(e.target.checked); }} />
+        Head — sends a Daily Report
+      </label>
+
+      <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
+        <input type="checkbox" checked={canSeeDailyReports} onChange={(e) => { setJustSaved(false); setCanSeeDailyReports(e.target.checked); }} />
+        Can see everyone's Daily Reports
+      </label>
+
       {showPageAccess && (
         <div>
           <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 8 }}>Page access</div>
@@ -38909,7 +38937,7 @@ function UserEditForm({
           disabled={saving}
           style={{ ...s.loginButton, flex: 1, ...(saving ? { opacity: 0.7, cursor: "wait" } : {}) }}
           onClick={() => {
-            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
+            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
             if (password) fields.password = password;
             setJustSaved(false);
             saveFetcher.submit(fields, { method: "post" });
@@ -39018,7 +39046,7 @@ function SettingsPanel({
                     <UserEditForm
                       user={user}
                       currentUser={currentUser}
-                      navItems={ALL_NAV_ITEMS}
+                      navItems={ALL_NAV_ITEMS.filter((n) => n.id !== "reports")}
                     />
                   )}
                 </div>
