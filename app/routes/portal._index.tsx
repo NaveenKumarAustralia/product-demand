@@ -1314,7 +1314,14 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     prisma.packingList.findMany({ where: { status: "still_packing", hiddenAt: null, masterInventoryLoadedAt: null }, select: { id: true, title: true, invoiceNumber: true }, orderBy: { id: "desc" }, take: 30 }).catch(() => [] as Array<{ id: number; title: string; invoiceNumber: string | null }>),
     plIds.size ? prisma.packingList.findMany({ where: { id: { in: [...plIds] } }, select: { id: true, title: true, invoiceNumber: true } }).catch(() => [] as Array<{ id: number; title: string; invoiceNumber: string | null }>) : Promise.resolve([] as Array<{ id: number; title: string; invoiceNumber: string | null }>),
   ]);
-  const plName = (l: { id: number; title: string; invoiceNumber: string | null }) => (l.title || l.invoiceNumber || `#${l.id}`);
+  // Koku 21 Dec 2026: show the shipment NUMBER (from the invoice, e.g. "AEPL 31 / 26-27" → Shipment 31),
+  // not the list's title date.
+  const plName = (l: { id: number; title: string; invoiceNumber: string | null }) => {
+    const inv = String(l.invoiceNumber ?? "").trim();
+    const m = /(\d+)\s*\/\s*\d{2}\s*-\s*\d{2}/.exec(inv);
+    if (m) return `Shipment ${m[1]}`;
+    return inv || l.title || `#${l.id}`;
+  };
   const shipments = { open: openLists.map((l) => ({ id: l.id, title: plName(l) })), names: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), plName(l)])) };
   return { shipments, history, orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: stagesNow, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
@@ -46617,8 +46624,10 @@ function FactoryNotesCell({ order, notes }: { order: FactoryOpsOrder; notes: { u
 
 
 function FactoryOrderTable({
-  orders, restockSettings, emptyText, cutting, urgency, pins, reorder, notes,
+  orders, restockSettings, emptyText, cutting, urgency, pins, reorder, notes, extraCol,
 }: {
+  // One more column at the end (Ready tab: pick the shipment).
+  extraCol?: { header: string; cell: (o: FactoryOpsOrder) => React.ReactNode };
   // FO-only Notes column (next to Product): @-tag, reply, resolve.
   notes?: { users: PortalUser[]; value: (o: FactoryOpsOrder) => string; counts: (o: FactoryOpsOrder) => { total: number; unread: number } | undefined; commit: (o: FactoryOpsOrder, next: string) => void };
   // Number column with drag / tick + move, like the Collections sheet.
@@ -46821,7 +46830,8 @@ function FactoryOrderTable({
             {sizeCols.map((k) => <th key={k} style={{ ...fo.gth, ...FO_SIZE_COL, textAlign: "center", padding: "8px 2px", fontSize: 13, color: "#111827" }}>{k}</th>)}
             <th style={{ ...fo.gth, textAlign: "center", width: 96, fontSize: 14, color: "#111827" }}>Total</th>
             <th style={fo.gth}>Stage</th>
-            {cutting?.history ? <th style={{ ...fo.gth, textAlign: "center" }}>किसने बनाया</th> : null}
+            {cutting?.history ? <th style={{ ...fo.gth, textAlign: "center" }}>Who made it</th> : null}
+            {extraCol ? <th style={fo.gth}>{extraCol.header}</th> : null}
           </tr>
         </thead>
         <tbody>
@@ -47029,10 +47039,11 @@ function FactoryOrderTable({
                 </td>
                 {cutting?.history ? (
                   <td style={{ ...fo.gtd, textAlign: "center" }}>
-                    <button type="button" onClick={() => setFlowKey(o.key)} title="Who did each stage of this order, with dates" style={{ border: "1px solid #0f766e", background: "#fff", color: "#0f766e", borderRadius: 8, padding: "8px 12px", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>👥 Flow</button>
+                    <button type="button" onClick={() => setFlowKey(o.key)} title="Who did each stage of this order, with dates" style={{ border: "1px solid #0f766e", background: "#fff", color: "#0f766e", borderRadius: 8, padding: "8px 12px", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>👥 Who made it</button>
                     {flowKey === o.key ? <FactoryFlowPopup order={o} history={cutting.history} onClose={() => setFlowKey(null)} /> : null}
                   </td>
                 ) : null}
+                {extraCol ? <td style={fo.gtd}>{extraCol.cell(o)}</td> : null}
               </tr>
               {isStockOpen ? (
                 <FactoryStockRows order={o} sizeCols={sizeCols} salesWindowDays={salesWindowDays} onSalesWindowChange={changeSalesWindow} stockNote={urgNode} salesNote={aiNode} showNotes={Boolean(notes)} />
@@ -47095,7 +47106,7 @@ function FactoryFlowPopup({ order, history, onClose }: { order: FactoryOpsOrder;
           <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
             {order.productImageUrl ? <img src={order.productImageUrl} alt={order.productTitle} style={{ width: 56, height: 70, objectFit: "cover", borderRadius: 8 }} /> : null}
             <div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", letterSpacing: "0.04em" }}>👥 किसने बनाया</div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "#0f766e", textTransform: "uppercase", letterSpacing: "0.04em" }}>👥 Who made it</div>
               <div style={{ fontSize: 22, fontWeight: 800, color: "#111827" }}>{order.productTitle}</div>
             </div>
           </div>
@@ -47326,6 +47337,29 @@ const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
 const FACTORY_PARTNER_STAGE_LABEL: Record<string, string> = { waiting: "Not started", cutting: "Cutting", stitching: "Stitching", finishing: "Finishing", checking: "Checking", ironing: "Ironing", folding: "Folding", labelling: "Tagging", packing: "Packing", ready: "Ready" };
 const factoryIsAbsent = (m: FactoryStaffMember) => !!factoryPresentToday && m.employee_type !== "Fabricator" && m.employee_type !== "Tailor" && !factoryPresentToday.has(m.id); // fixed staff only
 
+// Ready tab, last column: pick the shipment and put the order in it.
+function FactoryShipmentPicker({ order: o, shipments }: { order: FactoryOpsOrder; shipments?: FactoryOpsData["shipments"] }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; shipment?: string }>();
+  const open = shipments?.open ?? [];
+  const [chosen, setChosen] = useState<string>(o.packingListId && open.some((l) => l.id === o.packingListId) ? String(o.packingListId) : "");
+  const busy = fetcher.state !== "idle";
+  if (o.source !== "restock") return <span style={{ fontSize: 13, color: "#b45309" }}>Create in Shopify first (no restock order yet)</span>;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 180 }}>
+      <select value={chosen} onChange={(e) => setChosen(e.target.value)} style={{ border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 10px", fontSize: 14 }}>
+        <option value="">Choose shipment…</option>
+        {open.map((l) => <option key={l.id} value={l.id}>{l.title}</option>)}
+      </select>
+      <button type="button" disabled={!chosen || busy}
+        onClick={() => { const name = open.find((l) => String(l.id) === chosen)?.title ?? chosen; if (!window.confirm(`Put ${o.productTitle} in ${name}? It becomes In Shipment on Existing Products Restock.`)) return; submitPortalCell(fetcher, { intent: "factory_put_in_shipment", orderKey: o.key, packingListId: chosen }); }}
+        style={{ border: "none", borderRadius: 8, padding: "9px 12px", fontSize: 14, fontWeight: 800, background: chosen ? "#0d9488" : "#e5e7eb", color: chosen ? "#fff" : "#9ca3af", cursor: chosen ? "pointer" : "not-allowed", whiteSpace: "nowrap" }}>
+        {busy ? "Saving…" : "🚚 Put in shipment"}
+      </button>
+      {fetcher.data?.error ? <span style={{ color: "#b91c1c", fontSize: 12.5, fontWeight: 700 }}>{fetcher.data.error}</span> : null}
+    </div>
+  );
+}
+
 // Koku 21 Dec 2026: Ready (pick a shipment) / In Shipment (view only) /
 // History (shipment loaded; FO record kept).
 function FactoryShipmentTable({ mode, orders, sizesOf, shipments, history, emptyText }: {
@@ -47386,7 +47420,7 @@ function FactoryShipmentTable({ mode, orders, sizesOf, shipments, history, empty
                 </td>
                 {mode === "history" ? <td style={td}>{o.closedAt ? new Date(o.closedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : ""}</td> : null}
                 <td style={td}>
-                  <button type="button" onClick={() => setFlowKey(o.key)} style={{ border: "1px solid #99f6e4", background: "#f0fdfa", color: "#0f766e", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>👥 किसने बनाया</button>
+                  <button type="button" onClick={() => setFlowKey(o.key)} style={{ border: "1px solid #99f6e4", background: "#f0fdfa", color: "#0f766e", borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}>👥 Who made it</button>
                   {flowKey === o.key ? <FactoryFlowPopup order={o} history={history} onClose={() => setFlowKey(null)} /> : null}
                 </td>
               </tr>
@@ -47757,21 +47791,44 @@ function FactoryOperationsPanel({
           <FactoryHelp>
             <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Pick the <strong>shipment</strong> on each row and press <strong>🚚 Put in shipment</strong>: the order becomes <strong>In Shipment</strong> on Existing Products Restock, linked to that shipment, and moves to the <strong>In Shipment</strong> tab.</p>
           </FactoryHelp>
-          <FactoryShipmentTable mode="ready" orders={searchOrders(readyPacked, data.stages.packing)} sizesOf={doneAt("packing")} shipments={data.shipments} history={data.stages}
-            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."} />
+          <FactoryOrderTable
+            notes={notesProp}
+            orders={searchOrders(readyPacked, data.stages.packing)}
+            restockSettings={restockSettings}
+            shopDomain={shopDomain}
+            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."}
+            cutting={{ stage: "packing", map: data.stages.packing, staff: data.staff.staff, capacity: doneAt("packing"), readOnly: true, history: data.stages }}
+            extraCol={{ header: "Shipment", cell: (o) => <FactoryShipmentPicker order={o} shipments={data.shipments} /> }}
+          />
         </div>
       ) : tab === "inshipment" ? (
         <div>
           <FactoryHelp>
             <p style={fo.sectionNote}>View only. Every order that&rsquo;s In Shipment, with its shipment. When the shipment is loaded on Shopify the order moves to <strong>History</strong>.</p>
           </FactoryHelp>
-          <FactoryShipmentTable mode="inshipment" orders={searchOrders(inShipment, data.stages.packing)} sizesOf={(o) => o.bySize} shipments={data.shipments} history={data.stages}
-            emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing in a shipment right now."} />
+          {(() => {
+            const list = searchOrders(inShipment, data.stages.packing);
+            if (!list.length) return <div style={fo.empty}>{q ? `Nothing matches “${search.trim()}”.` : "Nothing in a shipment right now."}</div>;
+            const groups = new Map<string, FactoryOpsOrder[]>();
+            for (const o of list) { const k = o.packingListId ? String(o.packingListId) : ""; groups.set(k, [...(groups.get(k) ?? []), o]); }
+            return [...groups.entries()].sort((a, b) => Number(b[0] || 0) - Number(a[0] || 0)).map(([k, rows]) => (
+              <div key={k || "none"} style={{ marginBottom: 22 }}>
+                <div style={{ fontSize: 17, fontWeight: 800, color: "#111827", margin: "4px 0 8px" }}>🚚 {k ? data.shipments?.names?.[k] ?? `Shipment #${k}` : "No shipment linked"} <span style={{ fontSize: 13, fontWeight: 600, color: "#6b7280" }}>· {rows.length} {rows.length === 1 ? "row" : "rows"} · {rows.reduce((a, o) => a + o.total, 0).toLocaleString()} pcs</span></div>
+                <FactoryOrderTable
+                  orders={rows}
+                  restockSettings={restockSettings}
+                  shopDomain={shopDomain}
+                  emptyText=""
+                  cutting={{ stage: "packing", map: data.stages.packing, staff: data.staff.staff, capacity: (o) => o.bySize, readOnly: true, history: data.stages }}
+                />
+              </div>
+            ));
+          })()}
         </div>
       ) : tab === "history" ? (
         <div>
           <FactoryHelp>
-            <p style={fo.sectionNote}>Orders that went through Factory Operations and whose shipment is loaded on Shopify, newest first. Press <strong>👥 किसने बनाया</strong> to see who did each stage and when. Kept for good.</p>
+            <p style={fo.sectionNote}>Orders that went through Factory Operations and whose shipment is loaded on Shopify, newest first. Press <strong>👥 Who made it</strong> to see who did each stage and when. Kept for good.</p>
           </FactoryHelp>
           <FactoryShipmentTable mode="history" orders={searchOrders(data.history ?? [], data.stages.packing)} sizesOf={(o) => o.bySize} shipments={data.shipments} history={data.stages}
             emptyText={q ? `Nothing matches “${search.trim()}”.` : "No loaded shipments with Factory Operations records yet."} />
