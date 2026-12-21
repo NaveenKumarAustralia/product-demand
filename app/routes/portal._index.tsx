@@ -47719,18 +47719,22 @@ function FactoryOperationsPanel({
       {titleCountNode}
       <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
       {/* Koku 21 Dec 2026: the stages bar sits outside the white table card, with a gap of page background between. */}
-      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 14, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12, boxShadow: "0 1px 3px rgba(0,0,0,0.08)" }}>
-        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff" && t.id !== "history").map((t) => {
+      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 0, padding: 8, marginBottom: 14, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12, boxShadow: "0 1px 3px rgba(0,0,0,0.08)" }}>
+        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff" && t.id !== "history").map((t, ti) => {
           const active = t.id === tab;
           let badge = 0;
           if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
           else if (t.id === "ready") badge = readyPacked.length;
           else if (t.id === "inshipment") badge = inShipment.length;
           return (
-            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
+            <Fragment key={t.id}>
+            {/* Koku 21 Dec 2026: a bold dot between stages, same spacing as before. */}
+            {ti > 0 ? <span aria-hidden style={{ display: "inline-flex", width: 6, justifyContent: "center", fontSize: 14, lineHeight: 1, color: "#0d9488", userSelect: "none" }}>•</span> : null}
+            <button type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
               style={{ border: "none", font: "inherit", fontSize: 14, fontWeight: 700, borderRadius: 8, padding: "8px 14px", cursor: "pointer", whiteSpace: "nowrap", background: active ? "#0d9488" : "transparent", color: active ? "#fff" : "#134e4a", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
               {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.25)" : "#ccfbf1", color: active ? "#fff" : "#0f766e" }}>{badge}</span> : null}
             </button>
+            </Fragment>
           );
         })}
       </div>
