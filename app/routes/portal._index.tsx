@@ -47736,7 +47736,7 @@ function FactoryOperationsPanel({
   // saved order of the full list).
   // While searching, moves are made in the tab's FULL order (Koku 14 Dec 2026):
   // find a row, tick it, Move to top / position — the rest of the list stays as it was.
-  const reorderUnlessSearching = (st: FactoryStage) => (q ? { ...reorderFor(st), fullKeys: stageView(st).orders.map((o) => o.key) } : reorderFor(st));
+  const reorderUnlessSearching = (st: FactoryStage) => ((q || stageFilterOn(st)) ? { ...reorderFor(st), fullKeys: stageView(st).orders.map((o) => o.key) } : reorderFor(st));
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get("factoryTab") ?? "cutting";
   const tab: FactoryTabId = (FACTORY_TABS.some((t) => t.id === rawTab) ? rawTab : "cutting") as FactoryTabId;
@@ -47744,6 +47744,28 @@ function FactoryOperationsPanel({
     const p = new URLSearchParams(searchParams);
     p.set("factoryTab", next);
     setSearchParams(p, { preventScrollReset: true });
+  };
+  // Koku 22 Dec 2026: per-tab filter by the Stage chip (e.g. Stitching tab →
+  // "Cutting Done" = to give out, "On Stitching" = to collect back), so staff
+  // don't have to scroll. Each tab remembers its own choice on this device.
+  const [stageFilter, setStageFilter] = useState<Record<string, string>>(() => {
+    if (typeof window === "undefined") return {};
+    try { return JSON.parse(window.localStorage.getItem("fo-stage-filter-v1") ?? "{}") ?? {}; } catch { return {}; }
+  });
+  const pickStageFilter = (tabId: string, status: string) => {
+    setStageFilter((cur) => {
+      const next = { ...cur };
+      if (status) next[tabId] = status; else delete next[tabId];
+      try { window.localStorage.setItem("fo-stage-filter-v1", JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
+  const stageFilterOn = (tabId: string) => Boolean(stageFilter[tabId]);
+  const byStageFilter = (tabId: string, list: FactoryOpsOrder[]) => {
+    const f = stageFilter[tabId];
+    if (!f) return list;
+    const out = list.filter((o) => o.supplierStatus === f);
+    return out.length ? out : list; // chosen status no longer in this tab → show all
   };
 
   const all = useMemo(() => (data?.orders ?? []).filter((o) => o.supplierStatus !== "cancelled"), [data]);
@@ -47986,6 +48008,32 @@ function FactoryOperationsPanel({
           under the stages bar (Koku: below, not above); the stages get their own coloured bar below (may wrap to two
           lines on a small screen — that's fine). */}
       <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "0 0 18px" }}>
+        {(() => {
+          // Koku 22 Dec 2026: filter chips by Stage for the open tab.
+          const tabList = tab === "cutting" ? cuttingOrders : tab === "ready" ? readyPacked : (FACTORY_STAGES as readonly string[]).includes(tab) ? stageView(tab as FactoryStage).orders : null;
+          if (!tabList || !tabList.length) return <div style={{ marginRight: "auto" }} />;
+          const counts = new Map<string, number>();
+          for (const o of tabList) counts.set(o.supplierStatus, (counts.get(o.supplierStatus) ?? 0) + 1);
+          const optIndex = (v: string) => { const i = restockSettings.statusOptions.findIndex((x) => x.value === v); return i < 0 ? 999 : i; };
+          const statuses = [...counts.keys()].sort((a, b) => optIndex(a) - optIndex(b));
+          const current = stageFilter[tab] && counts.has(stageFilter[tab]) ? stageFilter[tab] : "";
+          const chip = (value: string, label: string, n: number, bg?: string, color?: string) => {
+            const on = current === value;
+            return (
+              <button key={value || "all"} type="button" onClick={() => pickStageFilter(tab, value)}
+                style={{ border: on ? `2px solid ${color ?? "#0f766e"}` : "1px solid #d1d5db", background: on ? (bg ?? "#f0fdfa") : "#fff", color: on ? (color ?? "#0f766e") : "#374151", borderRadius: 999, padding: on ? "3px 11px" : "4px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
+                {label} <span style={{ fontSize: 11, fontWeight: 800, opacity: 0.7 }}>{n}</span>
+              </button>
+            );
+          };
+          return (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginRight: "auto" }}>
+              <span style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>Show:</span>
+              {chip("", "All", tabList.length)}
+              {statuses.length > 1 || current ? statuses.map((v) => { const so = restockSettings.statusOptions.find((x) => x.value === v); return chip(v, so?.label ?? (v || "No status"), counts.get(v) ?? 0, so?.bg, so?.color); }) : null}
+            </div>
+          );
+        })()}
         {FACTORY_TABS.filter((t) => t.id === "styles" || t.id === "staff" || t.id === "history").map((t) => {
           const active = t.id === tab;
           return (
@@ -48035,7 +48083,7 @@ function FactoryOperationsPanel({
             <FactoryPlanRebuild stage="cutting" />
             <FactoryOrderHelp cutting />
           </FactoryHelp>
-          <FactoryOrderTable notes={notesProp} orders={searchOrders(cuttingOrders, data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
+          <FactoryOrderTable notes={notesProp} orders={searchOrders(byStageFilter("cutting", cuttingOrders), data.stages.cutting)} urgency={urgency} pins={pinsFor("cutting")} reorder={reorderUnlessSearching("cutting")} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No orders waiting to be cut."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
         </div>
       ) : tab === "styles" ? (
         <FactoryStyleSpeedPage search={q} stages={data.stages} orders={data.orders} />
@@ -48048,7 +48096,7 @@ function FactoryOperationsPanel({
           </FactoryHelp>
           <FactoryOrderTable
             notes={notesProp}
-            orders={searchOrders(readyPacked, data.stages.packing)}
+            orders={searchOrders(byStageFilter("ready", readyPacked), data.stages.packing)}
             restockSettings={restockSettings}
             shopDomain={shopDomain}
             emptyText={q ? `Nothing matches “${search.trim()}”.` : "Nothing packed yet. Mark a packing batch as Packing Done and it shows up here."}
@@ -48105,7 +48153,7 @@ function FactoryOperationsPanel({
             </FactoryHelp>
             <FactoryOrderTable
               notes={notesProp}
-              orders={searchOrders(view.orders, data.stages[st])}
+              orders={searchOrders(byStageFilter(st, view.orders), data.stages[st])}
               restockSettings={restockSettings}
               shopDomain={shopDomain}
               emptyText={q ? `Nothing matches “${search.trim()}”.` : `Nothing has come back from ${FACTORY_STAGE_META[prev].label.toLowerCase()} yet. Mark a batch as ${FACTORY_STAGE_META[prev].done} and it shows up here.`}
