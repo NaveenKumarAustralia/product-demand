@@ -11465,9 +11465,9 @@ function shipDatesForDestination(dest: string): string[] {
   const fromIso = from.toISOString().slice(0, 10);
   let list = method === "Sea"
     ? (SEA_SHIPMENTS[dest] ?? []).filter((d) => d >= fromIso) // each sea chip shows only its own sailing (no 15 Mar / 5 Aug repeats) — Koku 12 Dec
-    : airSlotsBetween(from, 4).map((d) => d.toISOString().slice(0, 10));
+    : airSlotsBetween(from, 6).map((d) => d.toISOString().slice(0, 10)); // Koku 21 Dec 2026: show air up to 25 Feb + 10 Mar too
   if (/us/i.test(dest) && !/aus/i.test(dest) && USA_AIR >= fromIso) list = [USA_AIR, ...list];
-  return Array.from(new Set(list)).sort().slice(0, 5);
+  return Array.from(new Set(list)).sort().slice(0, 7);
 }
 // Split popup sends a dated pick as "send_to_au@2026-12-30" (Koku 17 Dec 2026).
 function parseDatedDestination(raw: string): { destination: string; departure: string | null } {
