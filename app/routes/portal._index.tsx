@@ -254,7 +254,13 @@ type FactoryCutEntry = { id: string; staffId: number; name: string; qty: number;
   // Kaaj Button only (Koku 21 Dec 2026): "No buttons" — the order had no
   // kaaj-button work and went straight on to Finishing. Not a real hand-over
   // (no person, no time), so it never counts in speed or work lists.
-  skip?: boolean };
+  skip?: boolean;
+  // Koku 21 Dec 2026 — Alter: pieces found wrong at a later stage go back to
+  // the tailor who stitched them. Recorded as a −N entry at every real stage
+  // from Stitching to where it was found (so the counts drop by N), plus a new
+  // open Stitching hand-over (+N) to that tailor at ₹0. When the tailor brings
+  // them back they flow through the line again.
+  alter?: boolean };
 // Factory flow, in order. Pieces marked "<Stage> Done" at one stage become
 // what the next stage can give out.
 // Koku 21 Dec 2026: "Kaaj Button" sits between Stitching and Finishing (Pooja's
@@ -385,6 +391,9 @@ async function factoryMoveRecordsForSplit(fromKey: string, toKey: string, moved:
         const out: FactoryCutEntry[] = [];
         for (let i = list.length - 1; i >= 0 && rem > 0; i--) {
           const e = list[i];
+          // Alter records (−N here, +N back at Stitching) stay with the part
+          // that still has the pieces being re-done (Koku 21 Dec 2026).
+          if (e.alter || !(e.qty > 0)) continue;
           if (e.qty <= rem) { out.push(e); rem -= e.qty; list.splice(i, 1); }
           else { out.push({ ...e, id: `${e.id}_s${Math.random().toString(36).slice(2, 6)}`, qty: rem }); list[i] = { ...e, qty: e.qty - rem }; rem = 0; }
         }
@@ -454,8 +463,11 @@ async function factoryKaajSplitPass(stage: FactoryStage, map: FactoryCutMap): Pr
       const sizes = new Set([...Object.keys(prev[k] ?? {}), ...Object.keys(map[k] ?? {})]);
       const out: Record<string, FactoryCutEntry[]> = { ...(map[k] ?? {}) };
       for (const sz of sizes) {
-        const passed = (prev[k]?.[sz] ?? []).filter((e) => e.returnedAt && (e.skip || (cutoff && (e.at || "") < cutoff)));
-        const qty = passed.reduce((a, e) => a + (Number(e.qty) || 0), 0);
+        const passed = (prev[k]?.[sz] ?? []).filter((e) => e.returnedAt && !e.alter && (e.skip || (cutoff && (e.at || "") < cutoff)));
+        // Alter (−N) recorded at the stage before counts too when the pieces
+        // were passed across this stage (a real stage records its own −N).
+        const alterNeg = passed.length ? (prev[k]?.[sz] ?? []).filter((e) => e.alter && (Number(e.qty) || 0) < 0) : [];
+        const qty = [...passed, ...alterNeg].reduce((a, e) => a + (Number(e.qty) || 0), 0);
         const own = (out[sz] ?? []).filter((e) => !String(e.id).startsWith("skip_split_"));
         if (qty > 0) {
           const firstAt = passed.map((e) => e.at).filter(Boolean).sort()[0] ?? new Date(0).toISOString();
@@ -534,7 +546,7 @@ function factoryKaajLearned(kaaj: FactoryCutMap): { byTitle: Map<string, { has: 
   for (const bySize of Object.values(kaaj ?? {})) {
     for (const e of Object.values(bySize ?? {}).flat()) {
       // Old orders from before Kaaj Button existed and the system's own auto-skips teach nothing.
-      if (!e?.productTitle || e.id.startsWith("skip_legacy_") || e.id.startsWith("skip_auto_") || (e.skip && e.name === "Auto: no buttons")) continue;
+      if (!e?.productTitle || e.alter || e.id.startsWith("skip_legacy_") || e.id.startsWith("skip_auto_") || (e.skip && e.name === "Auto: no buttons")) continue;
       const has = !e.skip;
       note(byTitle, kaajTitleKey(e.productTitle), has, e.at || "");
       note(byStyle, kaajStyleKey(e.productTitle), has, e.at || "");
@@ -550,7 +562,7 @@ async function factoryKaajAutoSkip(orderKey: string, userName: string): Promise<
   try {
     const [sti, kaaj, cut] = await Promise.all([loadFactoryCutting("stitching"), loadFactoryCutting("kaaj"), loadFactoryCutting("cutting")]);
     // Already someone at Kaaj Button on this order → leave it alone.
-    if (Object.values(kaaj[orderKey] ?? {}).flat().some((e) => !e.skip)) return;
+    if (Object.values(kaaj[orderKey] ?? {}).flat().some((e) => !e.skip && !e.alter)) return;
     const title = [...Object.values(sti[orderKey] ?? {}).flat(), ...Object.values(cut[orderKey] ?? {}).flat()].map((e) => e.productTitle).find(Boolean);
     if (!title) return;
     const { byTitle, byStyle } = factoryKaajLearned(kaaj);
@@ -2930,6 +2942,25 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     }
   } catch (e) {
     console.warn("[folding split chips] skipped:", e);
+  }
+  // One-time (Koku 21 Dec 2026): "Finishing" is now called "Threading" — chip
+  // labels only (same values, no order changes).
+  try {
+    const THREAD_FLAG = "factory-threading-chips-v1";
+    const done = await prisma.portalSetting.findUnique({ where: { key: THREAD_FLAG }, select: { key: true } });
+    if (!done) {
+      const rename: Record<string, string> = { on_finishing: "On Threading", finishing_done: "Threading Done" };
+      const list = restockSettings.statusOptions.map((o) => (rename[o.value] ? { ...o, label: rename[o.value] } : o));
+      const rRaw = (await prisma.portalSetting.findUnique({ where: { key: RESTOCK_SETTINGS_KEY }, select: { value: true } }))?.value;
+      const rBase = rRaw && typeof rRaw === "object" && !Array.isArray(rRaw) ? (rRaw as Record<string, unknown>) : {};
+      await prisma.portalSetting.upsert({ where: { key: RESTOCK_SETTINGS_KEY }, create: { key: RESTOCK_SETTINGS_KEY, value: { ...rBase, statusOptions: list } as object }, update: { value: { ...rBase, statusOptions: list } as object } });
+      restockSettings.statusOptions = list;
+      await mirrorStatusOptions(COLLECTION_SETTINGS_KEY, list);
+      collectionSettings.statusOptions = normalizeCollectionSettings((await prisma.portalSetting.findUnique({ where: { key: COLLECTION_SETTINGS_KEY }, select: { value: true } }))?.value).statusOptions;
+      await prisma.portalSetting.upsert({ where: { key: THREAD_FLAG }, create: { key: THREAD_FLAG, value: { at: new Date().toISOString() } }, update: { value: { at: new Date().toISOString() } } });
+    }
+  } catch (e) {
+    console.warn("[threading chips] skipped:", e);
   }
   // One-time: "<Stage> Done" STATUS chips (Cutting Done … Tagging Done), each
   // right after its "On <Stage>" chip. Set by Factory Operations when every
@@ -7337,10 +7368,101 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const cur = order.supplierStatus ?? "";
     // Only packed goods go into a shipment (Ready / packing, or moving it to another shipment).
     if (!(cur === "ready" || cur === "in_shipment" || cur === "on_packing")) return Response.json({ ok: false, error: "Only packed orders (Ready) can go into a shipment." }, { status: 400 });
-    await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: "in_shipment", packingListId: listId } });
+    // Koku 21 Dec 2026: if fewer pieces are packed than ordered (e.g. 95 of
+    // 100 — 5 went to alter), only the packed pieces go: they're split off as
+    // their own order (with their FO records) into the shipment, and the rest
+    // stays in FO as this order, to go in a later shipment.
+    const packMap = await loadFactoryCutting("packing");
+    const packed: Record<string, number> = {};
+    for (const [sz, l] of Object.entries(packMap[orderKey] ?? {})) { const n = (l ?? []).filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0); if (n > 0) packed[sz] = n; }
+    const ordered = await factoryOrderedBySize(orderKey);
+    const short = Object.entries(ordered).some(([sz, n]) => (packed[sz] ?? 0) < n);
+    let shipId = orderId;
+    let splitNote = "";
+    if (short) {
+      if (!Object.keys(packed).length) return Response.json({ ok: false, error: "Nothing packed yet on this order." }, { status: 400 });
+      const toMove: Record<string, number> = {};
+      for (const [sz, n] of Object.entries(packed)) toMove[sz] = Math.min(n, ordered[sz] ?? n);
+      // amSplitOrder works in the order lines' own size labels (e.g. "XXL" vs FO's "2XL").
+      const src = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { destination: true, lines: { select: { variantTitle: true } } } });
+      const byLine: Record<string, number> = {};
+      for (const [sz, n] of Object.entries(toMove)) {
+        const line = (src?.lines ?? []).find((l) => factoryNormalizeSize(l.variantTitle ?? "") === sz);
+        if (line) byLine[canonicalRestockSize(line.variantTitle)] = (byLine[canonicalRestockSize(line.variantTitle)] ?? 0) + n;
+      }
+      const newId = await amSplitOrder(orderId, src?.destination ?? "", byLine);
+      if (!newId) return Response.json({ ok: false, error: "Couldn't split off the packed pieces — nothing was changed." }, { status: 500 });
+      shipId = newId;
+      const left = Object.entries(ordered).map(([sz, n]) => [sz, n - (toMove[sz] ?? 0)] as const).filter(([, n]) => n > 0);
+      splitNote = ` (split: ${Object.values(toMove).reduce((a, n) => a + n, 0)} pcs shipped as order #${newId}; ${left.map(([sz, n]) => `${sz} ${n}`).join(", ")} stay in FO)`;
+      await factoryReconcileStatus(orderKey, currentUser.name).catch(() => {});
+    }
+    await prisma.supplierOrder.update({ where: { id: shipId }, data: { supplierStatus: "in_shipment", packingListId: listId } });
     const listName = list.title || list.invoiceNumber || `#${list.id}`;
-    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Status (put in shipment in Factory Operations)", toValue: `in_shipment · ${listName}` } }).catch(() => {});
-    return jsonResponse({ ok: true, shipment: listName });
+    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Restock Order", entityId: String(shipId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Status (put in shipment in Factory Operations)", toValue: `in_shipment · ${listName}${splitNote}` } }).catch(() => {});
+    return jsonResponse({ ok: true, shipment: listName, split: splitNote || null });
+  }
+
+  if (intent === "factory_alter") {
+    // Koku 21 Dec 2026: pieces found wrong at any stage after Stitching go
+    // straight back to Stitching, to the same tailor who made them. The rest
+    // carry on. See FactoryCutEntry.alter.
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    const stage = factoryStageOf(form.get("stage"));
+    const si = FACTORY_STAGES.indexOf(stage);
+    const sti = FACTORY_STAGES.indexOf("stitching");
+    if (!orderKey || si <= sti) return Response.json({ ok: false, error: "Alter works on stages after Stitching." }, { status: 400 });
+    let req: Record<string, { qty: number; entryId: string }> = {};
+    try { req = JSON.parse(String(form.get("alters") ?? "{}")); } catch { /* ignore */ }
+    const maps = Object.fromEntries(await Promise.all(FACTORY_STAGES.slice(sti, si + 1).map(async (st) => [st, await loadFactoryCutting(st)] as const))) as Partial<Record<FactoryStage, FactoryCutMap>>;
+    const at = new Date().toISOString();
+    const uid = () => `alter_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    let total = 0;
+    const done: string[] = [];
+    for (const [sz, r] of Object.entries(req)) {
+      const n = Math.floor(Number(r?.qty));
+      if (!sz || !(n > 0)) continue;
+      const here = maps[stage]?.[orderKey]?.[sz] ?? [];
+      const backHere = here.filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+      if (n > backHere) return Response.json({ ok: false, error: `${sz}: only ${backHere} pcs are done here — can't send ${n} to alter.` }, { status: 400 });
+      const stList = maps.stitching?.[orderKey]?.[sz] ?? [];
+      const tailor = stList.find((e) => e.id === r.entryId && !e.alter) ?? [...stList].filter((e) => !e.alter && e.qty > 0).sort((a, b) => b.qty - a.qty)[0];
+      if (!tailor) return Response.json({ ok: false, error: `${sz}: no stitching record — can't tell which tailor made it.` }, { status: 400 });
+      const title = tailor.productTitle;
+      for (let i = sti; i <= si; i++) {
+        const st = FACTORY_STAGES[i];
+        const map = maps[st]!;
+        const byOrder = { ...(map[orderKey] ?? {}) };
+        const list = byOrder[sz] ?? [];
+        // Stages the pieces were only passed across (worked out on load) get no record of their own.
+        if (st !== "stitching" && list.length && list.every((e) => String(e.id).startsWith("skip_split_"))) continue;
+        if (st !== "stitching" && !list.length) continue;
+        const neg: FactoryCutEntry = { id: uid(), staffId: tailor.staffId, name: `Alter → ${tailor.name}`, qty: -n, at, by: currentUser.name, returnedAt: at, returnedBy: currentUser.name, alter: true, productTitle: title };
+        const extra: FactoryCutEntry[] = [neg];
+        if (st === "stitching") extra.push({ id: uid(), staffId: tailor.staffId, name: tailor.name, qty: n, at, by: currentUser.name, alter: true, productTitle: title, ...(tailor.where ? { where: tailor.where } : {}), rate: 0 });
+        byOrder[sz] = [...list, ...extra];
+        map[orderKey] = byOrder;
+      }
+      total += n;
+      done.push(`${sz} ${n} → ${tailor.name}`);
+    }
+    if (!total) return Response.json({ ok: false, error: "Enter how many pieces of which size go to alter." }, { status: 400 });
+    for (let i = sti; i <= si; i++) {
+      const st = FACTORY_STAGES[i];
+      // Save only what's really stored (drop the worked-out pass-through rows).
+      const map = maps[st]!;
+      const clean: FactoryCutMap = {};
+      for (const [k, bySize] of Object.entries(map)) {
+        const o: Record<string, FactoryCutEntry[]> = {};
+        for (const [z, l] of Object.entries(bySize ?? {})) { const kept = (l ?? []).filter((e) => !String(e.id).startsWith("skip_split_")); if (kept.length) o[z] = kept; }
+        if (Object.keys(o).length) clean[k] = o;
+      }
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: clean as object }, update: { value: clean as object } });
+    }
+    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: orderKey.startsWith("r:") ? "Restock Order" : "Collection", entityId: orderKey, entityName: done.join(", "), field: `Alter from ${FACTORY_STAGE_META[stage].label} in Factory Operations`, toValue: `${total} pcs back to Stitching` } }).catch(() => {});
+    await factoryReconcileStatus(orderKey, currentUser.name);
+    return jsonResponse({ ok: true, alter: total });
   }
 
   if (intent === "factory_kaaj_skip") {
@@ -44957,7 +45079,7 @@ const FACTORY_TABS = [
   { id: "kaajsew", label: "Kaaj" },
   { id: "btnmark", label: "Button Marking" },
   { id: "button", label: "Button" },
-  { id: "finishing", label: "Finishing" },
+  { id: "finishing", label: "Threading" }, // Koku 21 Dec 2026: Finishing is called Threading
   { id: "checking", label: "Checking" },
   { id: "ironing", label: "Ironing" },
   { id: "folding", label: "Folding" },
@@ -44983,7 +45105,7 @@ const FACTORY_STAGE_META: Record<FactoryStage, { label: string; done: string; ic
   kaajsew: { label: "Kaaj", done: "Kaaj Done", icon: "🪡", dept: "Finishing" },
   btnmark: { label: "Button Marking", done: "Button Marking Done", icon: "📍", dept: "Finishing" },
   button: { label: "Button", done: "Button Done", icon: "🔘", dept: "Finishing" },
-  finishing: { label: "Finishing", done: "Finishing Done", icon: "✨", dept: "Finishing" },
+  finishing: { label: "Threading", done: "Threading Done", icon: "🧵", dept: "Finishing" },
   checking: { label: "Checking", done: "Checking Done", icon: "🔍", dept: "Checking" },
   ironing: { label: "Ironing", done: "Ironing Done", icon: "👔", dept: "Ironing" },
   folding: { label: "Folding", done: "Folding Done", icon: "🧺", dept: "Ironing" },
@@ -46100,6 +46222,66 @@ function factoryFlyToTab(card: HTMLElement | null, backdrop: HTMLElement | null,
   anim.onfinish = () => { done(); blink(); };
 }
 
+// ↩ Alter box inside a stage popup (any stage after Stitching).
+function FactoryAlterBox({ stage, order, allEntries, stitching }: { stage: FactoryStage; order: FactoryOpsOrder; allEntries: Record<string, FactoryCutEntry[]>; stitching: Record<string, FactoryCutEntry[]> }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; alter?: number }>();
+  const [open, setOpen] = useState(false);
+  const [qty, setQty] = useState<Record<string, string>>({});
+  const [who, setWho] = useState<Record<string, string>>({});
+  const busy = fetcher.state !== "idle";
+  const doneHere = (sz: string) => (allEntries[sz] ?? []).filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0);
+  const sizes = factorySortSizes(Object.fromEntries(Object.keys(allEntries).map((k) => [k, 1]))).filter((sz) => doneHere(sz) > 0);
+  const tailorsOf = (sz: string) => {
+    const m = new Map<string, FactoryCutEntry>();
+    for (const e of stitching[sz] ?? []) if (!e.alter && e.qty > 0) { const k = `${e.staffId}|${e.name}`; const cur = m.get(k); if (!cur || e.qty > cur.qty) m.set(k, e); }
+    return [...m.values()].sort((a, b) => b.qty - a.qty);
+  };
+  useEffect(() => { if (fetcher.state === "idle" && fetcher.data?.ok) { setQty({}); setOpen(false); } }, [fetcher.state, fetcher.data]);
+  if (!sizes.length) return null;
+  const total = sizes.reduce((a, sz) => a + (Math.floor(Number(qty[sz])) || 0), 0);
+  const submit = () => {
+    const alters: Record<string, { qty: number; entryId: string }> = {};
+    for (const sz of sizes) { const n = Math.floor(Number(qty[sz])) || 0; if (n > 0) alters[sz] = { qty: n, entryId: who[sz] ?? tailorsOf(sz)[0]?.id ?? "" }; }
+    const lines = Object.entries(alters).map(([sz, a]) => `${sz}: ${a.qty} → ${tailorsOf(sz).find((t) => t.id === a.entryId)?.name ?? "?"}`).join("\n");
+    if (!window.confirm(`Send to alter (back to Stitching)?\n\n${lines}`)) return;
+    submitPortalCell(fetcher, { intent: "factory_alter", orderKey: order.key, stage, alters: JSON.stringify(alters) });
+  };
+  return (
+    <div style={{ border: "1px solid #fecaca", background: "#fff7f7", borderRadius: 12, padding: open ? 12 : "8px 12px" }}>
+      <button type="button" onClick={() => setOpen((v) => !v)} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 15, fontWeight: 800, color: "#b91c1c", padding: 0 }}>
+        ↩ Alter — send pieces back to the tailor {open ? "▴" : "▾"}
+      </button>
+      {open ? (
+        <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ fontSize: 13, color: "#7f1d1d" }}>Found something wrong? Enter how many pieces of each size go back. They go straight to <strong>Stitching</strong>, to the tailor who made them; the rest carry on.</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 10 }}>
+            {sizes.map((sz) => {
+              const ts = tailorsOf(sz);
+              return (
+                <div key={sz} style={{ border: "1px solid #e5e7eb", borderRadius: 10, padding: 8, background: "#fff" }}>
+                  <div style={{ fontSize: 16, fontWeight: 800 }}>{sz} <span style={{ fontSize: 12, color: "#6b7280", fontWeight: 600 }}>· {doneHere(sz)} done</span></div>
+                  <input inputMode="numeric" placeholder="0" value={qty[sz] ?? ""} onChange={(e) => setQty((m) => ({ ...m, [sz]: e.target.value.replace(/[^0-9]/g, "") }))}
+                    style={{ width: "100%", boxSizing: "border-box", marginTop: 6, border: "1px solid #d1d5db", borderRadius: 8, padding: "8px 10px", fontSize: 18, fontWeight: 800, textAlign: "center" }} />
+                  {ts.length > 1 ? (
+                    <select value={who[sz] ?? ts[0].id} onChange={(e) => setWho((m) => ({ ...m, [sz]: e.target.value }))} style={{ width: "100%", marginTop: 6, border: "1px solid #d1d5db", borderRadius: 8, padding: "6px 8px", fontSize: 13 }}>
+                      {ts.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                    </select>
+                  ) : <div style={{ marginTop: 6, fontSize: 12.5, color: "#374151", fontWeight: 700 }}>{ts[0] ? `→ ${ts[0].name}` : "No tailor found"}</div>}
+                </div>
+              );
+            })}
+          </div>
+          {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontWeight: 700 }}>{fetcher.data.error}</div> : null}
+          <button type="button" disabled={busy || total <= 0} onClick={submit}
+            style={{ alignSelf: "flex-start", border: "none", borderRadius: 10, padding: "10px 16px", fontSize: 15, fontWeight: 800, background: total > 0 ? "#dc2626" : "#e5e7eb", color: total > 0 ? "#fff" : "#9ca3af", cursor: total > 0 ? "pointer" : "not-allowed" }}>
+            {busy ? "Saving…" : `↩ Send ${total || ""} pcs to alter`}
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries, staff, history, mistakes = [], qtyChanges, stageMap, onClose }: {
   // The whole stage's hand-overs (every order): "N in hand" next to each name.
   stageMap?: FactoryCutMap;
@@ -46401,7 +46583,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                 onClick={() => markDone({ intent: "factory_kaaj_skip", orderKey: order.key, productTitle: order.productTitle }, openGiven.length === 0)}
                 style={{ minHeight: 60, padding: "0 22px", borderRadius: 12, border: "2px solid #7c3aed", background: "#f5f3ff", color: "#5b21b6", fontSize: 18, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 10 }}
               >
-                {busy ? "Saving…" : `बटन नहीं — सीधे Finishing (${totals.left} pcs)`}
+                {busy ? "Saving…" : `बटन नहीं — सीधे Threading (${totals.left} pcs)`}
               </button>
             ) : null}
 
@@ -46501,6 +46683,12 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
             )) : null}
             {fetcher.data?.error ? <div style={{ color: "#b91c1c", fontSize: 15, fontWeight: 700 }}>{fetcher.data.error}</div> : null}
 
+            {/* Koku 21 Dec 2026: ↩ Alter — pieces found wrong here go back to
+                Stitching, to the tailor who made them; the rest carry on. */}
+            {FACTORY_STAGES.indexOf(stage) > FACTORY_STAGES.indexOf("stitching") && !editQty ? (
+              <FactoryAlterBox stage={stage} order={order} allEntries={allEntries} stitching={history?.stitching?.[order.key] ?? {}} />
+            ) : null}
+
             {/* Already given: one tile per hand-over (like the size cards).
                 Tap a tile = that batch is back (tap again to undo). The last
                 tile marks every open batch done at once. */}
@@ -46515,7 +46703,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => { if (e.skip) return; markDone({ intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id }, !done && stageFullyGiven && openGiven.length === 1); }}
+                          onClick={() => { if (e.skip || (e.alter && e.qty < 0)) return; markDone({ intent: "factory_cut_return", stage, orderKey: order.key, size: e.sz, id: e.id }, !done && stageFullyGiven && openGiven.length === 1); }}
                           title={done ? `${doneLabel} ${new Date(e.returnedAt as string).toLocaleString()} by ${e.returnedBy ?? ""} — tap to undo` : `Tap when all ${e.qty} pcs are back`}
                           style={{ width: "100%", minHeight: 150, borderRadius: 14, border: `2px solid ${done ? "#86efac" : "#e5e7eb"}`, background: done ? "#f0fdf4" : "#fff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, cursor: "pointer", padding: "10px 6px" }}
                         >
@@ -46528,7 +46716,7 @@ function FactoryCutModal({ stage = "cutting", capacity, order, size, allEntries,
                             {done ? `✓ Done ${new Date(e.returnedAt as string).toLocaleDateString(undefined, { day: "numeric", month: "short" })}` : `Tap: ${doneLabel}`}
                           </span>
                         </button>
-                        <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} aria-label="Remove this entry" title="Remove this entry" style={{ position: "absolute", top: 4, right: 4, border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 18, width: 30, height: 30 }}>×</button>
+                        {e.alter && e.qty < 0 ? null : <button type="button" disabled={busy} onClick={() => submitPortalCell(fetcher, { intent: "factory_cut_remove", stage, orderKey: order.key, size: e.sz, id: e.id })} aria-label="Remove this entry" title="Remove this entry" style={{ position: "absolute", top: 4, right: 4, border: "none", background: "transparent", color: "#dc2626", cursor: "pointer", fontSize: 18, width: 30, height: 30 }}>×</button>}
                       </div>
                     );
                   })}
@@ -47131,7 +47319,7 @@ function FactoryFlowPopup({ order, history, onClose }: { order: FactoryOpsOrder;
                 <div style={{ fontSize: 16, fontWeight: 800, color: "#111827", marginBottom: 6 }}>{meta.icon} {meta.label}{!skipped ? <span style={{ fontSize: 13, fontWeight: 600, color: "#6b7280" }}> · {total} pcs</span> : null}</div>
                 {skipped ? (
                   <div style={{ fontSize: 14, color: "#5b21b6", background: "#f5f3ff", borderRadius: 8, padding: "8px 10px" }}>
-                    बटन नहीं — सीधे Finishing{rows[0].id.startsWith("skip_legacy_") ? " (Kaaj Button से पहले का ऑर्डर)" : ` · ${when(rows[0].at)}${rows[0].by ? ` · ${rows[0].by}` : ""}`}
+                    बटन नहीं — सीधे Threading{rows[0].id.startsWith("skip_legacy_") ? " (Kaaj Button से पहले का ऑर्डर)" : ` · ${when(rows[0].at)}${rows[0].by ? ` · ${rows[0].by}` : ""}`}
                   </div>
                 ) : (
                   <table style={{ width: "100%", borderCollapse: "collapse" }}>
@@ -47353,6 +47541,8 @@ function FactoryShipmentPicker({ order: o, shipments }: { order: FactoryOpsOrder
   const open = shipments?.open ?? [];
   const [chosen, setChosen] = useState<string>(o.packingListId && open.some((l) => l.id === o.packingListId) ? String(o.packingListId) : "");
   const busy = fetcher.state !== "idle";
+  const fd = fetcher.data as { ok?: boolean; split?: string | null } | undefined;
+  useEffect(() => { if (fetcher.state === "idle" && fd?.ok && fd.split) window.alert(`Put in shipment${fd.split}.`); }, [fetcher.state, fd]);
   if (o.source !== "restock") return <span style={{ fontSize: 13, color: "#b45309" }}>Create in Shopify first (no restock order yet)</span>;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 180 }}>
@@ -47802,7 +47992,7 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}><strong>What&rsquo;s here:</strong> every open order (Existing Products Restock and Collections) at <strong>On Order</strong> or <strong>On Cutting</strong>. Giving cutting to a master moves the order to On Cutting; it stays in this list until every size is cut.</p>
             <p style={fo.sectionNote}>Click any size: the popup shows <strong>every size</strong> of the order. Tick the sizes to give (or tick all), set how many of each, pick the master and press Give. <strong>✂ Give all</strong> under Total opens it with every size ticked.</p>
             <p style={fo.sectionNote}><strong>Changing a quantity</strong> (e.g. the master cut 2 extra): click any size, then <strong>✎ Change order quantity</strong> (all sizes at once). It&rsquo;s the same number as on Existing Products Restock / Collections, so it changes there too. A reason is required, every change is listed with who and when, and the cell shows <em>✎ was N</em>.</p>
-            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Kaaj Marking → Kaaj → Button Marking → Button (only items with buttons) → Finishing → Checking → Ironing → Folding → Label &amp; Tagging → Packing → Ready.</p>
+            <p style={fo.sectionNote}>When a master brings a batch back, open the size and press <strong>Cutting Done</strong>. Those pieces move to the <strong>Stitching</strong> tab automatically. The same goes on down the line: Stitching → Kaaj Marking → Kaaj → Button Marking → Button (only items with buttons) → Threading → Checking → Ironing → Folding → Label &amp; Tagging → Packing → Ready.</p>
             <FactoryPlanRebuild stage="cutting" />
             <FactoryOrderHelp cutting />
           </FactoryHelp>
@@ -47870,7 +48060,7 @@ function FactoryOperationsPanel({
             <FactoryHelp>
               <p style={fo.sectionNote}>Every size here shows the pieces marked <strong>{FACTORY_STAGE_META[prev].done}</strong>. Click a size to give pieces to someone, or <strong>{meta.icon} Give all</strong> under Total.</p>
               <p style={fo.sectionNote}>When a batch comes back, open the size and press <strong>{meta.done}</strong>. Those pieces move to the <strong>{next ? FACTORY_STAGE_META[next].label : "Ready"}</strong> tab automatically.</p>
-              {st === "kaaj" ? <p style={fo.sectionNote}><strong>No buttons on this item?</strong> Open it and press <strong>बटन नहीं — सीधे Finishing</strong>. All its pieces skip Kaaj, Button Marking and Button and go straight to the <strong>Finishing</strong> tab.</p> : null}
+              {st === "kaaj" ? <p style={fo.sectionNote}><strong>No buttons on this item?</strong> Open it and press <strong>बटन नहीं — सीधे Threading</strong>. All its pieces skip Kaaj, Button Marking and Button and go straight to the <strong>Threading</strong> tab.</p> : null}
               <FactoryPlanRebuild stage={st} />
               <FactoryOrderHelp />
             </FactoryHelp>
