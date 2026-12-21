@@ -46517,6 +46517,27 @@ function FactoryOrderTable({
   );
 }
 
+// Koku 21 Dec 2026: sizes given to the same person at the same time (and back
+// at the same time) show as ONE row — "XS 5 · S 20 · M 20 …" with the total —
+// so the popup isn't a long list of near-identical lines.
+function groupFlowRows<T extends { id: string; sz: string; qty?: number | string; name?: string; where?: string; at?: string; returnedAt?: string }>(rows: T[], when: (iso?: string) => string) {
+  const groups = new Map<string, { key: string; name?: string; where?: string; at?: string; returnedAt?: string; qty: number; sizes: { sz: string; qty: number }[] }>();
+  for (const e of rows) {
+    const k = [e.name ?? "", e.where ?? "", when(e.at), e.returnedAt ? when(e.returnedAt) : "out"].join("|");
+    let g = groups.get(k);
+    if (!g) { g = { key: `${e.id}-${e.sz}`, name: e.name, where: e.where, at: e.at, returnedAt: e.returnedAt, qty: 0, sizes: [] }; groups.set(k, g); }
+    const q = Number(e.qty) || 0;
+    g.qty += q;
+    const same = g.sizes.find((x) => x.sz === e.sz);
+    if (same) same.qty += q; else g.sizes.push({ sz: e.sz, qty: q });
+  }
+  return [...groups.values()].map((g) => {
+    const order = factorySortSizes(Object.fromEntries(g.sizes.map((x) => [x.sz, 1])));
+    g.sizes.sort((a, b) => order.indexOf(a.sz) - order.indexOf(b.sz));
+    return g;
+  });
+}
+
 // Koku 21 Dec 2026: "किसने बनाया" — the order's whole flow: who did each stage
 // (cutting, stitching, Kaaj Button, finishing …), which sizes, how many, and
 // when it was given and came back.
@@ -46566,11 +46587,11 @@ function FactoryFlowPopup({ order, history, onClose }: { order: FactoryOpsOrder;
                   <table style={{ width: "100%", borderCollapse: "collapse" }}>
                     <thead><tr><th style={th}>Who</th><th style={th}>Size</th><th style={th}>Pcs</th><th style={th}>Given</th><th style={th}>Back (Done)</th></tr></thead>
                     <tbody>
-                      {rows.filter((e) => !e.skip).map((e) => (
-                        <tr key={`${e.id}-${e.sz}`}>
+                      {groupFlowRows(rows.filter((e) => !e.skip), when).map((e) => (
+                        <tr key={e.key}>
                           <td style={{ ...td, fontWeight: 700 }}>{e.name}{e.where ? <span style={{ fontSize: 12, fontWeight: 600, color: e.where === "outside" ? "#b45309" : "#475569" }}> · {e.where === "outside" ? "Outside" : "In-house"}</span> : null}</td>
-                          <td style={td}>{e.sz}</td>
-                          <td style={td}>{e.qty}</td>
+                          <td style={td}>{e.sizes.length === 1 ? e.sizes[0].sz : e.sizes.map((x) => `${x.sz} ${x.qty}`).join(" · ")}</td>
+                          <td style={{ ...td, fontWeight: e.sizes.length > 1 ? 700 : 400 }}>{e.qty}</td>
                           <td style={td}>{when(e.at)}</td>
                           <td style={{ ...td, color: e.returnedAt ? "#166534" : "#b45309", fontWeight: 700 }}>{e.returnedAt ? when(e.returnedAt) : "अभी उनके पास"}</td>
                         </tr>
