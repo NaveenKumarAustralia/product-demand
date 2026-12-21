@@ -7365,12 +7365,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true });
   }
 
-  if (intent === "factory_import_old_ready") {
-    // Koku 22 Dec 2026: orders that went Ready the old way (diary) have no FO
-    // records, so they're in no FO tab. This brings them into FO's Ready tab
-    // by recording every stage as done ("Old (diary)" — a pass, not a real
-    // hand-over, so it never counts in speed / staff lists). The order's
-    // status is NOT changed. mode=preview lists them; mode=confirm writes.
+  if (intent === "factory_import_old_ready" || intent === "factory_import_old") {
+    // Koku 22 Dec 2026: orders moved along the old way (diary) have no FO
+    // records, so they're in no FO tab. This brings them in at the stage their
+    // status says: every earlier stage is recorded as done ("Old (diary)" — a
+    // pass, not a real hand-over, so it never counts in speed / staff lists);
+    // for "On <stage>" the pieces are shown as given to "Old (diary)" at that
+    // stage, so staff can press Done when they come back. Ready = packing done.
+    // The order's status is NOT changed. mode=preview lists them; mode=confirm writes.
+    // On Order / On Production / In Shipment aren't touched (On Production's
+    // real stage isn't known).
     if (currentUser?.role !== "superadmin") return Response.json({ ok: false, error: "Super Admin only." }, { status: 403 });
     const mode = String(form.get("mode") ?? "preview");
     const raw = Object.fromEntries(await Promise.all(FACTORY_STAGES.map(async (st) => {
@@ -7378,41 +7382,66 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const v = row?.value;
       return [st, (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as FactoryCutMap] as const;
     }))) as Record<FactoryStage, FactoryCutMap>;
+    // status → { stage, open }: "on_<stage>" = given out at that stage, "<stage>_done" = done there.
+    const target = (status: string): { stage: FactoryStage; open: boolean } | null => {
+      if (status === "ready") return { stage: "packing", open: false };
+      for (const st of FACTORY_STAGES) {
+        if (status === `on_${st}`) return (PASS_THROUGH_STAGES as readonly string[]).includes(st) ? null : { stage: st, open: true };
+        if (status === `${st}_done`) return { stage: st, open: false };
+      }
+      return null;
+    };
     const cand = await prisma.supplierOrder.findMany({
-      where: { status: "open", supplierStatus: "ready" },
-      select: { id: true, productTitle: true, supplier: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
+      where: { status: "open", supplierStatus: { notIn: ["on_order", "on_production", "in_shipment", "cancelled", ""] } },
+      select: { id: true, productTitle: true, supplier: true, supplierStatus: true, lines: { select: { variantTitle: true, qtyOrdered: true } } },
       orderBy: { id: "asc" },
     });
     const list = cand
       .filter((o) => (o.supplier ?? "").trim().toLowerCase() !== "jj")
       .filter((o) => !FACTORY_STAGES.some((st) => Object.values(raw[st][`r:${o.id}`] ?? {}).some((l) => (l ?? []).length)))
       .map((o) => {
+        const t = target(String(o.supplierStatus ?? ""));
         const bySize: Record<string, number> = {};
         for (const l of o.lines) { const sz = factoryNormalizeSize(l.variantTitle ?? ""); const q = Number(l.qtyOrdered) || 0; if (sz && q > 0) bySize[sz] = (bySize[sz] ?? 0) + q; }
-        return { id: o.id, title: o.productTitle ?? `Order #${o.id}`, bySize, pcs: Object.values(bySize).reduce((a, n) => a + n, 0) };
+        return { id: o.id, title: o.productTitle ?? `Order #${o.id}`, status: String(o.supplierStatus ?? ""), t, bySize, pcs: Object.values(bySize).reduce((a, n) => a + n, 0) };
       })
-      .filter((o) => o.pcs > 0);
-    if (mode !== "confirm") return jsonResponse({ ok: true, orders: list.map((o) => ({ id: o.id, title: o.title, pcs: o.pcs })) });
+      .filter((o) => o.t && o.pcs > 0);
+    const tabOf = (o: (typeof list)[number]) => {
+      const t = o.t!;
+      if (t.open) return FACTORY_STAGE_META[t.stage].label;
+      const next = FACTORY_STAGES[FACTORY_STAGES.indexOf(t.stage) + 1];
+      return next ? FACTORY_STAGE_META[next].label : "Ready";
+    };
+    if (mode !== "confirm") return jsonResponse({ ok: true, orders: list.map((o) => ({ id: o.id, title: o.title, pcs: o.pcs, tab: tabOf(o) })) });
     let want: Set<number> | null = null;
     try { const ids = JSON.parse(String(form.get("ids") ?? "null")); if (Array.isArray(ids)) want = new Set(ids.map(Number)); } catch { /* all */ }
     const at = new Date().toISOString();
-    // Pass-through stages (Kaaj, Button Marking, Button, Folding) fill themselves
-    // on load from the stage before, so they get no record of their own.
-    const writeStages = FACTORY_STAGES.filter((st) => !(PASS_THROUGH_STAGES as readonly string[]).includes(st));
+    const touched = new Set<FactoryStage>();
     let n = 0;
     for (const o of list) {
       if (want && !want.has(o.id)) continue;
       const key = `r:${o.id}`;
-      for (const st of writeStages) {
+      const ti = FACTORY_STAGES.indexOf(o.t!.stage);
+      for (let i = 0; i <= ti; i++) {
+        const st = FACTORY_STAGES[i];
+        const isOpen = i === ti && o.t!.open;
+        // Pass-through stages (Kaaj, Button Marking, Button, Folding) fill
+        // themselves on load from the stage before.
+        if (!isOpen && (PASS_THROUGH_STAGES as readonly string[]).includes(st)) continue;
         const byOrder: Record<string, FactoryCutEntry[]> = {};
-        for (const [sz, q] of Object.entries(o.bySize)) byOrder[sz] = [{ id: `old_diary_${st}_${sz}`, staffId: 0, name: "Old (diary)", qty: Number(q), at, by: currentUser.name, returnedAt: at, returnedBy: currentUser.name, skip: true }];
+        for (const [sz, q] of Object.entries(o.bySize)) {
+          byOrder[sz] = [isOpen
+            ? { id: `old_diary_${st}_${sz}`, staffId: 0, name: "Old (diary)", qty: Number(q), at, by: currentUser.name }
+            : { id: `old_diary_${st}_${sz}`, staffId: 0, name: "Old (diary)", qty: Number(q), at, by: currentUser.name, returnedAt: at, returnedBy: currentUser.name, skip: true }];
+        }
         raw[st][key] = byOrder;
+        touched.add(st);
       }
       n++;
     }
     if (!n) return Response.json({ ok: false, error: "Nothing to bring in." }, { status: 400 });
-    for (const st of writeStages) await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: raw[st] }, update: { value: raw[st] } });
-    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Factory Operations", entityName: "Old Ready orders", field: "Brought into FO Ready tab (status unchanged)", toValue: `${n} orders` } }).catch(() => {});
+    for (const st of touched) await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: raw[st] }, update: { value: raw[st] } });
+    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Factory Operations", entityName: "Old (diary) orders", field: "Brought into FO at their stage (status unchanged)", toValue: `${n} orders` } }).catch(() => {});
     return jsonResponse({ ok: true, imported: n });
   }
 
@@ -48108,6 +48137,7 @@ function FactoryOperationsPanel({
             </button>
           );
         })}
+        {isSuperAdmin ? <FactoryImportOldReady /> : null}
         {/* Koku (17 Dec 2026): small "Reset", only he sees it — clears the hand
             moves on the open tab and the AI re-sorts. */}
         {isSuperAdmin && (FACTORY_STAGES as readonly string[]).includes(tab) ? (
@@ -48159,7 +48189,6 @@ function FactoryOperationsPanel({
           <FactoryHelp>
             <p style={fo.sectionNote}>Pieces marked <strong>Packing Done</strong>. Pick the <strong>shipment</strong> on each row and press <strong>🚚 Put in shipment</strong>: the order becomes <strong>In Shipment</strong> on Existing Products Restock, linked to that shipment, and moves to the <strong>In Shipment</strong> tab.</p>
           </FactoryHelp>
-          {isSuperAdmin ? <FactoryImportOldReady /> : null}
           <FactoryOrderTable
             notes={notesProp}
             orders={searchOrders(byStageFilter("ready", readyPacked), data.stages.packing)}
@@ -48240,42 +48269,41 @@ function FactoryOperationsPanel({
 // Koku 22 Dec 2026: bring orders that went Ready the old way (diary, no FO
 // records) into FO's Ready tab. Preview first, then Confirm. Status unchanged.
 function FactoryImportOldReady() {
-  const f = useFetcher<{ ok: boolean; error?: string; orders?: Array<{ id: number; title: string; pcs: number }>; imported?: number }>();
+  const f = useFetcher<{ ok: boolean; error?: string; orders?: Array<{ id: number; title: string; pcs: number; tab?: string }>; imported?: number }>();
   const [open, setOpen] = useState(false);
-  const [list, setList] = useState<Array<{ id: number; title: string; pcs: number }> | null>(null);
+  const [list, setList] = useState<Array<{ id: number; title: string; pcs: number; tab?: string }> | null>(null);
   const [msg, setMsg] = useState("");
   const busy = f.state !== "idle";
   useEffect(() => {
     if (f.state !== "idle" || !f.data) return;
     if (!f.data.ok) { setMsg(`⚠️ ${f.data.error ?? "Something went wrong"}`); return; }
     if (f.data.orders) { setList(f.data.orders); setOpen(true); }
-    if (typeof f.data.imported === "number") { setOpen(false); setList(null); setMsg(`✓ ${f.data.imported} old Ready orders are now in this tab.`); }
+    if (typeof f.data.imported === "number") { setOpen(false); setList(null); setMsg(`✓ ${f.data.imported} old orders are now in their FO tabs.`); }
   }, [f.state, f.data]);
   const pcs = (list ?? []).reduce((a, o) => a + o.pcs, 0);
   return (
-    <div style={{ margin: "0 0 12px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-      <button type="button" disabled={busy} onClick={() => { setMsg(""); f.submit({ intent: "factory_import_old_ready", mode: "preview" }, { method: "post" }); }}
-        style={{ border: "1px solid #a78bfa", background: "#f5f3ff", color: "#6d28d9", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: busy ? "wait" : "pointer" }}>
-        {busy && !open ? "⏳ Checking…" : "📥 Bring old Ready orders into FO"}
-      </button>
-      <span style={{ fontSize: 12, color: "#6b7280" }}>Only you see this. Orders marked Ready the old way (diary) that aren&rsquo;t in FO yet.</span>
+    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
       {msg ? <span style={{ fontSize: 13, fontWeight: 700, color: msg.startsWith("✓") ? "#15803d" : "#b91c1c" }}>{msg}</span> : null}
+      <button type="button" disabled={busy} title="Only you see this. Orders moved along the old way (diary) that aren't in FO yet — brought in at the stage their status says." onClick={() => { setMsg(""); f.submit({ intent: "factory_import_old", mode: "preview" }, { method: "post" }); }}
+        style={{ border: "1px solid #a78bfa", background: "#f5f3ff", color: "#6d28d9", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: busy ? "wait" : "pointer", whiteSpace: "nowrap" }}>
+        {busy && !open ? "⏳ Checking…" : "📥 Old orders"}
+      </button>
       {open && list ? (
         <>
           <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 60 }} onClick={() => !busy && setOpen(false)} />
           <div style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%,-50%)", zIndex: 61, width: 620, maxWidth: "94vw", maxHeight: "80vh", display: "flex", flexDirection: "column", background: "#fff", borderRadius: 14, boxShadow: "0 20px 50px rgba(0,0,0,0.25)", padding: 18 }}>
-            <div style={{ fontSize: 18, fontWeight: 800 }}>Preview — bring {list.length} old Ready orders into FO</div>
-            <div style={{ fontSize: 13, color: "#6b7280", margin: "6px 0 12px" }}>{pcs.toLocaleString()} pcs. Each order gets every stage recorded as done (&ldquo;Old (diary)&rdquo;) so it shows in the <strong>Ready</strong> tab, ready to put in a shipment. Order status is not changed. Nothing is saved until you press Confirm.</div>
+            <div style={{ fontSize: 18, fontWeight: 800 }}>Preview — bring {list.length} old (diary) orders into FO</div>
+            <div style={{ fontSize: 13, color: "#6b7280", margin: "6px 0 12px" }}>{pcs.toLocaleString()} pcs. Each order goes to the FO tab its status says (shown on the right). Earlier stages are recorded as done (&ldquo;Old (diary)&rdquo;); &ldquo;On …&rdquo; orders show as given to &ldquo;Old (diary)&rdquo;, so press Done when they come back. Order status is not changed. On Production orders are not included. Nothing is saved until you press Confirm.</div>
             <div style={{ overflow: "auto", flex: 1, border: "1px solid #e5e7eb", borderRadius: 8 }}>
               {list.length ? list.map((o) => (
                 <div key={o.id} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "6px 10px", borderBottom: "1px solid #f1f5f9", fontSize: 13 }}>
-                  <span>{o.title} <span style={{ color: "#9ca3af" }}>#{o.id}</span></span><span style={{ fontWeight: 700 }}>{o.pcs} pcs</span>
+                  <span>{o.title} <span style={{ color: "#9ca3af" }}>#{o.id}</span></span><span style={{ whiteSpace: "nowrap" }}>{o.tab ? <span style={{ color: "#0f766e", fontWeight: 700, marginRight: 10 }}>→ {o.tab}</span> : null}<span style={{ fontWeight: 700 }}>{o.pcs} pcs</span></span>
                 </div>
-              )) : <div style={{ padding: 14, color: "#6b7280" }}>Nothing to bring in — every Ready order is already in FO.</div>}
+              )) : <div style={{ padding: 14, color: "#6b7280" }}>Nothing to bring in — every order (except On Order / On Production) is already in FO.</div>}
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 14 }}>
               <button type="button" disabled={busy} onClick={() => setOpen(false)} style={{ border: "1px solid #d1d5db", background: "#fff", borderRadius: 8, padding: "8px 16px", fontWeight: 700, cursor: "pointer" }}>Cancel</button>
-              {list.length ? <button type="button" disabled={busy} onClick={() => f.submit({ intent: "factory_import_old_ready", mode: "confirm", ids: JSON.stringify(list.map((o) => o.id)) }, { method: "post" })}
+              {list.length ? <button type="button" disabled={busy} onClick={() => f.submit({ intent: "factory_import_old", mode: "confirm", ids: JSON.stringify(list.map((o) => o.id)) }, { method: "post" })}
                 style={{ border: "none", background: "#6d28d9", color: "#fff", borderRadius: 8, padding: "8px 18px", fontWeight: 800, cursor: busy ? "wait" : "pointer" }}>{busy ? "Saving…" : `Confirm — bring ${list.length} in`}</button> : null}
             </div>
           </div>
