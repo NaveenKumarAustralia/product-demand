@@ -254,9 +254,9 @@ const readTools: ToolDef[] = [
   {
     name: "get_factory_plan",
     title: "Factory Operations daily list (FO)",
-    description: "The Factory Operations (FO) list the portal builds every morning at about 7am Adelaide: for each stage (cutting, stitching, kaaj = Kaaj Button, finishing, checking, ironing, labelling, packing) the orders top-to-bottom in the order staff should work, with sizes and pieces still to do. This is the SAME order the FO tabs show (hand-moved rows included). Use stage=cutting for today's cutting list. order_key is r:<restock order id> or c:<collection id>:<row>.",
+    description: "The Factory Operations (FO) list the portal builds every morning at about 7am Adelaide: for each stage (cutting, stitching, kaaj = Kaaj Marking, kaajsew = Kaaj, btnmark = Button Marking, button = Button, finishing, checking, ironing, labelling, packing) the orders top-to-bottom in the order staff should work, with sizes and pieces still to do. This is the SAME order the FO tabs show (hand-moved rows included). Use stage=cutting for today's cutting list. order_key is r:<restock order id> or c:<collection id>:<row>.",
     inputSchema: { type: "object", properties: {
-      stage: { type: "string", enum: ["cutting", "stitching", "kaaj", "finishing", "checking", "ironing", "labelling", "packing"] },
+      stage: { type: "string", enum: ["cutting", "stitching", "kaaj", "kaajsew", "btnmark", "button", "finishing", "checking", "ironing", "labelling", "packing"] },
       limit: { type: "integer", minimum: 1, maximum: 500 },
     }, additionalProperties: false },
     scope: "portal:read",
