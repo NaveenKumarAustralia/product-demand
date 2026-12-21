@@ -11053,6 +11053,13 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const raw = String(form.get("value") ?? "").trim().slice(0, 64);
     const newDestination = raw || null;
     updates.destination = newDestination;
+    // Undo / redo of a dated pick ("Send to AUS · Air · 30 Dec") puts the
+    // destination AND its shipment date back in one step (Koku 21 Dec 2026).
+    if (form.has("departure")) {
+      const dRaw = String(form.get("departure") ?? "");
+      const dParsed = dRaw ? parsePortalDate(dRaw) : null;
+      if (!dRaw || dParsed) updates.departureDate = dParsed;
+    }
   }
   if (intent === "update_packing_list_link") {
     const raw = String(form.get("value") ?? "").trim();
@@ -41722,6 +41729,20 @@ function OrderRow({
   const departureProp = (order as { departureDate?: string | Date | null }).departureDate ?? null;
   const [departureLocal, setDepartureLocal] = useState<string | Date | null>(departureProp);
   useEffect(() => { setDepartureLocal(departureProp); }, [String(departureProp ?? "")]);
+  // Undo / Redo of this row's destination, date or priority: show it now.
+  useEffect(() => {
+    const onReplay = (e: Event) => {
+      const f = (e as CustomEvent).detail as Record<string, string | number> | undefined;
+      if (!f || String(f.orderId) !== String(order.id)) return;
+      if (f.intent === "update_destination") {
+        setDestinationLocal(String(f.value ?? ""));
+        if (f.departure !== undefined) setDepartureLocal(f.departure ? String(f.departure) : null);
+      } else if (f.intent === "update_departure") setDepartureLocal(f.value ? String(f.value) : null);
+      else if (f.intent === "update_priority") setPriorityLocal(String(f.value ?? ""));
+    };
+    window.addEventListener("portal-undo-replayed", onReplay);
+    return () => window.removeEventListener("portal-undo-replayed", onReplay);
+  }, [order.id]);
   // Whenever a destination is set, tint the whole row and overlay a
   // translucent stamp across the first frozen cells (order date /
   // picture / name) using the per-destination palette. Hard to miss
@@ -42238,6 +42259,14 @@ function rawPushPortalStack(key: string, entry: PortalUndoEntry) {
   writeWithRetry(trimmed, payload);
 }
 
+// Destination / date / priority edits don't reload the page (rows keep them in
+// local state), so after an Undo or Redo the row is told directly what the
+// value is now — otherwise the old chip and stamp stayed on screen.
+function announcePortalReplay(fields: Record<string, string | number>) {
+  if (typeof window === "undefined") return;
+  try { window.dispatchEvent(new CustomEvent("portal-undo-replayed", { detail: fields })); } catch { /* ignore */ }
+}
+
 // Public push for a brand-new user action: goes on the undo stack AND clears the
 // redo stack (a fresh change invalidates any redo history).
 function pushPortalUndo(entry?: PortalUndoEntry | null) {
@@ -42289,6 +42318,7 @@ function submitLastPortalUndo(fetcher: ReturnType<typeof useFetcher>) {
   _portalPendingIdSync = swapped && PORTAL_CREATE_INTENTS.has(String(entry.fields.intent)) ? portalRedoStackKey() : null;
   notifyPortalUndoChanged();
   submitPortalCell(fetcher, entry.fields, null); // replay = no new push, no redo-clear
+  announcePortalReplay(entry.fields);
   if (!_portalPendingIdSync) scrollFlashOrderRow(entry.focusOrderId);
   return true;
 }
@@ -42305,6 +42335,7 @@ function submitNextPortalRedo(fetcher: ReturnType<typeof useFetcher>) {
   _portalPendingIdSync = swapped && PORTAL_CREATE_INTENTS.has(String(entry.fields.intent)) ? portalUndoStackKey() : null;
   notifyPortalUndoChanged();
   submitPortalCell(fetcher, entry.fields, null); // replay = no new push, no redo-clear
+  announcePortalReplay(entry.fields);
   if (!_portalPendingIdSync) scrollFlashOrderRow(entry.focusOrderId);
   return true;
 }
@@ -42645,12 +42676,18 @@ function RestockOptionChipDropdown({
   };
 
   const pickShipment = (dest: string, iso: string) => {
-    if (dest !== current) selectValue(dest);
-    submitPortalCell(
-      departureFetcher,
-      { intent: "update_departure", orderId, value: iso },
-      { label: "Undo shipment date", fields: { intent: "update_departure", orderId, value: depIso } },
-    );
+    // One undo step puts back BOTH the old destination and its old date —
+    // before, the date and the destination were two separate undo steps, so
+    // one Undo left the destination on (Koku 21 Dec 2026).
+    const prevDest = current ?? "";
+    if (dest !== current) { submitPortalCell(cellFetcher, { intent: updateIntent, orderId, value: dest }, null); onChange?.(dest); }
+    submitPortalCell(departureFetcher, { intent: "update_departure", orderId, value: iso }, null);
+    pushPortalUndo({
+      label: undoLabel,
+      fields: { intent: "update_destination", orderId, value: prevDest, departure: depIso },
+      redo: { intent: "update_destination", orderId, value: dest, departure: iso },
+      focusOrderId: Number(orderId) || undefined,
+    });
     onDepartureChange?.(iso);
   };
 
@@ -44237,6 +44274,14 @@ function JJOrderRow({
   // read-only. update_destination skips revalidation, hence local state.
   const [destinationLocal, setDestinationLocal] = useState((order as { destination?: string | null }).destination ?? "");
   useEffect(() => { setDestinationLocal((order as { destination?: string | null }).destination ?? ""); }, [(order as { destination?: string | null }).destination]);
+  useEffect(() => {
+    const onReplay = (e: Event) => {
+      const f = (e as CustomEvent).detail as Record<string, string | number> | undefined;
+      if (f && f.intent === "update_destination" && String(f.orderId) === String(order.id)) setDestinationLocal(String(f.value ?? ""));
+    };
+    window.addEventListener("portal-undo-replayed", onReplay);
+    return () => window.removeEventListener("portal-undo-replayed", onReplay);
+  }, [order.id]);
   const destinationOpt = restockSettings.destinationOptions.find((o) => o.value === destinationLocal);
   // Sticky style for the frozen block (matches the Td component's treatment).
   const frozenTd = (i: number): React.CSSProperties => i < frozenOffsets.length
