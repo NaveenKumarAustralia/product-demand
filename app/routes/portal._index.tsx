@@ -47640,8 +47640,19 @@ function FactoryOperationsPanel({
     FACTORY_STAGES.forEach((st, i) => {
       if (i === 0) { m[st] = { orders: cuttingOrders }; return; }
       const prev = FACTORY_STAGES[i - 1];
+      // Koku 21 Dec 2026: an order sits in a stage's tab only while it has work
+      // there — pieces still to give, or pieces given and not back yet. Once
+      // every piece is given and back it has moved on (it was also showing in
+      // every earlier tab, e.g. On Checking / Finishing Done rows in Kaaj Marking).
+      const cap = doneAt(prev);
+      const pending = (o: FactoryOpsOrder) => {
+        const bySize = data?.stages[st]?.[o.key] ?? {};
+        if (Object.values(bySize).some((l) => (l ?? []).some((e) => !e.returnedAt))) return true;
+        const c = cap(o);
+        return Object.entries(c).some(([sz, n]) => n - (bySize[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0) > 0);
+      };
       // Orders already given out at this stage first (Koku), then the priority order.
-      m[st] = { orders: factoryGroupSameProduct(factoryCuttingInProgressFirst(prioritySort(readyFor(prev), st), (o) => factoryStageInProgress(data?.stages[st][o.key])), (o) => o.productTitle), capacity: doneAt(prev) };
+      m[st] = { orders: factoryGroupSameProduct(factoryCuttingInProgressFirst(prioritySort(readyFor(prev).filter(pending), st), (o) => factoryStageInProgress(data?.stages[st][o.key])), (o) => o.productTitle), capacity: cap };
     });
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
