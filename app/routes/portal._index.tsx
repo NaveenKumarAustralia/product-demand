@@ -230,6 +230,10 @@ type FactoryOpsOrder = {
   printItems: BarcodeItem[];
   bySize: Record<string, number>;
   total: number;
+  // Restock orders: the shipment (packing list) it's in, and when it closed
+  // (shipment loaded on Shopify) — for FO In Shipment / History (Koku 21 Dec 2026).
+  packingListId?: number | null;
+  closedAt?: string | null;
 };
 // Staff come from Aisling Equation (the single place they're edited) through
 // its read-only /api/feed/staff, using the same shared key Aisling already
@@ -873,6 +877,13 @@ type FactoryOpsData = {
   aiPlan: { builtAt: string; forDate: string; ai: boolean; stages: Record<string, FactoryAiRank[]> } | null;
   partners?: { links: Array<{ token: string; name: string }>; progress: PartnerProgress; collections?: PartnerCollections; fabric?: PartnerFabric; boxes?: PartnerBoxes; packingLists?: Array<{ id: number; title: string }> };
   attendance?: { token: string; pin: string; registered: number[]; today: Array<{ staffId: number; name: string; at: string; kind: "in" | "out"; pin?: boolean }>; shifts: Record<string, { start: string; end: string }>; pins: Record<string, string> };
+  // Koku 21 Dec 2026: Ready → In Shipment → History.
+  // Shipments (packing lists) that can still take goods, plus the names of
+  // every shipment an order on these pages is in.
+  shipments?: { open: Array<{ id: number; title: string }>; names: Record<string, string> };
+  // Orders whose shipment was loaded on Shopify (closed) and that went through
+  // FO — kept with their whole FO record (who did what), newest first.
+  history?: FactoryOpsOrder[];
 };
 
 const AISLING_BASE_URL = (process.env.AISLING_URL || "https://web-production-b7ad1.up.railway.app").replace(/\/+$/, "");
@@ -947,6 +958,49 @@ async function factoryCostLookup() {
   const sheets = await loadManualFabricSheetsForAction();
   return buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(sheets)));
 }
+type FoRowRaw = {
+  id: number; productId: string; productTitle: string; productImageUrl: string | null;
+  supplier: string; supplierStatus: string; priority: string | null; destination: string | null;
+  productionDate: Date | null; eta: Date | null; departureDate: Date | null; fabricName: string | null;
+  packingListId?: number | null; updatedAt?: Date | null;
+  lines: Array<{ variantTitle: string; qtyOrdered: number; sku: string | null; barcode: string | null }>;
+};
+function foOrderFromRestock(o: FoRowRaw): FactoryOpsOrder {
+  const bySize: Record<string, number> = {};
+  for (const l of o.lines ?? []) {
+    const size = factoryNormalizeSize(l.variantTitle ?? "");
+    const qty = Number(l.qtyOrdered) || 0;
+    if (!size || qty <= 0) continue;
+    bySize[size] = (bySize[size] ?? 0) + qty;
+  }
+  const total = Object.values(bySize).reduce((s, n) => s + n, 0);
+  return {
+    id: o.id,
+    key: `r:${o.id}`,
+    source: "restock" as const,
+    collectionId: null,
+    collectionName: null,
+    productId: o.productId ?? "",
+    productTitle: o.productTitle ?? "",
+    productImageUrl: o.productImageUrl ?? null,
+    supplier: o.supplier ?? "",
+    supplierStatus: o.supplierStatus ?? "on_order",
+    priority: o.priority ?? null,
+    destination: o.destination ?? null,
+    productionDate: o.productionDate ? o.productionDate.toISOString() : null,
+    eta: o.eta ? o.eta.toISOString() : null,
+    departureDate: o.departureDate ? o.departureDate.toISOString() : null,
+    fabricName: o.fabricName ?? null,
+    fabricImageUrl: null,
+    printItems: (o.lines ?? []).map((l) => ({ label: l.variantTitle, sku: l.sku ?? "", barcode: l.barcode ?? "", qty: l.qtyOrdered })),
+    skus: (o.lines ?? []).map((l) => String(l.sku ?? "").trim()).filter(Boolean),
+    barcodes: (o.lines ?? []).map((l) => String(l.barcode ?? "").trim()).filter(Boolean),
+    bySize,
+    total,
+    packingListId: o.packingListId ?? null,
+    closedAt: o.updatedAt ? o.updatedAt.toISOString() : null,
+  };
+}
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
@@ -990,52 +1044,14 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     select: {
       id: true, productId: true, productTitle: true, productImageUrl: true,
       supplier: true, supplierStatus: true, priority: true, destination: true,
-      productionDate: true, eta: true, departureDate: true, fabricName: true,
+      productionDate: true, eta: true, departureDate: true, fabricName: true, packingListId: true, updatedAt: true,
       lines: { select: { variantTitle: true, qtyOrdered: true, sku: true, barcode: true } },
     },
     orderBy: { updatedAt: "desc" },
-  }).catch(() => [] as Array<{
-    id: number; productId: string; productTitle: string; productImageUrl: string | null;
-    supplier: string; supplierStatus: string; priority: string | null; destination: string | null;
-    productionDate: Date | null; eta: Date | null; departureDate: Date | null; fabricName: string | null;
-    lines: Array<{ variantTitle: string; qtyOrdered: number; sku: string | null; barcode: string | null }>;
-  }>);
+  }).catch(() => [] as FoRowRaw[]);
   // Same split as the restock pages: JJ orders are made by JJ, not our factory.
   const factoryRows = rows.filter((o: { supplier: string }) => (o.supplier ?? "").trim().toLowerCase() !== "jj");
-  const orders: FactoryOpsOrder[] = factoryRows.map((o) => {
-    const bySize: Record<string, number> = {};
-    for (const l of o.lines ?? []) {
-      const size = factoryNormalizeSize(l.variantTitle ?? "");
-      const qty = Number(l.qtyOrdered) || 0;
-      if (!size || qty <= 0) continue;
-      bySize[size] = (bySize[size] ?? 0) + qty;
-    }
-    const total = Object.values(bySize).reduce((s, n) => s + n, 0);
-    return {
-      id: o.id,
-      key: `r:${o.id}`,
-      source: "restock" as const,
-      collectionId: null,
-      collectionName: null,
-      productId: o.productId ?? "",
-      productTitle: o.productTitle ?? "",
-      productImageUrl: o.productImageUrl ?? null,
-      supplier: o.supplier ?? "",
-      supplierStatus: o.supplierStatus ?? "on_order",
-      priority: o.priority ?? null,
-      destination: o.destination ?? null,
-      productionDate: o.productionDate ? o.productionDate.toISOString() : null,
-      eta: o.eta ? o.eta.toISOString() : null,
-      departureDate: o.departureDate ? o.departureDate.toISOString() : null,
-      fabricName: o.fabricName ?? null,
-      fabricImageUrl: null,
-      printItems: (o.lines ?? []).map((l: { variantTitle: string; sku: string | null; barcode: string | null; qtyOrdered: number }) => ({ label: l.variantTitle, sku: l.sku ?? "", barcode: l.barcode ?? "", qty: l.qtyOrdered })),
-      skus: (o.lines ?? []).map((l: { sku: string | null }) => String(l.sku ?? "").trim()).filter(Boolean),
-      barcodes: (o.lines ?? []).map((l: { barcode: string | null }) => String(l.barcode ?? "").trim()).filter(Boolean),
-      bySize,
-      total,
-    };
-  });
+  const orders: FactoryOpsOrder[] = factoryRows.map((o: FoRowRaw) => foOrderFromRestock(o));
 
   // Collection products whose STATUS is On Order (or further along). Rows
   // already linked to an open restock order show once, through that order.
@@ -1276,7 +1292,31 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     }
   } catch (e) { console.warn("[FO before-FO cleanup] skipped:", e); }
   // Orders with no quantities at all are empty rows — leave them out.
-  return { orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: await stagesPromise, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
+  // Koku 21 Dec 2026: In Shipment / History.
+  const stagesNow = await stagesPromise;
+  const foKeys = new Set<string>();
+  for (const st of FACTORY_STAGES) for (const [k, bySize] of Object.entries(stagesNow[st] ?? {})) if (Object.values(bySize ?? {}).some((l) => Array.isArray(l) && l.length)) foKeys.add(k);
+  const historyRows = await prisma.supplierOrder.findMany({
+    where: { status: "closed", NOT: { supplier: "JJ" } },
+    select: {
+      id: true, productId: true, productTitle: true, productImageUrl: true,
+      supplier: true, supplierStatus: true, priority: true, destination: true,
+      productionDate: true, eta: true, departureDate: true, fabricName: true, packingListId: true, updatedAt: true,
+      lines: { select: { variantTitle: true, qtyOrdered: true, sku: true, barcode: true } },
+    },
+    orderBy: { updatedAt: "desc" },
+    take: 3000,
+  }).catch(() => [] as FoRowRaw[]);
+  const history = (historyRows as FoRowRaw[]).filter((o) => foKeys.has(`r:${o.id}`) && (o.supplier ?? "").trim().toLowerCase() !== "jj").map(foOrderFromRestock);
+  const plIds = new Set<number>();
+  for (const o of [...orders, ...history]) if (o.packingListId) plIds.add(o.packingListId);
+  const [openLists, namedLists] = await Promise.all([
+    prisma.packingList.findMany({ where: { status: "still_packing", hiddenAt: null, masterInventoryLoadedAt: null }, select: { id: true, title: true, invoiceNumber: true }, orderBy: { id: "desc" }, take: 30 }).catch(() => [] as Array<{ id: number; title: string; invoiceNumber: string | null }>),
+    plIds.size ? prisma.packingList.findMany({ where: { id: { in: [...plIds] } }, select: { id: true, title: true, invoiceNumber: true } }).catch(() => [] as Array<{ id: number; title: string; invoiceNumber: string | null }>) : Promise.resolve([] as Array<{ id: number; title: string; invoiceNumber: string | null }>),
+  ]);
+  const plName = (l: { id: number; title: string; invoiceNumber: string | null }) => (l.title || l.invoiceNumber || `#${l.id}`);
+  const shipments = { open: openLists.map((l) => ({ id: l.id, title: plName(l) })), names: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), plName(l)])) };
+  return { shipments, history, orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: stagesNow, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
 
 // "Remi Pant Evening Blue - Tall" → "Remi Pant Evening Blue"; "" when the name
@@ -7265,6 +7305,32 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       }
     } catch { /* fine */ }
     return jsonResponse({ ok: true });
+  }
+
+  if (intent === "factory_put_in_shipment") {
+    // Koku 21 Dec 2026: FO Ready → pick the shipment (packing list) → the
+    // restock order becomes In Shipment and is linked to that shipment, same
+    // as doing it by hand on Existing Products Restock.
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const orderKey = String(form.get("orderKey") ?? "").trim();
+    const listId = Number(form.get("packingListId"));
+    if (!orderKey.startsWith("r:")) return Response.json({ ok: false, error: "Only Existing Products Restock orders can go into a shipment from here. Create this product in Shopify first." }, { status: 400 });
+    const orderId = Number(orderKey.slice(2));
+    if (!orderId || !listId) return Response.json({ ok: false, error: "Pick a shipment." }, { status: 400 });
+    const [order, list] = await Promise.all([
+      prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplier: true, supplierStatus: true, productTitle: true, packingListId: true } }),
+      prisma.packingList.findUnique({ where: { id: listId }, select: { id: true, title: true, invoiceNumber: true, masterInventoryLoadedAt: true } }),
+    ]);
+    if (!order || order.status !== "open") return Response.json({ ok: false, error: "Order not found." }, { status: 404 });
+    if ((order.supplier ?? "").trim().toUpperCase() === "JJ") return Response.json({ ok: false, error: "JJ orders aren't handled here." }, { status: 400 });
+    if (!list) return Response.json({ ok: false, error: "Shipment not found." }, { status: 404 });
+    if (list.masterInventoryLoadedAt) return Response.json({ ok: false, error: "That shipment is already loaded on Shopify." }, { status: 400 });
+    const cur = order.supplierStatus ?? "";
+    if (!(cur === "ready" || cur === "in_shipment" || factoryStatusRank(cur, true) !== null)) return Response.json({ ok: false, error: "This order isn't in the factory flow." }, { status: 400 });
+    await prisma.supplierOrder.update({ where: { id: orderId }, data: { supplierStatus: "in_shipment", packingListId: listId } });
+    const listName = list.title || list.invoiceNumber || `#${list.id}`;
+    await prisma.activityLog.create({ data: { userName: currentUser.name, action: "Updated", entity: "Restock Order", entityId: String(orderId), entityName: order.productTitle ?? `Order #${orderId}`, field: "Status (put in shipment in Factory Operations)", toValue: `in_shipment · ${listName}` } }).catch(() => {});
+    return jsonResponse({ ok: true, shipment: listName });
   }
 
   if (intent === "factory_kaaj_skip") {
@@ -47509,10 +47575,24 @@ function FactoryOperationsPanel({
     <div style={fo.wrap}>
       {titleCountNode}
       <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
-      {/* Koku 21 Dec 2026: Styles / Staff / Reset sit on their own, top right,
-          small; the stages get their own coloured bar below (may wrap to two
+      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 8, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12 }}>
+        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff").map((t) => {
+          const active = t.id === tab;
+          let badge = 0;
+          if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
+          else if (t.id === "ready") badge = readyPacked.length;
+          return (
+            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
+              style={{ border: "none", font: "inherit", fontSize: 14, fontWeight: 700, borderRadius: 8, padding: "8px 14px", cursor: "pointer", whiteSpace: "nowrap", background: active ? "#0d9488" : "transparent", color: active ? "#fff" : "#134e4a", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
+              {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.25)" : "#ccfbf1", color: active ? "#fff" : "#0f766e" }}>{badge}</span> : null}
+            </button>
+          );
+        })}
+      </div>
+      {/* Koku 21 Dec 2026: Styles / Staff / Reset sit on their own, small, right
+          under the stages bar (Koku: below, not above); the stages get their own coloured bar below (may wrap to two
           lines on a small screen — that's fine). */}
-      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "4px 0 8px" }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "0 0 18px" }}>
         {FACTORY_TABS.filter((t) => t.id === "styles" || t.id === "staff").map((t) => {
           const active = t.id === tab;
           return (
@@ -47533,20 +47613,6 @@ function FactoryOperationsPanel({
             style={{ border: "1px solid #fca5a5", background: "#fff", color: "#b91c1c", borderRadius: 8, padding: "5px 12px", fontSize: 13, fontWeight: 700, cursor: resettingAll ? "wait" : "pointer", whiteSpace: "nowrap" }}
           >{resettingAll ? "⏳ Reset…" : "↺ Reset"}</button>
         ) : null}
-      </div>
-      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: 8, marginBottom: 18, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12 }}>
-        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff").map((t) => {
-          const active = t.id === tab;
-          let badge = 0;
-          if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
-          else if (t.id === "ready") badge = readyPacked.length;
-          return (
-            <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
-              style={{ border: "none", font: "inherit", fontSize: 14, fontWeight: 700, borderRadius: 8, padding: "8px 14px", cursor: "pointer", whiteSpace: "nowrap", background: active ? "#0d9488" : "transparent", color: active ? "#fff" : "#134e4a", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
-              {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.25)" : "#ccfbf1", color: active ? "#fff" : "#0f766e" }}>{badge}</span> : null}
-            </button>
-          );
-        })}
       </div>
 
       {tab === "cutting" ? (
