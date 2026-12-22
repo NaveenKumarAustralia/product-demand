@@ -5,10 +5,11 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 // Each head gets their own preset points (Settings → Users, one per line) and can
 // add their own extra points too ("+ अपनी बात जोड़ो"). Data: /api/daily-reports.
 
-type Answer = { q: string; a: string; own?: boolean };
+type Answer = { q: string; a: string; own?: boolean; audio?: string[] };
 type Report = { id: string; userId: string; userName: string; date: string; at: string; createdAt: string; answers?: Answer[] };
 type Me = { id: string; name: string; canSend: boolean; canSeeAll: boolean; points: string[] };
-type Row = { key: string; q: string; a: string; own: boolean };
+type Clip = { id?: string; url: string; data?: string };
+type Row = { key: string; q: string; a: string; own: boolean; clips: Clip[] };
 
 function prettyDate(d: string) {
   const dt = new Date(`${d}T00:00:00`);
@@ -35,7 +36,7 @@ const POINT_EN: Record<string, string> = {
 const T = {
   hi: {
     title: "आज की रिपोर्ट",
-    intro: "रिपोर्ट Koku और Girish को जाएगी। जिस point में आज कुछ बताने को नहीं है, उसे खाली छोड़ दो। कुछ और बताना हो तो नीचे \"+ अपनी बात जोड़ो\" दबाओ। 🎤 दबाकर बोलकर भी लिख सकते हो।",
+    intro: "रिपोर्ट Koku और Girish को जाएगी। जिस point में आज कुछ बताने को नहीं है, उसे खाली छोड़ दो। कुछ और बताना हो तो नीचे \"+ अपनी बात जोड़ो\" दबाओ। 🎤 दबाकर बोलो — बोला हुआ लिख जाएगा और आवाज़ भी report के साथ जाएगी। बोलना खत्म हो तो ⏹ दबाओ।",
     already: " आज की रिपोर्ट भेजी जा चुकी है — बदलकर दोबारा भेज सकते हो।",
     ownPh: "किस बारे में? (जैसे: मशीन, नया स्टाफ…)",
     addOwn: "+ अपनी बात जोड़ो",
@@ -45,10 +46,12 @@ const T = {
     all: "सारी रिपोर्ट", mine: "मेरी पुरानी रिपोर्ट", allHeads: "सारे हेड", none: "अभी कोई रिपोर्ट नहीं।",
     other: "और बात", sentAt: "भेजी",
     mic: "बोलकर लिखो", micStop: "रुको", listening: "सुन रहे हैं… बोलो", noMic: "इस browser में बोलकर लिखना नहीं चलता। Chrome में खोलो, या फ़ोन के keyboard वाला 🎤 दबाओ।",
+    noMicText: "इस browser में बोला हुआ अपने आप लिखा नहीं जाएगा, पर आवाज़ record होकर report के साथ जाएगी।",
+    voice: "आवाज़", removeClip: "हटाओ",
   },
   en: {
     title: "Today's report",
-    intro: "The report goes to Koku and Girish. Leave a point empty if there's nothing to say today. To add something else, press \"+ Add your own point\" below. Press 🎤 to write by speaking.",
+    intro: "The report goes to Koku and Girish. Leave a point empty if there's nothing to say today. To add something else, press \"+ Add your own point\" below. Press 🎤 and speak — your words are written and your voice goes with the report too. Press ⏹ when done.",
     already: " Today's report is already sent — you can change it and send again.",
     ownPh: "About what? (e.g. machine, new staff…)",
     addOwn: "+ Add your own point",
@@ -58,6 +61,8 @@ const T = {
     all: "All reports", mine: "My past reports", allHeads: "All heads", none: "No reports yet.",
     other: "Other", sentAt: "sent",
     mic: "Speak to write", micStop: "Stop", listening: "Listening… speak now", noMic: "Speaking to write doesn't work in this browser. Open it in Chrome, or use the 🎤 on your phone's keyboard.",
+    noMicText: "This browser can't turn speech into text, but your voice is recorded and goes with the report.",
+    voice: "Voice", removeClip: "Remove",
   },
 } as const;
 const pointLabel = (q: string, lang: Lang) => (lang === "en" ? POINT_EN[q] ?? q : q);
@@ -69,6 +74,7 @@ function speechCtor(): (new () => SpeechRec) | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
+const audioUrl = (id: string) => `/api/daily-reports?audio=${encodeURIComponent(id)}`;
 let keySeq = 0;
 const newKey = () => `k${++keySeq}`;
 
@@ -83,7 +89,7 @@ function withTags(text: string) {
 }
 
 function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boolean; highlight?: boolean; lang: Lang }) {
-  const rows = (r.answers ?? []).filter((x) => x.a.trim());
+  const rows = (r.answers ?? []).filter((x) => x.a.trim() || (x.audio ?? []).length);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (highlight) ref.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }, [highlight]);
   return (
@@ -96,7 +102,8 @@ function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boo
       {rows.map((x, i) => (
         <div key={i}>
           <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>{x.q ? pointLabel(x.q, lang) : T[lang].other}</div>
-          <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{withTags(x.a)}</div>
+          {x.a ? <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{withTags(x.a)}</div> : null}
+          {(x.audio ?? []).map((id) => <audio key={id} controls preload="none" src={audioUrl(id)} style={{ display: "block", marginTop: 6, height: 36, maxWidth: "100%" }} />)}
         </div>
       ))}
     </div>
@@ -104,11 +111,12 @@ function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boo
 }
 
 function buildRows(points: string[], saved?: Answer[]): Row[] {
-  const rows: Row[] = points.map((q) => ({ key: newKey(), q, a: "", own: false }));
+  const rows: Row[] = points.map((q) => ({ key: newKey(), q, a: "", own: false, clips: [] }));
   for (const s of saved ?? []) {
+    const clips = (s.audio ?? []).map((id) => ({ id, url: audioUrl(id) }));
     const hit = !s.own ? rows.find((r) => !r.own && r.q === s.q) : undefined;
-    if (hit) hit.a = s.a;
-    else rows.push({ key: newKey(), q: s.q, a: s.a, own: true });
+    if (hit) { hit.a = s.a; hit.clips = clips; }
+    else rows.push({ key: newKey(), q: s.q, a: s.a, own: true, clips });
   }
   return rows;
 }
@@ -124,14 +132,46 @@ export function DailyReportsPage() {
   const [micKey, setMicKey] = useState<string | null>(null);
   const [micNote, setMicNote] = useState("");
   const recRef = useRef<SpeechRec | null>(null);
-  const stopMic = () => { try { recRef.current?.stop(); } catch { /* ignore */ } recRef.current = null; setMicKey(null); };
-  useEffect(() => () => { try { recRef.current?.stop(); } catch { /* ignore */ } }, []);
+  // The voice itself is recorded too, so it can be played back in the report.
+  const mediaRef = useRef<{ rec: MediaRecorder; stream: MediaStream } | null>(null);
+  const stopRecorder = () => {
+    const m = mediaRef.current; mediaRef.current = null;
+    if (m) { try { if (m.rec.state !== "inactive") m.rec.stop(); } catch { /* ignore */ } }
+  };
+  const startRecorder = async (key: string) => {
+    try {
+      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") return;
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const type = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((t) => { try { return MediaRecorder.isTypeSupported(t); } catch { return false; } });
+      const rec = type ? new MediaRecorder(stream, { mimeType: type, audioBitsPerSecond: 32000 }) : new MediaRecorder(stream);
+      const chunks: Blob[] = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+      rec.onstop = () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(chunks, { type: rec.mimeType || type || "audio/webm" });
+        if (blob.size < 1500) return;
+        const url = URL.createObjectURL(blob);
+        const fr = new FileReader();
+        fr.onload = () => {
+          const data = String(fr.result ?? "");
+          setSavedMsg("");
+          setRows((rs) => rs.map((r) => r.key === key ? { ...r, clips: [...r.clips, { url, data }] } : r));
+        };
+        fr.readAsDataURL(blob);
+      };
+      rec.start();
+      mediaRef.current = { rec, stream };
+    } catch { /* no mic permission: speech-to-text may still work */ }
+  };
+  const stopMic = () => { try { recRef.current?.stop(); } catch { /* ignore */ } recRef.current = null; stopRecorder(); setMicKey(null); };
+  useEffect(() => () => { try { recRef.current?.stop(); } catch { /* ignore */ } try { mediaRef.current?.rec.stop(); } catch { /* ignore */ } }, []);
   const startMic = (key: string) => {
     if (micKey === key) { stopMic(); return; }
     stopMic();
     const Ctor = speechCtor();
-    if (!Ctor) { setMicNote(T[lang].noMic); return; }
-    setMicNote("");
+    setMicNote(Ctor ? "" : T[lang].noMicText);
+    void startRecorder(key);
+    if (!Ctor) { setMicKey(key); return; }
     const rec = new Ctor();
     rec.lang = lang === "hi" ? "hi-IN" : "en-IN";
     rec.continuous = true;
@@ -144,11 +184,13 @@ export function DailyReportsPage() {
       setSavedMsg("");
       setRows((rs) => rs.map((r) => r.key === key ? { ...r, a: `${r.a}${r.a && !/\s$/.test(r.a) ? " " : ""}${text}` } : r));
     };
-    rec.onend = () => { if (recRef.current === rec) { recRef.current = null; setMicKey(null); } };
-    rec.onerror = () => { if (recRef.current === rec) { recRef.current = null; setMicKey(null); } };
+    // Speech recognition can end by itself after a pause; restart it while the
+    // person is still recording, so the words keep coming.
+    rec.onend = () => { if (recRef.current === rec) { if (mediaRef.current) { try { rec.start(); } catch { recRef.current = null; } } else { recRef.current = null; setMicKey(null); } } };
+    rec.onerror = () => { /* keep recording the voice; words may stop */ };
     recRef.current = rec;
     setMicKey(key);
-    try { rec.start(); } catch { stopMic(); }
+    try { rec.start(); } catch { recRef.current = null; }
   };
   const [openReport] = useState<string>(() => (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("report") ?? "" : ""));
   const [error, setError] = useState("");
@@ -185,7 +227,7 @@ export function DailyReportsPage() {
   }, [shown]);
 
   const setRow = (key: string, patch: Partial<Row>) => { setSavedMsg(""); setRows((rs) => rs.map((r) => r.key === key ? { ...r, ...patch } : r)); };
-  const addOwn = () => { setSavedMsg(""); setRows((rs) => [...rs, { key: newKey(), q: "", a: "", own: true }]); };
+  const addOwn = () => { setSavedMsg(""); setRows((rs) => [...rs, { key: newKey(), q: "", a: "", own: true, clips: [] }]); };
   const tagWord = (name: string) => `@${name.split(/\s+/)[0]}`;
   const addTag = (name: string) => {
     setSavedMsg("");
@@ -207,12 +249,16 @@ export function DailyReportsPage() {
     stopMic();
     setSaving(true); setSavedMsg("");
     const fd = new FormData();
-    fd.set("answers", JSON.stringify(rows.map((r) => ({ q: r.q.trim(), a: r.a, ...(r.own ? { own: true } : {}) }))));
+    fd.set("answers", JSON.stringify(rows.map((r) => ({
+      q: r.q.trim(), a: r.a, ...(r.own ? { own: true } : {}),
+      audio: r.clips.filter((c) => c.id).map((c) => c.id),
+      audioNew: r.clips.filter((c) => !c.id && c.data).map((c) => c.data),
+    }))));
     try {
       const res = await fetch("/api/daily-reports", { method: "POST", body: fd, credentials: "same-origin" });
       const j = await res.json();
       if (!res.ok) setSavedMsg(`⚠️ ${j.error || "Could not send"}`);
-      else { setSavedMsg(j.updated ? T[lang].updated : T[lang].sent); await load(false); }
+      else { setSavedMsg(j.updated ? T[lang].updated : T[lang].sent); await load(true); }
     } catch { setSavedMsg("⚠️ Could not send — check internet and try again"); }
     setSaving(false);
   };
@@ -220,7 +266,7 @@ export function DailyReportsPage() {
   if (error) return <div style={{ ...card, color: "#b91c1c" }}>{error}</div>;
   if (!data) return <div style={{ padding: 20, color: "#6b7280" }}>Loading…</div>;
 
-  const filled = rows.some((r) => r.a.trim());
+  const filled = rows.some((r) => r.a.trim() || r.clips.length);
   const langBtn = (v: Lang, label: string) => (
     <button key={v} type="button" onClick={() => { stopMic(); setLang(v); }}
       style={{ border: "none", padding: "8px 22px", fontSize: 15, fontWeight: 700, cursor: "pointer", background: lang === v ? "#0f766e" : "transparent", color: lang === v ? "#fff" : "#0f766e", borderRadius: 999 }}>{label}</button>
@@ -261,6 +307,14 @@ export function DailyReportsPage() {
                 </button>
               </div>
               {micKey === r.key && <span style={{ fontSize: 12, fontWeight: 700, color: "#dc2626" }}>● {t.listening}</span>}
+              {r.clips.map((c, ci) => (
+                <div key={c.url} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>🔊 {t.voice} {ci + 1}</span>
+                  <audio controls preload="none" src={c.url} style={{ height: 34, flex: 1, maxWidth: 420 }} />
+                  <button type="button" onClick={() => { setSavedMsg(""); setRows((rs) => rs.map((x) => x.key === r.key ? { ...x, clips: x.clips.filter((_, j) => j !== ci) } : x)); }}
+                    style={{ background: "none", border: "1px solid #e5e7eb", borderRadius: 6, padding: "2px 8px", cursor: "pointer", color: "#9ca3af", fontSize: 12 }}>{t.removeClip}</button>
+                </div>
+              ))}
               {(() => {
                 if (focusKey !== r.key) return null;
                 const qy = atQuery(r.a);
@@ -294,7 +348,7 @@ export function DailyReportsPage() {
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             <button
               type="button"
-              disabled={saving || !filled}
+              disabled={saving || !filled || micKey !== null}
               onClick={submit}
               style={{ background: filled ? "#0f766e" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "10px 20px", fontSize: 15, fontWeight: 700, cursor: filled ? "pointer" : "default" }}
             >

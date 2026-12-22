@@ -22,7 +22,11 @@ export const DEFAULT_DAILY_REPORT_POINTS = [
   "कल का प्लान",
   "सुझाव",
 ];
-export type DailyReportAnswer = { q: string; a: string; own?: boolean };
+export type DailyReportAnswer = { q: string; a: string; own?: boolean; audio?: string[] };
+// Voice recordings (Koku 22 Dec 2026): each clip is stored on its own key so the
+// reports list stays small; played back via GET /api/daily-reports?audio=<id>.
+const AUDIO_KEY = (id: string) => `daily-report-audio:${id}`;
+const MAX_CLIP_CHARS = 6_000_000; // ~4.5 MB audio
 export type DailyReport = {
   id: string;
   userId: string;
@@ -81,6 +85,18 @@ function canSeeAll(u: RawUser) {
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const u = await currentUser(request);
   if (!u) return Response.json({ error: "Please log in" }, { status: 401 });
+  const audioId = new URL(request.url).searchParams.get("audio");
+  if (audioId) {
+    if (!/^[A-Za-z0-9_-]{6,80}$/.test(audioId)) return new Response("Not found", { status: 404 });
+    const row = await prisma.portalSetting.findUnique({ where: { key: AUDIO_KEY(audioId) }, select: { value: true } });
+    const v = (row?.value ?? null) as { userId?: string; data?: string } | null;
+    if (!v?.data) return new Response("Not found", { status: 404 });
+    if (!canSeeAll(u) && v.userId !== u.id) return new Response("No access", { status: 403 });
+    const m = /^data:([^;,]+)[^,]*;base64,(.*)$/s.exec(v.data);
+    if (!m) return new Response("Bad audio", { status: 500 });
+    const bytes = Buffer.from(m[2], "base64");
+    return new Response(bytes, { headers: { "Content-Type": m[1], "Content-Length": String(bytes.length), "Cache-Control": "private, max-age=86400" } });
+  }
   if (!canSeeAll(u) && !u.canSendDailyReport) return Response.json({ error: "No access" }, { status: 403 });
   const all = await loadReports();
   const visible = canSeeAll(u) ? all : all.filter((r) => r.userId === u.id);
@@ -111,11 +127,23 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   try {
     const raw = JSON.parse(String(form.get("answers") ?? "[]"));
     if (Array.isArray(raw)) {
-      answers = raw.slice(0, 40).map((x) => ({
-        q: String(x?.q ?? "").trim().slice(0, 300),
-        a: String(x?.a ?? "").trim().slice(0, 4000),
-        ...(x?.own ? { own: true } : {}),
-      })).filter((x) => x.a);
+      const out: DailyReportAnswer[] = [];
+      for (const x of raw.slice(0, 40)) {
+        const audio: string[] = Array.isArray(x?.audio) ? x.audio.map(String).filter((id: string) => /^[A-Za-z0-9_-]{6,80}$/.test(id)).slice(0, 10) : [];
+        // New clips arrive as data URLs; each is saved on its own key.
+        const fresh: unknown[] = Array.isArray(x?.audioNew) ? x.audioNew.slice(0, 10) : [];
+        for (const d of fresh) {
+          const data = String(d ?? "");
+          if (!/^data:audio\//.test(data) || data.length > MAX_CLIP_CHARS) continue;
+          const id = `${u.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 12)}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+          await prisma.portalSetting.create({ data: { key: AUDIO_KEY(id), value: { userId: u.id, at: new Date().toISOString(), data } } });
+          audio.push(id);
+        }
+        const a = String(x?.a ?? "").trim().slice(0, 4000);
+        if (!a && !audio.length) continue;
+        out.push({ q: String(x?.q ?? "").trim().slice(0, 300), a, ...(x?.own ? { own: true } : {}), ...(audio.length ? { audio } : {}) });
+      }
+      answers = out;
     }
   } catch { /* empty */ }
   if (!answers.length) return Response.json({ error: "Report is empty" }, { status: 400 });
