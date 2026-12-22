@@ -306,7 +306,10 @@ const factoryDoneStatus = (st: FactoryStage) => (st === "packing" ? "ready" : `$
 // Where a status sits in the factory flow: On Order -1, On Cutting 0,
 // Cutting Done 1, On Stitching 2 … null = not a factory-flow status.
 function factoryStatusRank(status: string, blankOk = false): number | null {
-  if (status === "on_order" || (blankOk && status === "")) return -1;
+  // Koku 22 Dec 2026: "On Production" (old generic status) counts as before
+  // cutting too, so an order given out in FO moves on from it (Esta Corduroy
+  // Pants Teal - Tall sat at On Production while on stitching).
+  if (status === "on_order" || status === "on_production" || (blankOk && status === "")) return -1;
   for (let i = 0; i < FACTORY_STAGES.length; i++) {
     if (status === `on_${FACTORY_STAGES[i]}`) return 2 * i;
     if (FACTORY_STAGES[i] !== "packing" && status === `${FACTORY_STAGES[i]}_done`) return 2 * i + 1;
