@@ -39,7 +39,7 @@ const T = {
     already: " आज की रिपोर्ट भेजी जा चुकी है — बदलकर दोबारा भेज सकते हो।",
     ownPh: "किस बारे में? (जैसे: मशीन, नया स्टाफ…)",
     addOwn: "+ अपनी बात जोड़ो",
-    tagHint: "कोई बात ज़रूर पढ़वानी है? जिस point में लिखा है उसमें click करो, फिर नाम दबाओ — उन्हें notification जाएगा:",
+    tagHint: "कोई बात ज़रूर पढ़वानी है? उस point के box में @ लिखो और नाम चुनो, या यहाँ नाम दबाओ। उन्हें notification जाएगा:",
     send: "रिपोर्ट भेजो", update: "रिपोर्ट अपडेट करो", sending: "भेज रहे हैं…",
     sent: "✓ रिपोर्ट भेज दी गई", updated: "✓ रिपोर्ट अपडेट हो गई",
     all: "सारी रिपोर्ट", mine: "मेरी पुरानी रिपोर्ट", allHeads: "सारे हेड", none: "अभी कोई रिपोर्ट नहीं।",
@@ -52,7 +52,7 @@ const T = {
     already: " Today's report is already sent — you can change it and send again.",
     ownPh: "About what? (e.g. machine, new staff…)",
     addOwn: "+ Add your own point",
-    tagHint: "Need someone to read something? Click in that point, then press a name — they get a notification:",
+    tagHint: "Need someone to read something? Type @ in that point's box and pick the name, or press a name here. They get a notification:",
     send: "Send report", update: "Update report", sending: "Sending…",
     sent: "✓ Report sent", updated: "✓ Report updated",
     all: "All reports", mine: "My past reports", allHeads: "All heads", none: "No reports yet.",
@@ -195,6 +195,12 @@ export function DailyReportsPage() {
       return rs.map((r) => r.key === key ? { ...r, a: `${r.a}${r.a && !/\s$/.test(r.a) ? " " : ""}${tagWord(name)} ` } : r);
     });
   };
+  // Typing "@" in a box opens a list of names (the report readers) to pick.
+  const atQuery = (text: string): string | null => { const m = /(^|\s)@([^\s@]*)$/.exec(text); return m ? m[2].toLowerCase() : null; };
+  const pickTag = (key: string, name: string) => {
+    setSavedMsg("");
+    setRows((rs) => rs.map((r) => r.key === key ? { ...r, a: r.a.replace(/@([^\s@]*)$/, `${tagWord(name)} `) } : r));
+  };
   const removeRow = (key: string) => { setSavedMsg(""); setRows((rs) => rs.filter((r) => r.key !== key)); };
 
   const submit = async () => {
@@ -255,6 +261,22 @@ export function DailyReportsPage() {
                 </button>
               </div>
               {micKey === r.key && <span style={{ fontSize: 12, fontWeight: 700, color: "#dc2626" }}>● {t.listening}</span>}
+              {(() => {
+                if (focusKey !== r.key) return null;
+                const qy = atQuery(r.a);
+                if (qy === null) return null;
+                const opts = (data.taggable ?? []).filter((x) => x.name.toLowerCase().startsWith(qy) || x.name.toLowerCase().includes(qy));
+                if (!opts.length) return <span style={{ fontSize: 12, color: "#9ca3af" }}>{lang === "hi" ? "इस नाम का कोई report पढ़ने वाला नहीं है" : "No report reader by that name"}</span>;
+                return (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 8, padding: "6px 8px" }}>
+                    <span style={{ fontSize: 12, color: "#0f766e", fontWeight: 700 }}>{lang === "hi" ? "किसे tag करना है?" : "Tag who?"}</span>
+                    {opts.map((x) => (
+                      <button key={x.id} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => pickTag(r.key, x.name)}
+                        style={{ background: "#0f766e", color: "#fff", border: "none", borderRadius: 999, padding: "4px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{x.name}</button>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           ))}
           <div>

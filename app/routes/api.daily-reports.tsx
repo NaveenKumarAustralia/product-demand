@@ -90,7 +90,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const usersRow = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
   const rawUsers = Array.isArray(usersRow?.value) ? (usersRow!.value as Array<Record<string, unknown>>) : [];
   const taggable = rawUsers
-    .filter((x) => x && x.active !== false && String(x.id ?? "") !== u.id && (String(x.role ?? "") === "superadmin" || Boolean(x.canSeeDailyReports)))
+    // Only accounts ticked "Can see everyone's Daily Reports" (not every Super Admin).
+    .filter((x) => x && x.active !== false && String(x.id ?? "") !== u.id && Boolean(x.canSeeDailyReports))
     .map((x) => ({ id: String(x.id), name: String(x.name ?? "").trim() }))
     .filter((x) => x.name);
   return Response.json({
