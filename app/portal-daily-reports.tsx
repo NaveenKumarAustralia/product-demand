@@ -19,6 +19,56 @@ function prettyTime(iso: string) {
     return new Date(iso).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit" }) + " India";
   } catch { return ""; }
 }
+// Koku 22 Dec 2026: हिंदी / English switch at the top (each person's pick is
+// remembered on their device) and a 🎤 button on every box to write by speaking.
+type Lang = "hi" | "en";
+const POINT_EN: Record<string, string> = {
+  "आज टीम ने क्या पूरा किया (कुल पीस, हर ऑर्डर अलग नहीं)": "What the team finished today (total pieces, not each order)",
+  "टीम में किसने क्या किया": "Who in the team did what",
+  "मास्टरों और स्टाफ के साथ काम कैसा रहा": "How work went with the masters and staff",
+  "आज मैंने हेड के तौर पर क्या किया": "What I did today as head",
+  "क्या अटका और कैसे सुलझाया": "What got stuck and how it was solved",
+  "पोर्टल में क्या दिक्कत आई": "Any problem in the portal",
+  "कल का प्लान": "Plan for tomorrow",
+  "सुझाव": "Suggestions",
+};
+const T = {
+  hi: {
+    title: "आज की रिपोर्ट",
+    intro: "रिपोर्ट Koku और Girish को जाएगी। जिस point में आज कुछ बताने को नहीं है, उसे खाली छोड़ दो। कुछ और बताना हो तो नीचे \"+ अपनी बात जोड़ो\" दबाओ। 🎤 दबाकर बोलकर भी लिख सकते हो।",
+    already: " आज की रिपोर्ट भेजी जा चुकी है — बदलकर दोबारा भेज सकते हो।",
+    ownPh: "किस बारे में? (जैसे: मशीन, नया स्टाफ…)",
+    addOwn: "+ अपनी बात जोड़ो",
+    tagHint: "कोई बात ज़रूर पढ़वानी है? जिस point में लिखा है उसमें click करो, फिर नाम दबाओ — उन्हें notification जाएगा:",
+    send: "रिपोर्ट भेजो", update: "रिपोर्ट अपडेट करो", sending: "भेज रहे हैं…",
+    sent: "✓ रिपोर्ट भेज दी गई", updated: "✓ रिपोर्ट अपडेट हो गई",
+    all: "सारी रिपोर्ट", mine: "मेरी पुरानी रिपोर्ट", allHeads: "सारे हेड", none: "अभी कोई रिपोर्ट नहीं।",
+    other: "और बात", sentAt: "भेजी",
+    mic: "बोलकर लिखो", micStop: "रुको", listening: "सुन रहे हैं… बोलो", noMic: "इस browser में बोलकर लिखना नहीं चलता। Chrome में खोलो, या फ़ोन के keyboard वाला 🎤 दबाओ।",
+  },
+  en: {
+    title: "Today's report",
+    intro: "The report goes to Koku and Girish. Leave a point empty if there's nothing to say today. To add something else, press \"+ Add your own point\" below. Press 🎤 to write by speaking.",
+    already: " Today's report is already sent — you can change it and send again.",
+    ownPh: "About what? (e.g. machine, new staff…)",
+    addOwn: "+ Add your own point",
+    tagHint: "Need someone to read something? Click in that point, then press a name — they get a notification:",
+    send: "Send report", update: "Update report", sending: "Sending…",
+    sent: "✓ Report sent", updated: "✓ Report updated",
+    all: "All reports", mine: "My past reports", allHeads: "All heads", none: "No reports yet.",
+    other: "Other", sentAt: "sent",
+    mic: "Speak to write", micStop: "Stop", listening: "Listening… speak now", noMic: "Speaking to write doesn't work in this browser. Open it in Chrome, or use the 🎤 on your phone's keyboard.",
+  },
+} as const;
+const pointLabel = (q: string, lang: Lang) => (lang === "en" ? POINT_EN[q] ?? q : q);
+
+type SpeechRec = { lang: string; continuous: boolean; interimResults: boolean; start: () => void; stop: () => void; onresult: ((e: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null; onend: (() => void) | null; onerror: (() => void) | null };
+function speechCtor(): (new () => SpeechRec) | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as { SpeechRecognition?: new () => SpeechRec; webkitSpeechRecognition?: new () => SpeechRec };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
 let keySeq = 0;
 const newKey = () => `k${++keySeq}`;
 
@@ -32,7 +82,7 @@ function withTags(text: string) {
     : <Fragment key={i}>{p}</Fragment>);
 }
 
-function ReportView({ r, showName, highlight }: { r: Report; showName: boolean; highlight?: boolean }) {
+function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boolean; highlight?: boolean; lang: Lang }) {
   const rows = (r.answers ?? []).filter((x) => x.a.trim());
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (highlight) ref.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }, [highlight]);
@@ -41,11 +91,11 @@ function ReportView({ r, showName, highlight }: { r: Report; showName: boolean; 
       <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
         {showName && <span style={{ fontWeight: 700, fontSize: 15, color: "#0f766e" }}>{r.userName}</span>}
         <span style={{ fontWeight: 600, fontSize: 13, color: "#374151" }}>{prettyDate(r.date)}</span>
-        <span style={{ fontSize: 12, color: "#9ca3af" }}>sent {prettyTime(r.at)}</span>
+        <span style={{ fontSize: 12, color: "#9ca3af" }}>{T[lang].sentAt} {prettyTime(r.at)}</span>
       </div>
       {rows.map((x, i) => (
         <div key={i}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>{x.q || "और बात"}</div>
+          <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>{x.q ? pointLabel(x.q, lang) : T[lang].other}</div>
           <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{withTags(x.a)}</div>
         </div>
       ))}
@@ -66,6 +116,40 @@ function buildRows(points: string[], saved?: Answer[]): Row[] {
 export function DailyReportsPage() {
   const [data, setData] = useState<{ reports: Report[]; today: string; me: Me; taggable?: Array<{ id: string; name: string }> } | null>(null);
   const [focusKey, setFocusKey] = useState<string | null>(null);
+  const [lang, setLangState] = useState<Lang>("hi");
+  useEffect(() => { try { const v = localStorage.getItem("daily-report-lang"); if (v === "en" || v === "hi") setLangState(v); } catch { /* ignore */ } }, []);
+  const setLang = (v: Lang) => { setLangState(v); try { localStorage.setItem("daily-report-lang", v); } catch { /* ignore */ } };
+  const t = T[lang];
+  // 🎤 speak-to-write: the words go into the box being listened to.
+  const [micKey, setMicKey] = useState<string | null>(null);
+  const [micNote, setMicNote] = useState("");
+  const recRef = useRef<SpeechRec | null>(null);
+  const stopMic = () => { try { recRef.current?.stop(); } catch { /* ignore */ } recRef.current = null; setMicKey(null); };
+  useEffect(() => () => { try { recRef.current?.stop(); } catch { /* ignore */ } }, []);
+  const startMic = (key: string) => {
+    if (micKey === key) { stopMic(); return; }
+    stopMic();
+    const Ctor = speechCtor();
+    if (!Ctor) { setMicNote(T[lang].noMic); return; }
+    setMicNote("");
+    const rec = new Ctor();
+    rec.lang = lang === "hi" ? "hi-IN" : "en-IN";
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.onresult = (e) => {
+      let text = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal) text += e.results[i][0].transcript;
+      text = text.trim();
+      if (!text) return;
+      setSavedMsg("");
+      setRows((rs) => rs.map((r) => r.key === key ? { ...r, a: `${r.a}${r.a && !/\s$/.test(r.a) ? " " : ""}${text}` } : r));
+    };
+    rec.onend = () => { if (recRef.current === rec) { recRef.current = null; setMicKey(null); } };
+    rec.onerror = () => { if (recRef.current === rec) { recRef.current = null; setMicKey(null); } };
+    recRef.current = rec;
+    setMicKey(key);
+    try { rec.start(); } catch { stopMic(); }
+  };
   const [openReport] = useState<string>(() => (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("report") ?? "" : ""));
   const [error, setError] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
@@ -114,6 +198,7 @@ export function DailyReportsPage() {
   const removeRow = (key: string) => { setSavedMsg(""); setRows((rs) => rs.filter((r) => r.key !== key)); };
 
   const submit = async () => {
+    stopMic();
     setSaving(true); setSavedMsg("");
     const fd = new FormData();
     fd.set("answers", JSON.stringify(rows.map((r) => ({ q: r.q.trim(), a: r.a, ...(r.own ? { own: true } : {}) }))));
@@ -121,7 +206,7 @@ export function DailyReportsPage() {
       const res = await fetch("/api/daily-reports", { method: "POST", body: fd, credentials: "same-origin" });
       const j = await res.json();
       if (!res.ok) setSavedMsg(`⚠️ ${j.error || "Could not send"}`);
-      else { setSavedMsg(j.updated ? "✓ रिपोर्ट अपडेट हो गई" : "✓ रिपोर्ट भेज दी गई"); await load(false); }
+      else { setSavedMsg(j.updated ? T[lang].updated : T[lang].sent); await load(false); }
     } catch { setSavedMsg("⚠️ Could not send — check internet and try again"); }
     setSaving(false);
   };
@@ -130,36 +215,54 @@ export function DailyReportsPage() {
   if (!data) return <div style={{ padding: 20, color: "#6b7280" }}>Loading…</div>;
 
   const filled = rows.some((r) => r.a.trim());
+  const langBtn = (v: Lang, label: string) => (
+    <button key={v} type="button" onClick={() => { stopMic(); setLang(v); }}
+      style={{ border: "none", padding: "8px 22px", fontSize: 15, fontWeight: 700, cursor: "pointer", background: lang === v ? "#0f766e" : "transparent", color: lang === v ? "#fff" : "#0f766e", borderRadius: 999 }}>{label}</button>
+  );
   return (
     <div style={{ maxWidth: 860, margin: "0 auto", width: "100%", display: "flex", flexDirection: "column", gap: 16, paddingBottom: 40 }}>
+      <style>{"@keyframes drMicPulse{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.45)}50%{box-shadow:0 0 0 6px rgba(220,38,38,0)}}"}</style>
+      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+        <div role="tablist" style={{ display: "inline-flex", gap: 2, padding: 3, border: "1px solid #0f766e", borderRadius: 999, background: "#fff" }}>
+          {langBtn("hi", "हिंदी")}{langBtn("en", "English")}
+        </div>
+      </div>
+      {micNote && <div style={{ ...card, background: "#fef3c7", borderColor: "#fcd34d", color: "#92400e", fontSize: 14 }}>{micNote}</div>}
       {data.me.canSend && (
         <div style={{ ...card, display: "flex", flexDirection: "column", gap: 12 }}>
           <div>
-            <div style={{ fontSize: 17, fontWeight: 700 }}>आज की रिपोर्ट — {prettyDate(data.today)}</div>
+            <div style={{ fontSize: 17, fontWeight: 700 }}>{t.title} — {prettyDate(data.today)}</div>
             <div style={{ fontSize: 13, color: "#6b7280", marginTop: 4 }}>
-              रिपोर्ट Koku और Girish को जाएगी। जिस point में आज कुछ बताने को नहीं है, उसे खाली छोड़ दो। कुछ और बताना हो तो नीचे "+ अपनी बात जोड़ो" दबाओ।
-              {myToday ? " आज की रिपोर्ट भेजी जा चुकी है — बदलकर दोबारा भेज सकते हो।" : ""}
+              {t.intro}
+              {myToday ? t.already : ""}
             </div>
           </div>
           {rows.map((r) => (
             <div key={r.key} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               {r.own ? (
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <input value={r.q} onChange={(e) => setRow(r.key, { q: e.target.value })} placeholder="किस बारे में? (जैसे: मशीन, नया स्टाफ…)" style={{ ...box, flex: 1, fontWeight: 700 }} />
+                  <input value={r.q} onChange={(e) => setRow(r.key, { q: e.target.value })} placeholder={t.ownPh} style={{ ...box, flex: 1, fontWeight: 700 }} />
                   <button type="button" onClick={() => removeRow(r.key)} title="Remove" style={{ background: "none", border: "1px solid #e5e7eb", borderRadius: 6, padding: "4px 8px", cursor: "pointer", color: "#9ca3af" }}>✕</button>
                 </div>
               ) : (
-                <span style={{ fontSize: 14, fontWeight: 700, color: "#111827" }}>{r.q}</span>
+                <span style={{ fontSize: 14, fontWeight: 700, color: "#111827" }}>{pointLabel(r.q, lang)}</span>
               )}
-              <textarea value={r.a} onFocus={() => setFocusKey(r.key)} onChange={(e) => setRow(r.key, { a: e.target.value })} rows={2} style={{ ...box, resize: "vertical", ...(focusKey === r.key ? { borderColor: "#0f766e" } : {}) }} />
+              <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
+                <textarea value={r.a} onFocus={() => setFocusKey(r.key)} onChange={(e) => setRow(r.key, { a: e.target.value })} rows={2} style={{ ...box, resize: "vertical", flex: 1, ...(focusKey === r.key || micKey === r.key ? { borderColor: "#0f766e" } : {}) }} />
+                <button type="button" onClick={() => { setFocusKey(r.key); startMic(r.key); }} title={micKey === r.key ? t.micStop : t.mic} aria-label={micKey === r.key ? t.micStop : t.mic}
+                  style={{ width: 52, flex: "0 0 52px", borderRadius: 8, border: micKey === r.key ? "2px solid #dc2626" : "1px solid #d1d5db", background: micKey === r.key ? "#fee2e2" : "#fff", fontSize: 22, cursor: "pointer", animation: micKey === r.key ? "drMicPulse 1.2s ease-in-out infinite" : undefined }}>
+                  {micKey === r.key ? "⏹" : "🎤"}
+                </button>
+              </div>
+              {micKey === r.key && <span style={{ fontSize: 12, fontWeight: 700, color: "#dc2626" }}>● {t.listening}</span>}
             </div>
           ))}
           <div>
-            <button type="button" onClick={addOwn} style={{ background: "#f0fdfa", color: "#0f766e", border: "1px dashed #0f766e", borderRadius: 8, padding: "6px 14px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>+ अपनी बात जोड़ो</button>
+            <button type="button" onClick={addOwn} style={{ background: "#f0fdfa", color: "#0f766e", border: "1px dashed #0f766e", borderRadius: 8, padding: "6px 14px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>{t.addOwn}</button>
           </div>
           {(data.taggable ?? []).length > 0 && (
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 10px" }}>
-              <span style={{ fontSize: 13, color: "#374151" }}>कोई बात ज़रूर पढ़वानी है? जिस point में लिखा है उसमें click करो, फिर नाम दबाओ — उन्हें notification जाएगा:</span>
+              <span style={{ fontSize: 13, color: "#374151" }}>{t.tagHint}</span>
               {(data.taggable ?? []).map((t) => (
                 <button key={t.id} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => addTag(t.name)}
                   style={{ background: "#fff", color: "#0f766e", border: "1px solid #0f766e", borderRadius: 999, padding: "3px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{tagWord(t.name)}</button>
@@ -173,7 +276,7 @@ export function DailyReportsPage() {
               onClick={submit}
               style={{ background: filled ? "#0f766e" : "#9ca3af", color: "#fff", border: "none", borderRadius: 8, padding: "10px 20px", fontSize: 15, fontWeight: 700, cursor: filled ? "pointer" : "default" }}
             >
-              {saving ? "Sending…" : myToday ? "Update report" : "Send report"}
+              {saving ? t.sending : myToday ? t.update : t.send}
             </button>
             {savedMsg && <span style={{ fontSize: 14, fontWeight: 600, color: savedMsg.startsWith("✓") ? "#15803d" : "#b91c1c" }}>{savedMsg}</span>}
           </div>
@@ -181,19 +284,19 @@ export function DailyReportsPage() {
       )}
 
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <div style={{ fontSize: 16, fontWeight: 700 }}>{data.me.canSeeAll ? "All reports" : "My past reports"}</div>
+        <div style={{ fontSize: 16, fontWeight: 700 }}>{data.me.canSeeAll ? t.all : t.mine}</div>
         {data.me.canSeeAll && heads.length > 1 && (
           <select value={who} onChange={(e) => setWho(e.target.value)} style={{ fontSize: 13, padding: "4px 8px", borderRadius: 6, border: "1px solid #d1d5db" }}>
-            <option value="all">All heads</option>
+            <option value="all">{t.allHeads}</option>
             {heads.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select>
         )}
       </div>
-      {byDate.length === 0 && <div style={{ ...card, color: "#6b7280" }}>No reports yet.</div>}
+      {byDate.length === 0 && <div style={{ ...card, color: "#6b7280" }}>{t.none}</div>}
       {byDate.map(([date, list]) => (
         <div key={date} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ fontSize: 13, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.4 }}>{prettyDate(date)}</div>
-          {list.map((r) => <ReportView key={r.id} r={r} showName={data.me.canSeeAll} highlight={openReport === r.id} />)}
+          {list.map((r) => <ReportView key={r.id} r={r} showName={data.me.canSeeAll} highlight={openReport === r.id} lang={lang} />)}
         </div>
       ))}
     </div>
