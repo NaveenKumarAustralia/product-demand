@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 // Daily Reports page (Koku 21 Dec 2026). Heads write one report a day;
 // Koku / Girish (accounts with "Can see everyone's Daily Reports" ticked) read them all.
@@ -25,10 +25,19 @@ const newKey = () => `k${++keySeq}`;
 const card: React.CSSProperties = { background: "#fff", border: "1px solid #e5e7eb", borderRadius: 10, padding: 16 };
 const box: React.CSSProperties = { fontSize: 14, padding: 8, border: "1px solid #d1d5db", borderRadius: 8, fontFamily: "inherit" };
 
-function ReportView({ r, showName }: { r: Report; showName: boolean }) {
+function withTags(text: string) {
+  const parts = text.split(/(@[A-Za-z0-9._-]+)/g);
+  return parts.map((p, i) => p.startsWith("@")
+    ? <span key={i} style={{ background: "#ccfbf1", color: "#0f766e", fontWeight: 700, borderRadius: 4, padding: "0 3px" }}>{p}</span>
+    : <Fragment key={i}>{p}</Fragment>);
+}
+
+function ReportView({ r, showName, highlight }: { r: Report; showName: boolean; highlight?: boolean }) {
   const rows = (r.answers ?? []).filter((x) => x.a.trim());
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (highlight) ref.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }, [highlight]);
   return (
-    <div style={{ ...card, display: "flex", flexDirection: "column", gap: 10 }}>
+    <div ref={ref} id={`report-${r.id}`} style={{ ...card, display: "flex", flexDirection: "column", gap: 10, ...(highlight ? { border: "2px solid #0f766e", boxShadow: "0 0 0 4px #ccfbf1" } : {}) }}>
       <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
         {showName && <span style={{ fontWeight: 700, fontSize: 15, color: "#0f766e" }}>{r.userName}</span>}
         <span style={{ fontWeight: 600, fontSize: 13, color: "#374151" }}>{prettyDate(r.date)}</span>
@@ -37,7 +46,7 @@ function ReportView({ r, showName }: { r: Report; showName: boolean }) {
       {rows.map((x, i) => (
         <div key={i}>
           <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>{x.q || "और बात"}</div>
-          <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{x.a}</div>
+          <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{withTags(x.a)}</div>
         </div>
       ))}
     </div>
@@ -55,7 +64,9 @@ function buildRows(points: string[], saved?: Answer[]): Row[] {
 }
 
 export function DailyReportsPage() {
-  const [data, setData] = useState<{ reports: Report[]; today: string; me: Me } | null>(null);
+  const [data, setData] = useState<{ reports: Report[]; today: string; me: Me; taggable?: Array<{ id: string; name: string }> } | null>(null);
+  const [focusKey, setFocusKey] = useState<string | null>(null);
+  const [openReport] = useState<string>(() => (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("report") ?? "" : ""));
   const [error, setError] = useState("");
   const [rows, setRows] = useState<Row[]>([]);
   const [saving, setSaving] = useState(false);
@@ -91,6 +102,15 @@ export function DailyReportsPage() {
 
   const setRow = (key: string, patch: Partial<Row>) => { setSavedMsg(""); setRows((rs) => rs.map((r) => r.key === key ? { ...r, ...patch } : r)); };
   const addOwn = () => { setSavedMsg(""); setRows((rs) => [...rs, { key: newKey(), q: "", a: "", own: true }]); };
+  const tagWord = (name: string) => `@${name.split(/\s+/)[0]}`;
+  const addTag = (name: string) => {
+    setSavedMsg("");
+    setRows((rs) => {
+      if (!rs.length) return rs;
+      const key = focusKey && rs.some((r) => r.key === focusKey) ? focusKey : (rs.filter((r) => r.a.trim()).slice(-1)[0]?.key ?? rs[0].key);
+      return rs.map((r) => r.key === key ? { ...r, a: `${r.a}${r.a && !/\s$/.test(r.a) ? " " : ""}${tagWord(name)} ` } : r);
+    });
+  };
   const removeRow = (key: string) => { setSavedMsg(""); setRows((rs) => rs.filter((r) => r.key !== key)); };
 
   const submit = async () => {
@@ -131,12 +151,21 @@ export function DailyReportsPage() {
               ) : (
                 <span style={{ fontSize: 14, fontWeight: 700, color: "#111827" }}>{r.q}</span>
               )}
-              <textarea value={r.a} onChange={(e) => setRow(r.key, { a: e.target.value })} rows={2} style={{ ...box, resize: "vertical" }} />
+              <textarea value={r.a} onFocus={() => setFocusKey(r.key)} onChange={(e) => setRow(r.key, { a: e.target.value })} rows={2} style={{ ...box, resize: "vertical", ...(focusKey === r.key ? { borderColor: "#0f766e" } : {}) }} />
             </div>
           ))}
           <div>
             <button type="button" onClick={addOwn} style={{ background: "#f0fdfa", color: "#0f766e", border: "1px dashed #0f766e", borderRadius: 8, padding: "6px 14px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>+ अपनी बात जोड़ो</button>
           </div>
+          {(data.taggable ?? []).length > 0 && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 10px" }}>
+              <span style={{ fontSize: 13, color: "#374151" }}>कोई बात ज़रूर पढ़वानी है? जिस point में लिखा है उसमें click करो, फिर नाम दबाओ — उन्हें notification जाएगा:</span>
+              {(data.taggable ?? []).map((t) => (
+                <button key={t.id} type="button" onMouseDown={(e) => e.preventDefault()} onClick={() => addTag(t.name)}
+                  style={{ background: "#fff", color: "#0f766e", border: "1px solid #0f766e", borderRadius: 999, padding: "3px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>{tagWord(t.name)}</button>
+              ))}
+            </div>
+          )}
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             <button
               type="button"
@@ -164,7 +193,7 @@ export function DailyReportsPage() {
       {byDate.map(([date, list]) => (
         <div key={date} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ fontSize: 13, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.4 }}>{prettyDate(date)}</div>
-          {list.map((r) => <ReportView key={r.id} r={r} showName={data.me.canSeeAll} />)}
+          {list.map((r) => <ReportView key={r.id} r={r} showName={data.me.canSeeAll} highlight={openReport === r.id} />)}
         </div>
       ))}
     </div>

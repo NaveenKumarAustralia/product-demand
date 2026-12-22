@@ -23054,6 +23054,7 @@ function formatFieldLabel(field: string): string {
     case "notes": return "Notes";
     case "loadingNotes": return "Loading notes";
     case "sample_notes": return "Sample notes";
+    case "daily_report": return "Daily report";
     default: return field;
   }
 }
@@ -23064,6 +23065,10 @@ function portalMessageHref(m: PortalMessageItem): string {
   const entityType = m.field === "sample_notes" ? "sample_iteration" : rawType;
   if (entityType === "sample_iteration") {
     return `/portal?${new URLSearchParams({ page: "samples", sampleIteration: String(m.orderId) }).toString()}`;
+  }
+  if (rawType === "daily_report") {
+    const k = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
+    return `/portal?${new URLSearchParams({ page: "reports", report: k }).toString()}`;
   }
   const entityKey = (m as PortalMessageItem & { entityKey?: string | null }).entityKey ?? "";
   // A to-do on a collection's notes opens that collection with its notes up.
@@ -23881,7 +23886,7 @@ type AllNoteItem = { id: number; fromName: string | null; userName: string; body
 function noteThreadHref(n: AllNoteItem): string {
   const entityType = n.entityType || "supplier_order";
   // Collection notes / to-dos and sample notes open where they came from.
-  if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet" || entityType === "sample_iteration" || n.field === "sample_notes") {
+  if (entityType === "collection_task" || entityType === "collection_group" || entityType === "collection_sheet" || entityType === "sample_iteration" || entityType === "daily_report" || n.field === "sample_notes") {
     return portalMessageHref(n as unknown as PortalMessageItem);
   }
   if (entityType === "colour_print") return "/portal?page=collections&colourprints=1";

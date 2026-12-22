@@ -1,6 +1,6 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
-import { PORTAL_USERS_KEY } from "../portal-messages.server";
+import { PORTAL_USERS_KEY, normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
 
 // Daily Reports (Koku 21 Dec 2026): factory heads (Manoj, Amit, Pooja, Bablu …)
 // write one report a day in the portal. Two ticks on each account in
@@ -85,7 +85,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   const all = await loadReports();
   const visible = canSeeAll(u) ? all : all.filter((r) => r.userId === u.id);
   visible.sort((a, b) => (b.date.localeCompare(a.date)) || a.userName.localeCompare(b.userName));
+  // People a head can @tag so they get a notification (Koku 22 Dec 2026):
+  // everyone who reads reports (Super Admin + "can see all" accounts).
+  const usersRow = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+  const rawUsers = Array.isArray(usersRow?.value) ? (usersRow!.value as Array<Record<string, unknown>>) : [];
+  const taggable = rawUsers
+    .filter((x) => x && x.active !== false && String(x.id ?? "") !== u.id && (String(x.role ?? "") === "superadmin" || Boolean(x.canSeeDailyReports)))
+    .map((x) => ({ id: String(x.id), name: String(x.name ?? "").trim() }))
+    .filter((x) => x.name);
   return Response.json({
+    taggable,
     reports: visible,
     today: indiaToday(),
     me: { id: u.id, name: u.name, canSend: u.canSendDailyReport, canSeeAll: canSeeAll(u), points: u.points },
@@ -123,6 +132,38 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     create: { key: DAILY_REPORTS_KEY, value: all as unknown as object },
     update: { value: all as unknown as object },
   });
+  // @tags → one notification per tagged person (re-sent fresh on each update,
+  // unread old ones for this report replaced). Never to the writer.
+  try {
+    const reportId = `${u.id}-${date}`;
+    const usersRow = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+    const users = normalizePortalMessageUsers(usersRow?.value);
+    const tagged = new Map<string, { id: string; name: string; lines: string[] }>();
+    for (const x of answers) {
+      for (const t of taggedUsersFromText(x.a, users)) {
+        if (t.id === u.id) continue;
+        const e = tagged.get(t.id) ?? { id: t.id, name: t.name, lines: [] };
+        e.lines.push(x.q ? `${x.q}: ${x.a}` : x.a);
+        tagged.set(t.id, e);
+      }
+    }
+    await prisma.portalMessage.deleteMany({ where: { entityType: "daily_report", entityKey: reportId, readAt: null } });
+    if (tagged.size) {
+      await prisma.portalMessage.createMany({
+        data: Array.from(tagged.values()).map((t) => ({
+          userId: t.id,
+          userName: t.name,
+          entityType: "daily_report",
+          entityKey: reportId,
+          orderId: 0,
+          field: "daily_report",
+          fromName: u.name,
+          productTitle: `Daily report · ${u.name} · ${date}`,
+          body: t.lines.join("\n\n").slice(0, 4000),
+        })),
+      });
+    }
+  } catch (e) { console.warn("[daily report tags] skipped:", e); }
   await prisma.activityLog.create({
     data: { action: i >= 0 ? "daily_report_updated" : "daily_report_sent", entity: "daily_report", entityId: `${u.id}-${date}`, entityName: `Daily report ${date}`, userName: u.name },
   }).catch(() => {});
