@@ -48301,6 +48301,34 @@ function FactoryOperationsPanel({
           lines on a small screen — that's fine). */}
       <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "0 0 18px" }}>
         {(() => {
+          // Koku 22 Dec 2026: In Shipment — pick a shipment (every open packing
+          // list, + any list an In Shipment order is on) instead of a heading.
+          if (tab === "inshipment") {
+            const counts = new Map<string, number>();
+            for (const o of inShipment) { const k = o.packingListId ? String(o.packingListId) : ""; counts.set(k, (counts.get(k) ?? 0) + 1); }
+            const ids = new Set<string>([...(data.shipments?.open ?? []).map((l) => String(l.id)), ...[...counts.keys()].filter(Boolean)]);
+            const opts = [...ids].sort((x, y) => Number(x) - Number(y));
+            if (counts.has("")) opts.push("");
+            const cur = stageFilter.inshipment ?? "all";
+            const current = cur === "all" || opts.includes(cur.replace(/^pl:/, "")) ? cur : "all";
+            const nameOf = (k: string) => k ? (data.shipments?.invoices?.[k] ?? data.shipments?.names?.[k] ?? `Shipment #${k}`) : "No shipment linked";
+            const chip = (value: string, label: string, n: number) => {
+              const on = current === value;
+              return (
+                <button key={value} type="button" onClick={() => pickStageFilter("inshipment", value === "all" ? "" : value)}
+                  style={{ border: on ? "2px solid #0f766e" : "1px solid #d1d5db", background: on ? "#f0fdfa" : "#fff", color: on ? "#0f766e" : "#374151", borderRadius: 999, padding: on ? "3px 11px" : "4px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
+                  {label} <span style={{ fontSize: 11, fontWeight: 800, opacity: 0.7 }}>{n}</span>
+                </button>
+              );
+            };
+            return (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginRight: "auto" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>🚚 Shipment:</span>
+                {chip("all", "All", inShipment.length)}
+                {opts.map((k) => chip(`pl:${k}`, nameOf(k), counts.get(k) ?? 0))}
+              </div>
+            );
+          }
           // Koku 22 Dec 2026: filter chips by Stage for the open tab.
           const tabList = tab === "cutting" ? cuttingOrders : tab === "ready" ? readyPacked : (FACTORY_STAGES as readonly string[]).includes(tab) ? stageView(tab as FactoryStage).orders : null;
           if (!tabList || !tabList.length) return <div style={{ marginRight: "auto" }} />;
@@ -48402,13 +48430,15 @@ function FactoryOperationsPanel({
             <p style={fo.sectionNote}>View only. Every order that&rsquo;s In Shipment, with its shipment. When the shipment is loaded on Shopify the order moves to <strong>History</strong>.</p>
           </FactoryHelp>
           {(() => {
-            const list = searchOrders(inShipment, data.stages.packing);
-            if (!list.length) return <div style={fo.empty}>{q ? `Nothing matches “${search.trim()}”.` : "Nothing in a shipment right now."}</div>;
+            const plPick = (stageFilter.inshipment ?? "").startsWith("pl:") ? stageFilter.inshipment.slice(3) : null;
+            const list = searchOrders(inShipment, data.stages.packing).filter((o) => plPick === null || (o.packingListId ? String(o.packingListId) : "") === plPick);
+            if (!list.length) return <div style={fo.empty}>{q ? `Nothing matches “${search.trim()}”.` : plPick !== null ? "Nothing in this shipment yet." : "Nothing in a shipment right now."}</div>;
             const groups = new Map<string, FactoryOpsOrder[]>();
             for (const o of list) { const k = o.packingListId ? String(o.packingListId) : ""; groups.set(k, [...(groups.get(k) ?? []), o]); }
+            const several = groups.size > 1;
             return [...groups.entries()].sort((a, b) => Number(b[0] || 0) - Number(a[0] || 0)).map(([k, rows]) => (
               <div key={k || "none"} style={{ marginBottom: 22 }}>
-                <div style={{ fontSize: 17, fontWeight: 800, color: "#111827", margin: "4px 0 8px" }}>🚚 {k ? data.shipments?.names?.[k] ?? `Shipment #${k}` : "No shipment linked"} <span style={{ fontSize: 13, fontWeight: 600, color: "#6b7280" }}>· {rows.length} {rows.length === 1 ? "row" : "rows"} · {rows.reduce((a, o) => a + o.total, 0).toLocaleString()} pcs</span></div>
+                {several ? <div style={{ fontSize: 17, fontWeight: 800, color: "#111827", margin: "4px 0 8px" }}>🚚 {k ? data.shipments?.names?.[k] ?? `Shipment #${k}` : "No shipment linked"} <span style={{ fontSize: 13, fontWeight: 600, color: "#6b7280" }}>· {rows.length} {rows.length === 1 ? "row" : "rows"} · {rows.reduce((a, o) => a + o.total, 0).toLocaleString()} pcs</span></div> : null}
                 <FactoryOrderTable
                   orders={rows}
                   restockSettings={restockSettings}
