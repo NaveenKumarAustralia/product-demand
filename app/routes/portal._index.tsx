@@ -25168,6 +25168,44 @@ function SampleIterationBlock({
     onLocalUpdate(iteration.id, { updatedAt: new Date(), imageCount: savedCount });
   };
 
+  // Several photos picked at once: each used to be sent at the same moment, and
+  // the server's "add to the list" calls overwrote each other, so only one was
+  // kept. Now every photo shows at once and they are saved one after another.
+  const savedCountRef = useRef(savedCount);
+  useEffect(() => { savedCountRef.current = savedCount; }, [savedCount]);
+  const uploadChain = useRef<Promise<void>>(Promise.resolve());
+  const addImagesOneByOne = (files: File[]) => {
+    if (files.length === 0) return uploadChain.current;
+    const items = files.map((f) => ({
+      file: f,
+      id: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `p_${Date.now()}_${Math.random()}`,
+      blobUrl: URL.createObjectURL(f),
+    }));
+    setPendingImages((cur) => [...cur, ...items.map(({ id, blobUrl }) => ({ id, blobUrl }))]);
+    uploadChain.current = uploadChain.current.then(async () => {
+      for (const it of items) {
+        try {
+          const dataUrl = await compressImageToDataUrl(it.file);
+          const payload: Record<string, string> = { addImages: JSON.stringify([dataUrl]) };
+          if (savedCountRef.current === 0) {
+            const thumb = await generateThumbnail(dataUrl);
+            if (thumb) payload.thumbnail = thumb;
+          }
+          const result = await postPortalAction({ intent: "update_sample_iteration", iterationId: String(iteration.id), ...payload });
+          if (!result.ok) continue;
+          savedCountRef.current += 1;
+          const n = savedCountRef.current;
+          setSavedCount(n);
+          setVersion(Date.now());
+          URL.revokeObjectURL(it.blobUrl);
+          setPendingImages((cur) => cur.filter((p) => p.id !== it.id));
+          onLocalUpdate(iteration.id, { updatedAt: new Date(), imageCount: n });
+        } catch { /* leave this one showing as not uploaded */ }
+      }
+    });
+    return uploadChain.current;
+  };
+
   const [pendingDeleteIndex, setPendingDeleteIndex] = useState<number | null>(null);
   const doRemoveSavedImage = async (index: number) => {
     const nextCount = Math.max(0, savedCount - 1);
@@ -25370,6 +25408,7 @@ function SampleIterationBlock({
                   alt={`uploading ${i + 1}`}
                   style={{ ...s.sampleIterationImage, opacity: 0.6 }}
                 />
+                <span style={{ position: "absolute", left: 8, bottom: 8, background: "rgba(17,24,39,0.75)", color: "#fff", fontSize: 12, fontWeight: 700, padding: "3px 8px", borderRadius: 999 }}>Uploading…</span>
                 <button type="button" style={s.sampleIterationImageRemove} onClick={() => removePendingImage(p.id)} aria-label="Cancel upload">×</button>
               </div>
             ))}
@@ -25450,7 +25489,8 @@ function SampleIterationBlock({
       {uploadModalOpen && typeof document !== "undefined" && createPortal(
         <ImageUploadModal
           title="Add photos"
-          onImage={(file) => addImages([file])}
+          onImage={(file) => void addImagesOneByOne([file])}
+          onImages={(files) => void addImagesOneByOne(files)}
           onClose={() => setUploadModalOpen(false)}
           multi
         />,
@@ -25521,11 +25561,14 @@ function ConfirmDeleteModal({
 function ImageUploadModal({
   title,
   onImage,
+  onImages,
   onClose,
   multi,
 }: {
   title: string;
   onImage: (file: File) => void;
+  /** Multi mode: get every picked file in one call (so they can be saved one after another, not racing). */
+  onImages?: (files: File[]) => void;
   onClose: () => void;
   multi?: boolean;
 }) {
@@ -25540,7 +25583,9 @@ function ImageUploadModal({
 
   const handleFiles = (files: FileList | null) => {
     if (!files) return;
-    if (multi) {
+    if (multi && onImages) {
+      onImages(Array.from(files));
+    } else if (multi) {
       Array.from(files).forEach((f) => onImage(f));
     } else {
       onImage(files[0]);
