@@ -48271,25 +48271,29 @@ function FactoryOperationsPanel({
     <div>
       {titleCountNode}
       <style>{"@keyframes foTabBlink{0%,100%{background:transparent;color:#6b7280}50%{background:#ccfbf1;color:#0f766e;box-shadow:0 0 0 3px #5eead4 inset}}"}</style>
-      {/* Koku 21 Dec 2026: the stages bar sits outside the white table card, with a gap of page background between. */}
-      <div role="tablist" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 0, padding: 8, marginBottom: 14, background: "#f0fdfa", border: "1px solid #99f6e4", borderRadius: 12, boxShadow: "0 1px 3px rgba(0,0,0,0.08)" }}>
-        {FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff" && t.id !== "history").map((t, ti) => {
-          const active = t.id === tab;
-          let badge = 0;
-          if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
-          else if (t.id === "ready") badge = readyPacked.length;
-          else if (t.id === "inshipment") badge = inShipment.length;
-          return (
-            <Fragment key={t.id}>
-            {/* Koku 21 Dec 2026: a bold dot between stages, same spacing as before. */}
-            {ti > 0 ? <span aria-hidden style={{ display: "inline-flex", width: 6, justifyContent: "center", fontSize: 14, lineHeight: 1, color: "#0d9488", userSelect: "none" }}>•</span> : null}
-            <button type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
-              style={{ border: "none", font: "inherit", fontSize: 14, fontWeight: 700, borderRadius: 8, padding: "8px 14px", cursor: "pointer", whiteSpace: "nowrap", background: active ? "#0d9488" : "transparent", color: active ? "#fff" : "#134e4a", ...(blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : {}) }}>
-              {t.label}{badge > 0 ? <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 800, padding: "1px 6px", borderRadius: 999, background: active ? "rgba(255,255,255,0.25)" : "#ccfbf1", color: active ? "#fff" : "#0f766e" }}>{badge}</span> : null}
-            </button>
-            </Fragment>
-          );
-        })}
+      {/* Koku 22 Dec 2026: stages bar = "Production arrows" (mockup no. 4) — each stage an
+          arrow pointing to the next; stages before the open one stay light teal; hover grows. */}
+      <style>{".foArrows{display:flex;flex-wrap:wrap;align-items:center;row-gap:6px;padding:0;margin-bottom:14px}.foArrow{position:relative;border:none;font:inherit;font-size:14px;font-weight:700;padding:10px 20px 10px 24px;margin-right:-6px;cursor:pointer;white-space:nowrap;background:#e2e8f0;color:#334155;clip-path:polygon(0 0,calc(100% - 12px) 0,100% 50%,calc(100% - 12px) 100%,0 100%,12px 50%);transition:transform .15s ease,background .15s ease,color .15s ease}.foArrow:first-child{clip-path:polygon(0 0,calc(100% - 12px) 0,100% 50%,calc(100% - 12px) 100%,0 100%);padding-left:16px;border-radius:8px 0 0 8px}.foArrow.done{background:#ccfbf1;color:#0f766e}.foArrow:hover{background:#5eead4;color:#0f3b3a;transform:scale(1.06);z-index:2}.foArrow.on{background:#0d9488;color:#fff;z-index:1}.foArrow.on:hover{background:#0f766e;color:#fff}.foArrow .foBadge{margin-left:6px;font-size:11px;font-weight:800;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.75);color:#0f766e}.foArrow.on .foBadge{background:#fff;color:#0f766e}"}</style>
+      <div role="tablist" className="foArrows">
+        {(() => {
+          const stageTabs = FACTORY_TABS.filter((t) => t.id !== "styles" && t.id !== "staff" && t.id !== "history");
+          const activeIdx = stageTabs.findIndex((t) => t.id === tab);
+          return stageTabs.map((t, ti) => {
+            const active = t.id === tab;
+            const done = activeIdx >= 0 && ti < activeIdx;
+            let badge = 0;
+            if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
+            else if (t.id === "ready") badge = readyPacked.length;
+            else if (t.id === "inshipment") badge = inShipment.length;
+            return (
+              <button key={t.id} type="button" role="tab" data-fo-tab={t.id} aria-selected={active} onClick={() => setTab(t.id)}
+                className={`foArrow${active ? " on" : ""}${done ? " done" : ""}`}
+                style={blinkTab === t.id ? { animation: "foTabBlink 0.45s ease-in-out 2" } : undefined}>
+                {t.label}{badge > 0 ? <span className="foBadge">{badge}</span> : null}
+              </button>
+            );
+          });
+        })()}
       </div>
       <div style={fo.wrap}>
       {/* Koku 21 Dec 2026: Styles / Staff / Reset sit on their own, small, right
