@@ -48331,7 +48331,6 @@ function FactoryOperationsPanel({
             </button>
           );
         })}
-        {isSuperAdmin ? <FactoryImportOldReady /> : null}
         {/* Koku (17 Dec 2026): small "Reset", only he sees it — clears the hand
             moves on the open tab and the AI re-sorts. */}
         {isSuperAdmin && (FACTORY_STAGES as readonly string[]).includes(tab) ? (
