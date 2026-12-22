@@ -427,6 +427,51 @@ async function factoryMergeRecords(baseKey: string, otherKey: string): Promise<v
     }
   } catch (e) { console.warn("[FO merge records] skipped:", e); }
 }
+// Koku 22 Dec 2026: an order not yet in FO (e.g. On Production, real stage
+// unknown) whose status is set by hand on Existing Products Restock comes into
+// FO at that stage by itself — same records as the old "Old orders" import:
+// earlier stages as "Old (diary)" passes, "On <stage>" as given to Old (diary).
+// Never for JJ, never for an order that already has FO records. Status untouched.
+async function factoryBringIntoFoAtStatus(orderId: number, byName: string): Promise<boolean> {
+  try {
+    const o = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { status: true, supplier: true, supplierStatus: true, lines: { select: { variantTitle: true, qtyOrdered: true } } } });
+    if (!o || o.status !== "open" || (o.supplier ?? "").trim().toLowerCase() === "jj") return false;
+    const status = String(o.supplierStatus ?? "");
+    let t: { stage: FactoryStage; open: boolean } | null = null;
+    if (status === "ready") t = { stage: "packing", open: false };
+    else for (const st of FACTORY_STAGES) {
+      if (status === `on_${st}`) { t = (PASS_THROUGH_STAGES as readonly string[]).includes(st) ? null : { stage: st, open: true }; break; }
+      if (status === `${st}_done`) { t = { stage: st, open: false }; break; }
+    }
+    if (!t) return false;
+    const key = `r:${orderId}`;
+    const raw = Object.fromEntries(await Promise.all(FACTORY_STAGES.map(async (st) => {
+      const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS[st] }, select: { value: true } }).catch(() => null);
+      const v = row?.value;
+      return [st, (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as FactoryCutMap] as const;
+    }))) as Record<FactoryStage, FactoryCutMap>;
+    if (FACTORY_STAGES.some((st) => Object.values(raw[st][key] ?? {}).some((l) => (l ?? []).length))) return false;
+    const bySize: Record<string, number> = {};
+    for (const l of o.lines) { const sz = factoryNormalizeSize(l.variantTitle ?? ""); const q = Number(l.qtyOrdered) || 0; if (sz && q > 0) bySize[sz] = (bySize[sz] ?? 0) + q; }
+    if (!Object.keys(bySize).length) return false;
+    const at = new Date().toISOString();
+    const ti = FACTORY_STAGES.indexOf(t.stage);
+    for (let i = 0; i <= ti; i++) {
+      const st = FACTORY_STAGES[i];
+      const isOpen = i === ti && t.open;
+      if (!isOpen && (PASS_THROUGH_STAGES as readonly string[]).includes(st)) continue;
+      const byOrder: Record<string, FactoryCutEntry[]> = {};
+      for (const [sz, q] of Object.entries(bySize)) {
+        byOrder[sz] = [isOpen
+          ? { id: `old_diary_${st}_${sz}`, staffId: 0, name: "Old (diary)", qty: Number(q), at, by: byName }
+          : { id: `old_diary_${st}_${sz}`, staffId: 0, name: "Old (diary)", qty: Number(q), at, by: byName, returnedAt: at, returnedBy: byName, skip: true }];
+      }
+      raw[st][key] = byOrder;
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_STAGE_KEYS[st] }, create: { key: FACTORY_STAGE_KEYS[st], value: raw[st] }, update: { value: raw[st] } });
+    }
+    return true;
+  } catch (e) { console.warn("[FO bring in at status] skipped:", e); return false; }
+}
 async function loadFactoryCutting(stage: FactoryStage = "cutting"): Promise<FactoryCutMap> {
   const row = await prisma.portalSetting.findUnique({ where: { key: FACTORY_STAGE_KEYS[stage] }, select: { value: true } }).catch(() => null);
   const v = row?.value;
@@ -11491,12 +11536,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // Previous supplier status, captured on update_status, so the cut log can tell
   // a real On Order → On Production transition from any other status change.
   let prevSupplierStatusForCut: string | null = null;
+  let existingOrderTitleForFo: string | null = null;
   if (intent === "update_status") {
     const newStatus = String(form.get("value") ?? "") || null;
     // Previous status drives the cut log: a cut is recorded ONLY on the genuine
     // On Order → On Production transition (see the reconcile call below).
     const existingOrder = await prisma.supplierOrder.findUnique({ where: { id: orderId }, select: { supplierStatus: true, productTitle: true, supplier: true } });
     prevSupplierStatusForCut = existingOrder?.supplierStatus ?? null;
+    existingOrderTitleForFo = existingOrder?.productTitle ?? null;
     // Factory Operations owns its statuses (Koku 19 Dec 2026): staff can't set
     // On Cutting / Cutting Done / On Stitching … by hand, or change an order
     // that is at one of them. JJ orders aren't in FO, so they're free.
@@ -11682,6 +11729,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       // On Production step, so a product sent straight to Ready is still counted.
       void newStatusForCut;
       await reconcileProductionCutRecord(orderId, currentUser?.name ?? null, { prevStatus: prevSupplierStatusForCut ?? "on_order" });
+      // Not in FO yet (e.g. was On Production) → comes into FO at this status's stage.
+      if (await factoryBringIntoFoAtStatus(orderId, currentUser?.name ?? "Unknown")) {
+        await prisma.activityLog.create({ data: { userName: currentUser?.name ?? "Unknown", action: "Updated", entity: "Factory Operations", entityId: String(orderId), entityName: existingOrderTitleForFo ?? `Order #${orderId}`, field: "Brought into FO at its status", toValue: String(form.get("value") ?? "") } }).catch(() => {});
+      }
       // NOTE: entering "In Shipment" does NOT auto-select a packing list — the
       // user picks the shipment manually via the Status-cell dropdown (an order
       // is only put into a list when that list is explicitly chosen). This avoids
