@@ -8621,6 +8621,16 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       const currentImages = Array.isArray(iteration.images) ? iteration.images as string[] : [];
       updates.images = [String(form.get("thumbnailImage")), ...currentImages.slice(1)];
     }
+    // Drag-and-drop reorder of a version's photos (moveImage = "from,to").
+    if (form.has("moveImage")) {
+      const [from, to] = String(form.get("moveImage")).split(",").map(Number);
+      const currentImages = Array.isArray(iteration.images) ? [...(iteration.images as string[])] : [];
+      if (Number.isInteger(from) && Number.isInteger(to) && from >= 0 && to >= 0 && from < currentImages.length && to < currentImages.length && from !== to) {
+        const [moved] = currentImages.splice(from, 1);
+        currentImages.splice(to, 0, moved);
+        updates.images = currentImages;
+      }
+    }
     if (form.has("removeImageIndex")) {
       const idx = Number(form.get("removeImageIndex"));
       const currentImages = Array.isArray(iteration.images) ? iteration.images as string[] : [];
@@ -25138,6 +25148,26 @@ function SampleIterationBlock({
     onLocalUpdate(iteration.id, { updatedAt: new Date(), imageCount: newCount });
   };
 
+  // Drag and drop to rearrange saved photos. `shown` maps display slot → the
+  // image's current server index, so a drop moves the pictures at once
+  // (cached URLs); after the server saves, the cache-buster bumps.
+  const [shown, setShown] = useState<number[] | null>(null);
+  const [dragFrom, setDragFrom] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState<number | null>(null);
+  const moveSavedImage = async (from: number, to: number) => {
+    if (from === to) return;
+    const base = shown ?? Array.from({ length: savedCount }, (_, i) => i);
+    const next = [...base];
+    const [m] = next.splice(from, 1);
+    next.splice(to, 0, m);
+    setShown(next);
+    const result = await postPortalAction({ intent: "update_sample_iteration", iterationId: String(iteration.id), moveImage: `${from},${to}` });
+    if (!result.ok) { setShown(null); return; }
+    setVersion(Date.now());
+    setShown(null);
+    onLocalUpdate(iteration.id, { updatedAt: new Date(), imageCount: savedCount });
+  };
+
   const [pendingDeleteIndex, setPendingDeleteIndex] = useState<number | null>(null);
   const doRemoveSavedImage = async (index: number) => {
     const nextCount = Math.max(0, savedCount - 1);
@@ -25312,10 +25342,19 @@ function SampleIterationBlock({
           {/* Images */}
           <div style={s.sampleIterationImages}>
             {Array.from({ length: savedCount }).map((_, index) => (
-              <div key={`saved-${index}`} style={s.sampleIterationImageWrap}>
+              <div key={`saved-${index}`}
+                draggable={shown === null}
+                title="Drag to move"
+                onDragStart={(e) => { setDragFrom(index); e.dataTransfer.effectAllowed = "move"; try { e.dataTransfer.setData("text/plain", String(index)); } catch { /* ignore */ } }}
+                onDragOver={(e) => { if (dragFrom === null) return; e.preventDefault(); e.dataTransfer.dropEffect = "move"; if (dragOver !== index) setDragOver(index); }}
+                onDragLeave={() => { if (dragOver === index) setDragOver(null); }}
+                onDrop={(e) => { e.preventDefault(); const from = dragFrom; setDragFrom(null); setDragOver(null); if (from !== null) void moveSavedImage(from, index); }}
+                onDragEnd={() => { setDragFrom(null); setDragOver(null); }}
+                style={{ ...s.sampleIterationImageWrap, cursor: "grab", opacity: dragFrom === index ? 0.4 : 1, outline: dragOver === index && dragFrom !== index ? "3px solid #b5654f" : undefined, outlineOffset: 2, transition: "opacity .15s" }}>
                 <img
-                  src={`/portal/image/sample/${iteration.id}/${index}?v=${version}`}
+                  src={`/portal/image/sample/${iteration.id}/${shown ? shown[index] : index}?v=${version}`}
                   alt={`v${iteration.version} image ${index + 1}`}
+                  draggable={false}
                   style={{ ...s.sampleIterationImage, cursor: "zoom-in" }}
                   loading="lazy"
                   decoding="async"
