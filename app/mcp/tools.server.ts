@@ -564,7 +564,29 @@ const readTools: ToolDef[] = [
         prisma.supplierOrder.findMany({ where, select: orderSelect, orderBy: { createdAt: "desc" }, take: limit }),
         prisma.supplierOrder.count({ where }),
       ]);
-      return { structured: { total_matching: total, returned: orders.length, orders: orders.map(presentOrder) } };
+      // Koku 22 Dec 2026: each order also carries its Factory Operations records
+      // per stage (pieces given / done), so FO vs status can be checked.
+      const STAGES = ["cutting", "stitching", "kaaj", "kaajsew", "btnmark", "button", "finishing", "checking", "ironing", "folding", "labelling", "packing"];
+      const maps: Record<string, Record<string, Record<string, Array<Record<string, unknown>>>>> = {};
+      for (const st of STAGES) {
+        const row = await prisma.portalSetting.findUnique({ where: { key: `factory-${st}-v1` }, select: { value: true } }).catch(() => null);
+        const v = row?.value;
+        maps[st] = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, Record<string, Array<Record<string, unknown>>>>;
+      }
+      const foOf = (id: number) => {
+        const out: Record<string, { given: number; done: number; who: string[] }> = {};
+        for (const st of STAGES) {
+          const all = Object.values(maps[st][`r:${id}`] ?? {}).flat();
+          if (!all.length) continue;
+          out[st] = {
+            given: all.reduce((a, e) => a + (Number(e.qty) || 0), 0),
+            done: all.filter((e) => e.returnedAt).reduce((a, e) => a + (Number(e.qty) || 0), 0),
+            who: [...new Set(all.map((e) => String(e.name ?? "")))].slice(0, 5),
+          };
+        }
+        return out;
+      };
+      return { structured: { total_matching: total, returned: orders.length, orders: orders.map((o) => ({ ...presentOrder(o), fo_stages: foOf(o.id) })) } };
     },
   },
   {
