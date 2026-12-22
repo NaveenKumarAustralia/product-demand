@@ -1281,8 +1281,14 @@ async function executeUpdate(p: { orderId: number; set: Record<string, string> }
     if ((current[k] ?? null) !== (before[k] ?? null)) throw new ToolInputError(`Order #${p.orderId} ${k} changed since the preview (now ${current[k] ?? "(none)"}). Preview again.`);
   }
   const intentFor: Record<string, string> = { status: "update_status", priority: "update_priority", eta: "update_eta", destination: "update_destination" };
-  for (const [k, v] of Object.entries(p.set)) await callPortalIntent(intentFor[k], { orderId: p.orderId, value: v });
+  for (const [k, v] of Object.entries(p.set)) {
+    const res = await callPortalIntent(intentFor[k], { orderId: p.orderId, value: v }) as { ok?: boolean; error?: string } | null;
+    if (res && res.ok === false) throw new ToolInputError(`Order #${p.orderId}: the portal refused the ${k} change — ${res.error ?? "not allowed"}. Nothing was changed.`);
+  }
   const after = await loadOrder(p.orderId);
+  // Never report "Done" when the portal didn't actually save it (Koku 22 Dec 2026:
+  // an FO order's status change was refused but showed as applied).
+  if (p.set.status !== undefined && after && (after.supplierStatus ?? "") !== p.set.status) throw new ToolInputError(`Order #${p.orderId}: status is still ${after.supplierStatus ?? "(none)"} — the portal didn't save the change (orders cut through Factory Operations get their status from FO; the Super Admin can change it on Existing Products Restock).`);
   return { entityId: String(p.orderId), after: after ? presentOrder(after) : null };
 }
 
