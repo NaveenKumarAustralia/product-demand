@@ -8389,6 +8389,61 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return jsonResponse({ ok: true, scanned, updatedRows, updatedCollections });
   }
 
+  // Koku 22 Dec 2026: FO "⚠ Info missing" popup — see what's missing for a
+  // product's cost and fix it right there (style, fabric, style costs).
+  if (intent === "factory_cost_info") {
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const title = String(form.get("title") ?? "").trim();
+    if (!title) return Response.json({ ok: false, error: "No product" }, { status: 400 });
+    const productInfo = await loadProductInfoForAction();
+    const sheets = await loadManualFabricSheetsForAction();
+    const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(sheets)));
+    const blocker = lookup.blockerForTitle(title);
+    const problem = factoryCostBlockerFor(title, lookup);
+    const lower = title.toLowerCase();
+    const styles = productInfo.categories.flatMap((c) => c.styles.filter((st) => !st.hidden).map((st) => ({ id: st.id, name: st.name, categoryId: c.id, category: c.name })));
+    const overrideId = productInfo.titleStyleOverrides?.[lower];
+    const byName = blocker.styleName ? styles.find((st) => st.name.toLowerCase() === String(blocker.styleName).toLowerCase()) : undefined;
+    const sref = (overrideId ? styles.find((st) => st.id === overrideId) : undefined) ?? byName ?? null;
+    const style = sref ? productInfo.categories.find((c) => c.id === sref.categoryId)?.styles.find((st) => st.id === sref.id) ?? null : null;
+    const b = lookup.fabricBreakdownForTitle(title);
+    return jsonResponse({
+      ok: true,
+      title,
+      problem,
+      missing: blocker.missing,
+      styleName: blocker.styleName,
+      style: style && sref ? { id: style.id, categoryId: sref.categoryId, name: style.name, averageMeters: style.averageMeters ?? null, stitchingCost: style.stitchingCost ?? null, stitchingCostFabricator: style.stitchingCostFabricator ?? null, zipButtonsCost: style.zipButtonsCost ?? null, liningTrimCost: style.liningTrimCost ?? null } : null,
+      fabric: b ? { name: b.fabricName, costPerMeter: b.costPerMeter, meters: b.meters } : null,
+      fabricOverride: productInfo.titleFabricOverrides?.[lower] ?? null,
+      styles: styles.map((st) => ({ id: st.id, name: st.name, category: st.category })),
+      fabrics: lookup.allFabrics().map((f) => ({ key: f.key, name: f.fabricName, sheet: f.sheetName, type: f.fabricType ?? "", cost: f.costPerMeter })),
+    });
+  }
+  if (intent === "factory_fix_style_costs") {
+    // Only the fields sent are changed (blank = leave as is).
+    if (!canUseFactoryOps(currentUser)) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const categoryId = String(form.get("categoryId") ?? "");
+    const styleId = String(form.get("styleId") ?? "");
+    const productInfo = await loadProductInfoForAction();
+    const style = productInfo.categories.find((c) => c.id === categoryId)?.styles.find((st) => st.id === styleId);
+    if (!style) return Response.json({ ok: false, error: "Style not found" }, { status: 404 });
+    const changed: string[] = [];
+    for (const k of ["averageMeters", "stitchingCost", "stitchingCostFabricator", "zipButtonsCost", "liningTrimCost"] as const) {
+      const raw = String(form.get(k) ?? "").trim();
+      if (!raw) continue;
+      const v = Number(raw);
+      if (!Number.isFinite(v) || v < 0) return Response.json({ ok: false, error: `${k}: not a number` }, { status: 400 });
+      if (style[k] !== v) { style[k] = v; changed.push(`${k} ${v}`); }
+    }
+    if (changed.length) {
+      style.totalCost = (style.stitchingCost ?? 0) + (style.fabricCost ?? 0) + (style.zipButtonsCost ?? 0) + (style.liningTrimCost ?? 0) + (style.factoryCost ?? 0) + (style.factoryProfit ?? 0);
+      await saveProductInfo(productInfo);
+      await prisma.activityLog.create({ data: { userName: currentUser?.name ?? "Unknown", action: "Updated", entity: "Product Information", entityId: styleId, entityName: style.name, field: "Style costs (from FO Info missing)", toValue: changed.join(", ") } }).catch(() => {});
+    }
+    return jsonResponse({ ok: true, changed });
+  }
+
   if (intent === "set_title_style_override") {
     // Link a product title (case-insensitive) to an explicit style id
     // so future cost lookups skip the prefix matcher. Empty styleId
@@ -46950,6 +47005,138 @@ function FactoryNotesCell({ order, notes }: { order: FactoryOpsOrder; notes: { u
 }
 
 
+
+// Koku 22 Dec 2026: FO "⚠ Info missing" → this popup. Shows what is missing
+// for the product's cost (style, fabric, style costs) and lets you fix it
+// right here: link the style, link the exact fabric (it then shows up in that
+// fabric's Products list on Fabric in Stock by itself), fill style costs.
+type FoCostInfo = {
+  ok: boolean; error?: string; title: string; problem: string | null; missing: "style" | "fabric" | null; styleName: string | null;
+  style: { id: string; categoryId: string; name: string; averageMeters: number | null; stitchingCost: number | null; stitchingCostFabricator: number | null; zipButtonsCost: number | null; liningTrimCost: number | null } | null;
+  fabric: { name: string; costPerMeter: number; meters: number } | null;
+  fabricOverride: string | null;
+  styles: Array<{ id: string; name: string; category: string }>;
+  fabrics: Array<{ key: string; name: string; sheet: string; type: string; cost: number }>;
+};
+function FactoryCostFixPopup({ title, onClose }: { title: string; onClose: () => void }) {
+  const info = useFetcher<FoCostInfo>();
+  const act = useFetcher<{ ok?: boolean; error?: string }>();
+  const load = () => info.submit({ intent: "factory_cost_info", title }, { method: "post" });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { load(); }, [title]);
+  const wasActing = useRef(false);
+  useEffect(() => {
+    if (act.state !== "idle") { wasActing.current = true; return; }
+    if (wasActing.current) { wasActing.current = false; load(); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [act.state]);
+  const d = info.data && info.data.ok ? info.data : null;
+  const [styleQ, setStyleQ] = useState("");
+  const [fabQ, setFabQ] = useState("");
+  const [pickStyle, setPickStyle] = useState(false);
+  const [pickFab, setPickFab] = useState(false);
+  const [vals, setVals] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!d?.style) return;
+    const v = (n: number | null) => (n === null || n === undefined ? "" : String(n));
+    setVals({ stitchingCost: v(d.style.stitchingCost), stitchingCostFabricator: v(d.style.stitchingCostFabricator), averageMeters: v(d.style.averageMeters), zipButtonsCost: v(d.style.zipButtonsCost), liningTrimCost: v(d.style.liningTrimCost) });
+  }, [d?.style?.id, d?.style?.stitchingCost, d?.style?.averageMeters]); // eslint-disable-line react-hooks/exhaustive-deps
+  const busy = act.state !== "idle" || info.state !== "idle";
+  const styleHits = (d?.styles ?? []).filter((st) => !styleQ.trim() || `${st.name} ${st.category}`.toLowerCase().includes(styleQ.trim().toLowerCase())).slice(0, 10);
+  const fabHits = (d?.fabrics ?? []).filter((f) => !fabQ.trim() || `${f.name} ${f.sheet} ${f.type}`.toLowerCase().includes(fabQ.trim().toLowerCase())).slice(0, 12);
+  const box: React.CSSProperties = { border: "1px solid #e5e7eb", borderRadius: 10, padding: 12, display: "flex", flexDirection: "column", gap: 8 };
+  const input: React.CSSProperties = { border: "1px solid #d1d5db", borderRadius: 8, padding: "7px 10px", fontSize: 14, width: "100%", boxSizing: "border-box" };
+  const btn: React.CSSProperties = { border: "1px solid #0d9488", background: "#f0fdfa", color: "#0f766e", borderRadius: 8, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" };
+  const missingVal = (k: string) => !String(vals[k] ?? "").trim() || Number(vals[k]) <= 0;
+  const costRow = (k: string, label: string, unit: string, need: boolean) => (
+    <label key={k} style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 13 }}>
+      <span style={{ width: 220, fontWeight: 600, color: need && missingVal(k) ? "#b91c1c" : "#374151" }}>{label}{need && missingVal(k) ? " — missing" : ""}</span>
+      <input type="text" inputMode="decimal" value={vals[k] ?? ""} onChange={(e) => setVals((v) => ({ ...v, [k]: e.target.value.replace(/[^0-9.]/g, "") }))} style={{ ...input, width: 120, borderColor: need && missingVal(k) ? "#fca5a5" : "#d1d5db" }} />
+      <span style={{ color: "#9ca3af" }}>{unit}</span>
+    </label>
+  );
+  return createPortal(
+    <>
+      <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 1400 }} onClick={onClose} />
+      <div style={{ position: "fixed", left: "50%", top: "50%", transform: "translate(-50%,-50%)", zIndex: 1401, width: 640, maxWidth: "95vw", maxHeight: "88vh", overflow: "auto", background: "#fff", borderRadius: 14, boxShadow: "0 20px 50px rgba(0,0,0,0.25)", padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+          <div>
+            <div style={{ fontSize: 18, fontWeight: 800 }}>{title}</div>
+            <div style={{ fontSize: 13, color: "#6b7280" }}>What&rsquo;s missing for its cost — fix it here, the page stays open.</div>
+          </div>
+          <button type="button" onClick={onClose} style={{ border: "none", background: "none", fontSize: 20, cursor: "pointer", color: "#6b7280" }}>✕</button>
+        </div>
+        {!info.data && <div style={{ color: "#6b7280" }}>Loading…</div>}
+        {info.data && !info.data.ok && <div style={{ color: "#b91c1c" }}>{info.data.error ?? "Could not load"}</div>}
+        {d && (d.problem
+          ? <div style={{ background: "#fef2f2", border: "1px solid #fecaca", color: "#991b1b", borderRadius: 10, padding: "10px 12px", fontSize: 14, fontWeight: 600 }}>⚠ {d.problem}</div>
+          : <div style={{ background: "#f0fdf4", border: "1px solid #bbf7d0", color: "#166534", borderRadius: 10, padding: "10px 12px", fontSize: 14, fontWeight: 700 }}>✓ All set — this can be given for cutting now.</div>)}
+        {d && (
+          <>
+            <div style={box}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={{ fontWeight: 800, width: 70 }}>Style</span>
+                <span style={{ flex: 1, color: d.style ? "#111827" : "#b91c1c", fontWeight: 600 }}>{d.style ? d.style.name : "Not linked"}</span>
+                <button type="button" style={btn} onClick={() => setPickStyle((v) => !v)}>{d.style ? "Change" : "Pick style"}</button>
+              </div>
+              {pickStyle && (
+                <>
+                  <input autoFocus placeholder="Search style (e.g. Maxi Skirt)" value={styleQ} onChange={(e) => setStyleQ(e.target.value)} style={input} />
+                  <div style={{ display: "flex", flexDirection: "column", maxHeight: 220, overflow: "auto", border: "1px solid #f1f5f9", borderRadius: 8 }}>
+                    {styleHits.map((st) => (
+                      <button key={st.id} type="button" disabled={busy} onClick={() => { act.submit({ intent: "set_title_style_override", title, styleId: st.id }, { method: "post" }); setPickStyle(false); setStyleQ(""); }}
+                        style={{ textAlign: "left", border: "none", borderBottom: "1px solid #f1f5f9", background: "#fff", padding: "7px 10px", cursor: "pointer", fontSize: 13 }}>
+                        {st.name} <span style={{ color: "#9ca3af" }}>· {st.category}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+            <div style={box}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <span style={{ fontWeight: 800, width: 70 }}>Fabric</span>
+                <span style={{ flex: 1, color: d.fabric ? "#111827" : "#b91c1c", fontWeight: 600 }}>{d.fabric ? `${d.fabric.name} · ₹${d.fabric.costPerMeter}/m` : (d.missing === "fabric" ? "Not matched" : "—")}</span>
+                <button type="button" style={btn} onClick={() => setPickFab((v) => !v)}>{d.fabric ? "Change" : "Link fabric"}</button>
+              </div>
+              {pickFab && (
+                <>
+                  <input autoFocus placeholder="Search fabric in stock (name or type)" value={fabQ} onChange={(e) => setFabQ(e.target.value)} style={input} />
+                  <div style={{ display: "flex", flexDirection: "column", maxHeight: 240, overflow: "auto", border: "1px solid #f1f5f9", borderRadius: 8 }}>
+                    {fabHits.map((f) => (
+                      <button key={f.key} type="button" disabled={busy} onClick={() => { act.submit({ intent: "set_title_fabric_override", title, fabricKey: f.key }, { method: "post" }); setPickFab(false); setFabQ(""); }}
+                        style={{ textAlign: "left", border: "none", borderBottom: "1px solid #f1f5f9", background: "#fff", padding: "7px 10px", cursor: "pointer", fontSize: 13, display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <span>{f.name} <span style={{ color: "#9ca3af" }}>· {f.type || f.sheet}</span></span>
+                        <span style={{ color: f.cost > 0 ? "#374151" : "#b91c1c" }}>{f.cost > 0 ? `₹${f.cost}/m` : "no price"}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#6b7280" }}>The linked product also shows in this fabric&rsquo;s Products list on Fabric in Stock.</div>
+                </>
+              )}
+            </div>
+            {d.style && (
+              <div style={box}>
+                <div style={{ fontWeight: 800 }}>Style costs — {d.style.name} <span style={{ fontWeight: 500, color: "#6b7280", fontSize: 12 }}>(saved in Product Information, for every product of this style)</span></div>
+                {costRow("stitchingCost", "Stitching — factory tailors", "₹ / pc", true)}
+                {costRow("stitchingCostFabricator", "Stitching — fabricators", "₹ / pc", false)}
+                {costRow("averageMeters", "Fabric per piece", "meters", true)}
+                {costRow("zipButtonsCost", "Zip / buttons", "₹ / pc", false)}
+                {costRow("liningTrimCost", "Lining / trim", "₹ / pc", false)}
+                <div>
+                  <button type="button" disabled={busy} onClick={() => act.submit({ intent: "factory_fix_style_costs", categoryId: d.style!.categoryId, styleId: d.style!.id, ...vals }, { method: "post" })}
+                    style={{ ...btn, background: "#0d9488", color: "#fff" }}>{act.state !== "idle" ? "Saving…" : "Save style costs"}</button>
+                  {act.data && act.data.ok === false ? <span style={{ marginLeft: 10, color: "#b91c1c", fontSize: 13 }}>{act.data.error}</span> : null}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </>,
+    document.body,
+  );
+}
 function FactoryOrderTable({
   orders, restockSettings, emptyText, cutting, urgency, pins, reorder, notes, extraCol,
 }: {
@@ -46978,6 +47165,8 @@ function FactoryOrderTable({
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
   // "किसने बनाया" column: which order's flow popup is open.
+  // Koku 22 Dec 2026: "⚠ Info missing" opens a popup to see and fix it here.
+  const [costFixTitle, setCostFixTitle] = useState<string | null>(null);
   const [flowKey, setFlowKey] = useState<string | null>(null);
   const [cutTarget, setCutTarget] = useState<{ key: string; size: string } | null>(null);
   // Rows whose Shopify stock / sold dropdown is open (arrow in the Product cell).
@@ -47084,6 +47273,7 @@ function FactoryOrderTable({
     // overflowX "scroll" keeps the horizontal scrollbar always visible at the
     // bottom of the box (same as the restock / fabric tables).
     <>
+    {costFixTitle ? <FactoryCostFixPopup title={costFixTitle} onClose={() => setCostFixTitle(null)} /> : null}
     {cutting && cutTarget && (() => {
       const o = orders.find((x) => x.key === cutTarget.key);
       return o ? (
@@ -47260,9 +47450,10 @@ function FactoryOrderTable({
                     </a>
                   ) : null}
                   {cutting && (cutting.stage ?? "cutting") === "cutting" && o.costBlocker ? (
-                    <div title={o.costBlocker} style={{ marginTop: 4, fontSize: 11, fontWeight: 800, color: "#fff", background: "#dc2626", borderRadius: 6, padding: "2px 6px", display: "inline-block" }}>
+                    <button type="button" title={`${o.costBlocker} — click to see and fix`} onClick={(e) => { e.stopPropagation(); setCostFixTitle(o.productTitle); }}
+                      style={{ marginTop: 4, fontSize: 11, fontWeight: 800, color: "#fff", background: "#dc2626", border: "none", borderRadius: 6, padding: "2px 6px", display: "inline-block", cursor: "pointer" }}>
                       ⚠ Info missing
-                    </div>
+                    </button>
                   ) : null}
                   {/* Shopify stock / sold dropdown — just the arrow in the bottom-right
                       corner, same as the Existing Products Restock SKU cell. */}
