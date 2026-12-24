@@ -5,7 +5,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 // Each head gets their own preset points (Settings → Users, one per line) and can
 // add their own extra points too ("+ अपनी बात जोड़ो"). Data: /api/daily-reports.
 
-type Answer = { q: string; a: string; own?: boolean; audio?: string[] };
+type Answer = { q: string; a: string; own?: boolean; audio?: string[]; hi?: string; en?: string; qHi?: string; qEn?: string };
 type Report = { id: string; userId: string; userName: string; date: string; at: string; createdAt: string; answers?: Answer[] };
 type Me = { id: string; name: string; canSend: boolean; canSeeAll: boolean; points: string[] };
 type Clip = { id?: string; url: string; data?: string };
@@ -101,8 +101,21 @@ function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boo
       </div>
       {rows.map((x, i) => (
         <div key={i}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>{x.q ? pointLabel(x.q, lang) : T[lang].other}</div>
-          {x.a ? <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{withTags(x.a)}</div> : null}
+          <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280" }}>{x.q ? (x.own ? ((lang === "en" ? x.qEn : x.qHi) || x.q) : pointLabel(x.q, lang)) : T[lang].other}</div>
+          {x.a ? (() => {
+            const shown = (lang === "en" ? x.en : x.hi) || x.a;
+            return (
+              <>
+                <div style={{ fontSize: 14, color: "#111827", whiteSpace: "pre-wrap", marginTop: 2 }}>{withTags(shown)}</div>
+                {shown.trim() !== x.a.trim() && (
+                  <details style={{ marginTop: 2 }}>
+                    <summary style={{ fontSize: 11, color: "#9ca3af", cursor: "pointer" }}>{lang === "en" ? "As written / spoken" : "जैसा लिखा / बोला गया"}</summary>
+                    <div style={{ fontSize: 13, color: "#4b5563", whiteSpace: "pre-wrap" }}>{withTags(x.a)}</div>
+                  </details>
+                )}
+              </>
+            );
+          })() : null}
           {(x.audio ?? []).map((id) => <audio key={id} controls preload="none" src={audioUrl(id)} style={{ display: "block", marginTop: 6, height: 36, maxWidth: "100%" }} />)}
         </div>
       ))}

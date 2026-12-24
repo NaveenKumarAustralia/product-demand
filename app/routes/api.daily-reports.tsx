@@ -22,7 +22,35 @@ export const DEFAULT_DAILY_REPORT_POINTS = [
   "कल का प्लान",
   "सुझाव",
 ];
-export type DailyReportAnswer = { q: string; a: string; own?: boolean; audio?: string[] };
+// hi / en: the same answer in Hindi and English (Koku 22 Dec 2026) — staff speak or
+// write in either language, the portal's AI fills the other, readers pick a language.
+export type DailyReportAnswer = { q: string; a: string; own?: boolean; audio?: string[]; hi?: string; en?: string; qHi?: string; qEn?: string };
+
+async function translateBoth(items: Array<{ q: string; a: string; own?: boolean }>): Promise<Array<{ hi: string; en: string; qHi?: string; qEn?: string }> | null> {
+  const key = process.env.ANTHROPIC_API_KEY;
+  if (!key || !items.length) return null;
+  const model = process.env.ANTHROPIC_MODEL || "claude-sonnet-5";
+  const input = items.map((x, i) => ({ i, text: x.a, ...(x.own && x.q ? { title: x.q } : {}) }));
+  const prompt = `These are parts of a daily work report from a garment-factory department head in India (cutting, stitching, kaaj/button, checking, ironing, packing, fabric). Each part may be in Hindi, English or Hinglish, and may come from speech-to-text, so fix obvious speech-to-text mistakes but never add or drop facts. For every part give the same meaning in BOTH simple Hindi (Devanagari; common English work words like cutting, order, portal may stay as they are) and simple English. Keep names, numbers and @tags (like @Koku) exactly. If a part has a "title", translate it too.\n\nReply with JSON only: [{"i":0,"hi":"...","en":"...","titleHi":"...","titleEn":"..."}, ...] (title fields only when a title was given).\n\n${JSON.stringify(input)}`;
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model, max_tokens: 4000, messages: [{ role: "user", content: prompt }] }),
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!res.ok) return null;
+    const j = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
+    const text = (j.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+    const m = text.match(/\[[\s\S]*\]/);
+    if (!m) return null;
+    const arr = JSON.parse(m[0]) as Array<{ i?: number; hi?: string; en?: string; titleHi?: string; titleEn?: string }>;
+    return items.map((_, i) => {
+      const r = arr.find((x) => Number(x.i) === i) ?? {};
+      return { hi: String(r.hi ?? "").trim(), en: String(r.en ?? "").trim(), ...(r.titleHi ? { qHi: String(r.titleHi).trim() } : {}), ...(r.titleEn ? { qEn: String(r.titleEn).trim() } : {}) };
+    });
+  } catch { return null; }
+}
 // Voice recordings (Koku 22 Dec 2026): each clip is stored on its own key so the
 // reports list stays small; played back via GET /api/daily-reports?audio=<id>.
 const AUDIO_KEY = (id: string) => `daily-report-audio:${id}`;
@@ -151,6 +179,28 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const now = new Date().toISOString();
   const all = await loadReports();
   const i = all.findIndex((r) => r.userId === u.id && r.date === date);
+  // Hindi + English of every written answer. Unchanged answers keep their
+  // earlier translation; if the AI is down the report still saves (original only).
+  {
+    const prev = i >= 0 ? all[i].answers : [];
+    const need: number[] = [];
+    answers.forEach((x, k) => {
+      if (!x.a) return;
+      const old = prev.find((p) => p.q === x.q && p.a === x.a && (p.hi || p.en));
+      if (old) { x.hi = old.hi; x.en = old.en; if (old.qHi) x.qHi = old.qHi; if (old.qEn) x.qEn = old.qEn; }
+      else need.push(k);
+    });
+    if (need.length) {
+      const tr = await translateBoth(need.map((k) => answers[k]));
+      if (tr) need.forEach((k, n) => {
+        const t = tr[n];
+        if (t.hi) answers[k].hi = t.hi;
+        if (t.en) answers[k].en = t.en;
+        if (t.qHi) answers[k].qHi = t.qHi;
+        if (t.qEn) answers[k].qEn = t.qEn;
+      });
+    }
+  }
   if (i >= 0) {
     all[i] = { ...all[i], userName: u.name, at: now, answers };
   } else {
