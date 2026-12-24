@@ -211,6 +211,13 @@ type FactoryOpsOrder = {
   // Cutting can't be given while this is set (Koku 17 Dec 2026): the cost
   // info Aisling's daily cut record needs is missing. Says what's missing.
   costBlocker?: string | null;
+  // Production Sample (Koku 24 Dec 2026): a 1-piece order of a NEW product's
+  // smallest size, made and air-shipped to Australia ahead of the main order.
+  prodSample?: { parentId: number; size: string } | null;
+  // On a new product's order: the "🧪 Production Sample" button can make one.
+  canProdSample?: boolean;
+  // A sample was already made from this order.
+  hasProdSample?: boolean;
   productTitle: string;
   productImageUrl: string | null;
   supplier: string;
@@ -283,6 +290,78 @@ const FOLDING_SPLIT_CUTOFF_KEY = "factory-folding-split-v1";
 const KAAJ_SPLIT_CUTOFF_KEY = "factory-kaaj-split-v1";
 // orderKey → the status an order had before giving moved it (so ✕ can undo it).
 const FACTORY_AUTO_STATUS_KEY = "factory-auto-status-v1";
+// sampleOrderId → { parentId, size, at, by } (Koku 24 Dec 2026).
+const FACTORY_PROD_SAMPLE_KEY = "factory-production-samples-v1";
+type FactoryProdSampleMap = Record<string, { parentId: number; size: string; at: string; by: string }>;
+// Production Sample (Koku 24 Dec 2026): picking "Sample Needed" in a Collections
+// row's Sample column, once that product is created in Shopify (has its open
+// restock order), makes a separate 1-piece order of the smallest size — same
+// product, SKU and barcode. It shows in FO's Production Sample tab, goes through
+// every stage, gets its own (air) shipment at Ready, and shows on Existing
+// Products Restock as a 1-pc order. The main order is untouched. One per order.
+const PROD_SAMPLE_SMALLEST = ["Free Size", "XXS", "XS", "S/M", "S", "M/L", "M", "L/XL", "L", "XL", "2XL", "3XL", "4XL"];
+async function createProdSampleOrder(parentId: number, actor: string): Promise<number | null> {
+  const order = await prisma.supplierOrder.findUnique({ where: { id: parentId }, include: { lines: { orderBy: { id: "asc" } } } });
+  if (!order || order.status !== "open" || (order.supplier ?? "").trim().toLowerCase() === "jj") return null;
+  const psRaw = await loadFactoryJson<FactoryProdSampleMap>(FACTORY_PROD_SAMPLE_KEY, {});
+  const ps: FactoryProdSampleMap = psRaw && typeof psRaw === "object" && !Array.isArray(psRaw) ? { ...psRaw } : {};
+  if (ps[String(parentId)] || Object.values(ps).some((v) => Number(v?.parentId) === parentId)) return null;
+  type PsLine = { variantId: string | null; variantTitle: string | null; sku: string | null; barcode: string | null; qtyOrdered: number; costPrice: unknown };
+  const lines = (order.lines as unknown as PsLine[]).filter((l: PsLine) => (Number(l.qtyOrdered) || 0) > 0 && factoryNormalizeSize(l.variantTitle ?? ""));
+  if (!lines.length) return null;
+  const rank = (l: { variantTitle: string | null }) => { const i = PROD_SAMPLE_SMALLEST.indexOf(factoryNormalizeSize(l.variantTitle ?? "")); return i < 0 ? 99 : i; };
+  const line = [...lines].sort((a, b) => rank(a) - rank(b))[0];
+  const size = factoryNormalizeSize(line.variantTitle ?? "");
+  // A 1-piece order with Sample Needed IS the sample — no extra order (Koku 24 Dec 2026).
+  if (lines.reduce((n: number, l: PsLine) => n + (Number(l.qtyOrdered) || 0), 0) === 1) {
+    ps[String(parentId)] = { parentId, size, at: new Date().toISOString(), by: actor };
+    await prisma.portalSetting.upsert({ where: { key: FACTORY_PROD_SAMPLE_KEY }, create: { key: FACTORY_PROD_SAMPLE_KEY, value: ps }, update: { value: ps } });
+    await prisma.activityLog.create({ data: { userName: actor, action: "Updated", entity: "Restock Order", entityId: String(parentId), entityName: order.productTitle ?? `Order #${parentId}`, field: "Marked as Production Sample (1-pc order, Sample Needed in Collections)", toValue: size } }).catch(() => {});
+    return parentId;
+  }
+  const created = await prisma.supplierOrder.create({
+    data: {
+      shop: order.shop, poNumber: order.poNumber, supplier: order.supplier,
+      productId: order.productId, productTitle: order.productTitle, productType: order.productType,
+      status: "open", supplierStatus: "on_order", priority: order.priority,
+      productImageUrl: order.productImageUrl, eta: order.eta, createdAt: order.createdAt, totalQty: 1,
+      lines: { create: [{ variantId: line.variantId, variantTitle: line.variantTitle, sku: line.sku, barcode: line.barcode, qtyOrdered: 1, costPrice: line.costPrice }] },
+    },
+    select: { id: true },
+  });
+  ps[String(created.id)] = { parentId, size, at: new Date().toISOString(), by: actor };
+  await prisma.portalSetting.upsert({ where: { key: FACTORY_PROD_SAMPLE_KEY }, create: { key: FACTORY_PROD_SAMPLE_KEY, value: ps }, update: { value: ps } });
+  await prisma.activityLog.create({ data: { userName: actor, action: "Created", entity: "Restock Order", entityId: String(created.id), entityName: order.productTitle ?? `Order #${parentId}`, field: "Production Sample (1 pc) — Sample Needed in Collections", toValue: `${size} · from order #${parentId}` } }).catch(() => {});
+  return created.id;
+}
+// Rows whose Sample chip was CHANGED to "Sample Needed" (from this feature on —
+// old rows already showing it are left alone) wait here until their product is
+// in Shopify (has its open restock order); then the sample is made, once.
+const FACTORY_PROD_SAMPLE_WANTED_KEY = "factory-production-sample-wanted-v1"; // [{ collectionId, rowKey, at, by }]
+type ProdSampleWanted = Array<{ collectionId: number; rowKey: string; at: string; by: string }>;
+async function ensureProdSamplesFromCollections(actor: string, add: ProdSampleWanted = []): Promise<void> {
+  try {
+    const raw = await loadFactoryJson<ProdSampleWanted>(FACTORY_PROD_SAMPLE_WANTED_KEY, []);
+    let wanted: ProdSampleWanted = Array.isArray(raw) ? [...raw] : [];
+    for (const w of add) if (!wanted.some((x) => x.collectionId === w.collectionId && x.rowKey === w.rowKey)) wanted.push(w);
+    if (!wanted.length) return;
+    const cols = (await prisma.collection.findMany({ where: { id: { in: [...new Set(wanted.map((w) => w.collectionId))] } }, select: { id: true, rows: true } })) as Array<{ id: number; rows: unknown }>;
+    const rowsBy = new Map<number, Array<Record<string, string>>>(cols.map((c: { id: number; rows: unknown }) => [c.id, Array.isArray(c.rows) ? (c.rows as Array<Record<string, string>>) : []]));
+    const keep: ProdSampleWanted = [];
+    for (const w of wanted) {
+      const row = (rowsBy.get(w.collectionId) ?? []).find((r: Record<string, string>) => String(r?.__rowKey ?? "") === w.rowKey);
+      if (!row || String(row.sample ?? "").trim() !== "sample_needed") continue; // chip changed back / row gone
+      const oid = Number(String(row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim());
+      if (!(oid > 0)) { keep.push(w); continue; } // not in Shopify yet — wait
+      await createProdSampleOrder(oid, w.by || actor);
+    }
+    if (keep.length !== wanted.length || add.length) {
+      wanted = keep;
+      await prisma.portalSetting.upsert({ where: { key: FACTORY_PROD_SAMPLE_WANTED_KEY }, create: { key: FACTORY_PROD_SAMPLE_WANTED_KEY, value: wanted }, update: { value: wanted } });
+    }
+  } catch (e) { console.warn("[production samples] skipped:", e); }
+}
+
 type FactoryStage = typeof FACTORY_STAGES[number];
 const FACTORY_STAGE_KEYS: Record<FactoryStage, string> = {
   cutting: "factory-cutting-v1", stitching: "factory-stitching-v1", kaaj: "factory-kaaj-v1", kaajsew: "factory-kaajsew-v1", btnmark: "factory-btnmark-v1", button: "factory-button-v1", finishing: "factory-finishing-v1",
@@ -1063,6 +1142,9 @@ function foOrderFromRestock(o: FoRowRaw): FactoryOpsOrder {
   };
 }
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
+  // Rows marked "Sample Needed" whose product was created in Shopify since (any
+  // create path) get their Production Sample here too — once each.
+  await ensureProdSamplesFromCollections("Sample Needed (auto)");
   const staffPromise = fetchAislingStaff();
   const mistakesPromise = loadFactoryMistakes();
   const overridesPromise = loadFactoryJson<Record<string, FactoryPrioOverride>>(FACTORY_PRIO_OVERRIDES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
@@ -1126,6 +1208,22 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     const n = pid.replace(/[^0-9]/g, "");
     if (n) closedProductIds.add(n);
   }
+  // Production Samples: mark sample orders; offer the button on a NEW
+  // product's order (its product was never made before) that has no sample yet.
+  {
+    const psRaw = await loadFactoryJson<FactoryProdSampleMap>(FACTORY_PROD_SAMPLE_KEY, {});
+    const ps = psRaw && typeof psRaw === "object" && !Array.isArray(psRaw) ? psRaw : {};
+    const parents = new Set(Object.values(ps).map((v) => Number(v?.parentId)));
+    for (const o of orders) {
+      const mine = ps[String(o.id)];
+      if (mine) { o.prodSample = { parentId: Number(mine.parentId), size: String(mine.size ?? "") }; continue; }
+      if (parents.has(o.id)) { o.hasProdSample = true; continue; }
+      const pid = String(o.productId ?? "").trim();
+      const pidN = pid.replace(/[^0-9]/g, "");
+      o.canProdSample = Boolean(pid) && !closedProductIds.has(pid) && !(pidN && closedProductIds.has(pidN));
+    }
+  }
+  const prodSampleIds = new Set(orders.filter((o) => o.prodSample).map((o) => String(o.id)));
   const linkedProductIds = new Set<string>();
   const openOrderIds = new Set<string>();
   const openOrderTitles = new Set<string>();
@@ -1169,7 +1267,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     const linked = (row[COL_ROW_RESTOCK_ORDER_ID] ?? "").trim();
     if (linked && openFactoryById.has(linked)) return linked;
     const status = (row.status ?? "").trim();
-    const cands = (factoryRows as FoRow[]).filter((o: FoRow) => {
+    const cands = (factoryRows as FoRow[]).filter((o: FoRow) => !prodSampleIds.has(String(o.id))).filter((o: FoRow) => {
       const op = String(o.productId ?? "").trim();
       const opn = op.replace(/[^0-9]/g, "");
       const t = String(o.productTitle ?? "").trim().toLowerCase();
@@ -9431,6 +9529,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         }
       } catch (e) {
         console.warn("[collection mention sync] failed:", e);
+      }
+      // "Sample Needed" just picked on a row → its 1-pc Production Sample (now, or once the product is in Shopify).
+      {
+        const add: ProdSampleWanted = [];
+        for (const row of merged.finalRows) {
+          const key = String(row.__rowKey ?? "");
+          if (!key || String(row.sample ?? "").trim() !== "sample_needed") continue;
+          if (String((merged.previousByKey.get(key) ?? {}).sample ?? "").trim() === "sample_needed") continue;
+          add.push({ collectionId: id, rowKey: key, at: new Date().toISOString(), by: currentUser?.name ?? "Unknown" });
+        }
+        if (add.length) await ensureProdSamplesFromCollections(currentUser?.name ?? "Unknown", add);
       }
       return jsonResponse({ ok: true, updatedAt: newUpdatedAt, merged: merged.merged });
     }
@@ -45404,6 +45513,8 @@ function usaAdminProductUrl(productId: string, shopDomain: string | null): strin
 // data; the middle departments (Tailoring/Finishing/Checking) show a "tracking
 // coming in Phase 2" state with the in-production count for context. No writes.
 const FACTORY_TABS = [
+  // Koku 24 Dec 2026: 1-pc Production Samples (from "Sample Needed" in Collections) are cut here.
+  { id: "prodsample", label: "Production Sample" },
   { id: "cutting", label: "Cutting" },
   { id: "stitching", label: "Stitching" },
   { id: "kaaj", label: "Kaaj Marking" },
@@ -47556,6 +47667,7 @@ function FactoryOrderTable({
                 </td>
                 <td style={{ ...fo.gtd, verticalAlign: "middle", textAlign: "center", overflow: "visible", ...tint, ...foFreeze(3) }}>
                   <div style={{ fontWeight: 700, color: "#111827", fontSize: 16, lineHeight: 1.3, whiteSpace: "normal", overflowWrap: "anywhere" }}>{o.productTitle || "(untitled)"}</div>
+                  {o.prodSample ? <div style={{ marginTop: 4 }}><span title="1-piece Production Sample — goes to Australia on its own air shipment" style={{ display: "inline-block", background: "#fef3c7", color: "#92400e", border: "1px solid #fcd34d", borderRadius: 999, padding: "1px 8px", fontSize: 12, fontWeight: 800 }}>🧪 Production Sample · {o.prodSample.size || "1 pc"}</span></div> : null}
                   {stamp ? (
                     <div
                       aria-hidden
@@ -48243,10 +48355,13 @@ function FactoryOperationsPanel({
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   // Orders already with a master go first (Koku, 10 Dec 2026), then the priority order.
-  const cuttingOrders = useMemo(() => factoryGroupSameProduct(factoryCuttingInProgressFirst(
+  const cuttingAll = useMemo(() => factoryGroupSameProduct(factoryCuttingInProgressFirst(
     prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"),
     (o) => factoryCuttingInProgress(o.supplierStatus, data?.stages.cutting[o.key]),
   ), (o) => o.productTitle), [all, prio, data, manualOrder, manualPins]);
+  // Production Samples are cut in their own tab; the Cutting tab has the rest.
+  const cuttingOrders = useMemo(() => cuttingAll.filter((o) => !o.prodSample), [cuttingAll]);
+  const prodSampleOrders = useMemo(() => cuttingAll.filter((o) => o.prodSample), [cuttingAll]);
   // Save a stage's new top-to-bottom order (local first, so it moves instantly).
   const manualFetcher = useFetcher();
   const saveManualOrder = (st: FactoryStage, keys: string[] | null, moved: string[] = []) => {
@@ -48383,11 +48498,12 @@ function FactoryOperationsPanel({
       const list = tab === "inshipment" ? inShipment : (data.history ?? []);
       return `${tab === "inshipment" ? "In shipment — on the way" : "History — shipments loaded on Shopify"} · ${rp(list.length, list.reduce((a, o) => a + o.total, 0))}`;
     }
-    const list = tab === "ready" ? readyPacked : stageView(tab as FactoryStage).orders;
-    const capOf = tab === "ready" ? doneAt("packing") : stageView(tab as FactoryStage).capacity;
+    const list = tab === "ready" ? readyPacked : tab === "prodsample" ? prodSampleOrders : tab === "cutting" ? cuttingOrders : stageView(tab as FactoryStage).orders;
+    const capOf = tab === "ready" ? doneAt("packing") : tab === "prodsample" || tab === "cutting" ? undefined : stageView(tab as FactoryStage).capacity;
     const pcs = list.reduce((sum, o) => sum + (capOf ? Object.values(capOf(o)).reduce((a, b) => a + b, 0) : o.total), 0);
     let head = "";
-    if (tab === "cutting") head = "Waiting to be cut";
+    if (tab === "prodsample") head = "Production samples to make";
+    else if (tab === "cutting") head = "Waiting to be cut";
     else if (tab === "ready") head = "Packing done — ready for shipment";
     else { const i = FACTORY_STAGES.indexOf(tab as FactoryStage); head = `${FACTORY_STAGE_META[FACTORY_STAGES[i - 1]].label} pieces ready for ${FACTORY_STAGE_META[tab as FactoryStage].label}`; }
     return `${head} · ${rp(list.length, pcs)}`;
@@ -48420,9 +48536,10 @@ function FactoryOperationsPanel({
           const activeIdx = stageTabs.findIndex((t) => t.id === tab);
           return stageTabs.map((t, ti) => {
             const active = t.id === tab;
-            const done = activeIdx >= 0 && ti < activeIdx;
+            const done = activeIdx >= 0 && ti < activeIdx && t.id !== "prodsample";
             let badge = 0;
             if ((FACTORY_STAGES as readonly string[]).includes(t.id)) badge = stageView(t.id as FactoryStage).orders.length;
+            else if (t.id === "prodsample") badge = prodSampleOrders.length;
             else if (t.id === "ready") badge = readyPacked.length;
             else if (t.id === "inshipment") badge = inShipment.length;
             return (
@@ -48533,7 +48650,14 @@ function FactoryOperationsPanel({
         </div>
       </div>
 
-      {tab === "cutting" ? (
+      {tab === "prodsample" ? (
+        <div>
+          <FactoryHelp>
+            <p style={fo.sectionNote}><strong>Production Sample:</strong> when <strong>Sample Needed</strong> is picked in a Collections row (and the product is created in Shopify), a separate <strong>1-piece order</strong> of the smallest size comes here. Give it for cutting like any order; after Cutting Done it goes through every stage with a 🧪 tag. At <strong>Ready</strong> pick its own (air) shipment. The main order stays in Cutting, untouched.</p>
+          </FactoryHelp>
+          <FactoryOrderTable notes={notesProp} orders={searchOrders(prodSampleOrders, data.stages.cutting)} urgency={urgency} restockSettings={restockSettings} shopDomain={shopDomain} emptyText={q ? `Nothing matches “${search.trim()}”.` : "No production samples to make. Pick “Sample Needed” in a Collections row (product created in Shopify) and it shows up here."} cutting={{ stage: "cutting", map: data.stages.cutting, staff: data.staff.staff, history: data.stages, mistakes: data.mistakes, qtyChanges: data.qtyChanges ?? {} }} />
+        </div>
+      ) : tab === "cutting" ? (
         <div>
           <FactoryHelp>
             <p style={fo.sectionNote}><strong>What&rsquo;s here:</strong> every open order (Existing Products Restock and Collections) at <strong>On Order</strong> or <strong>On Cutting</strong>. Giving cutting to a master moves the order to On Cutting; it stays in this list until every size is cut.</p>
