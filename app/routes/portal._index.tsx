@@ -3,7 +3,7 @@ import bcrypt from "bcryptjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
-import { isRouteErrorResponse, useActionData, useFetcher, useLoaderData, useRouteError, useSearchParams, useSubmit } from "react-router";
+import { isRouteErrorResponse, useActionData, useFetcher, useLoaderData, useRevalidator, useRouteError, useSearchParams, useSubmit } from "react-router";
 import prisma from "../db.server";
 import { loader as reorderFabricLoader } from "./api.reorder-fabric";
 import { fabricStockSheets as initialFabricStockSheets, type FabricStockSheet } from "../fabric-stock-data";
@@ -47424,7 +47424,7 @@ function FactoryCostFixPopup({ title, onClose }: { title: string; onClose: () =>
   );
 }
 function FactoryOrderTable({
-  orders, restockSettings, emptyText, cutting, urgency, pins, reorder, notes, extraCol,
+  orders: ordersProp, restockSettings, emptyText, cutting, urgency, pins, reorder, notes, extraCol,
 }: {
   // One more column at the end (Ready tab: pick the shipment).
   extraCol?: { header: string; cell: (o: FactoryOpsOrder) => React.ReactNode };
@@ -47449,6 +47449,31 @@ function FactoryOrderTable({
   // Koku's ⬆/⬇ pins + tonight's AI reason under the title.
   pins?: { overrides: Record<string, FactoryPrioOverride>; aiReason: (o: FactoryOpsOrder) => string | null };
 }) {
+  // Koku 25 Dec 2026: a split shows here straight away (no page refresh): the
+  // original row loses the moved pieces and the split part sits under it
+  // until the fresh page data arrives.
+  const [localSplits, setLocalSplits] = useState<Array<{ fromKey: string; row: FactoryOpsOrder; qtys: Record<string, number>; origTotal: number }>>([]);
+  const revalidator = useRevalidator();
+  // Drop an instant split once fresh data shows the original with fewer pieces.
+  useEffect(() => {
+    setLocalSplits((cur) => {
+      const next = cur.filter((x) => { const o = ordersProp.find((y) => y.key === x.fromKey); return !!o && o.total === x.origTotal; });
+      return next.length === cur.length ? cur : next;
+    });
+  }, [ordersProp]);
+  const orders = useMemo(() => {
+    if (!localSplits.length) return ordersProp;
+    const out: FactoryOpsOrder[] = [];
+    for (const o of ordersProp) {
+      const mine = localSplits.filter((x) => x.fromKey === o.key);
+      if (!mine.length) { out.push(o); continue; }
+      const bySize = { ...o.bySize };
+      for (const m of mine) for (const [sz, q] of Object.entries(m.qtys)) bySize[sz] = Math.max(0, (Number(bySize[sz]) || 0) - q);
+      out.push({ ...o, bySize, total: Object.values(bySize).reduce((a, b) => a + (Number(b) || 0), 0) });
+      for (const m of mine) out.push(m.row);
+    }
+    return out;
+  }, [ordersProp, localSplits]);
   const [printKey, setPrintKey] = useState<string | null>(null);
   // Koku 25 Dec 2026: destination chip + Split, same as Existing Products
   // Restock, on real (restock) orders. Local overrides show a pick at once;
@@ -47457,6 +47482,12 @@ function FactoryOrderTable({
   const [splitKey, setSplitKey] = useState<string | null>(null); // row last split (for "Splitting…")
   const [splitOpenKey, setSplitOpenKey] = useState<string | null>(null); // row whose split popup is open
   const splitFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  useEffect(() => {
+    if (splitFetcher.state !== "idle" || !splitFetcher.data) return;
+    if (splitFetcher.data.ok === false) setLocalSplits([]); // failed → undo the instant view
+    else if (revalidator.state === "idle") revalidator.revalidate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [splitFetcher.state, splitFetcher.data]);
   const destOf = (o: FactoryOpsOrder) => destOverride[o.key]?.dest ?? (o.destination ?? "");
   const depOf = (o: FactoryOpsOrder) => (destOverride[o.key] && "dep" in destOverride[o.key] ? destOverride[o.key].dep ?? null : o.departureDate ?? null);
   const canDest = (o: FactoryOpsOrder) => o.source === "restock" && o.id > 0 && !o.prodSample && !factoryPartnerOf(o) && o.supplierStatus !== "in_shipment";
@@ -47888,6 +47919,18 @@ function FactoryOrderTable({
                       onSubmit={(destination, qtys) => {
                         splitFetcher.submit({ intent: "split_order_to_destination", orderId: String(o.id), destination, qtys: JSON.stringify(qtys) }, { method: "post" });
                         setSplitOpenKey(null);
+                        const moved: Record<string, number> = {};
+                        for (const [sz, q] of Object.entries(qtys)) { const n = Math.min(Number(q) || 0, Number(o.bySize[sz]) || 0); if (n > 0) moved[sz] = n; }
+                        if (!Object.keys(moved).length) return;
+                        const picked = parseDatedDestination(destination);
+                        const row: FactoryOpsOrder = {
+                          ...o, id: -Date.now(), key: `tmp:${o.key}:${Date.now()}`, bySize: moved,
+                          total: Object.values(moved).reduce((a, b) => a + b, 0),
+                          destination: picked.destination || o.destination,
+                          departureDate: picked.departure ? `${picked.departure}T00:00:00.000Z` : (picked.destination && picked.destination !== destOf(o) ? null : depOf(o)),
+                        };
+                        const orig = ordersProp.find((y) => y.key === o.key);
+                        setLocalSplits((cur) => [...cur, { fromKey: o.key, row, qtys: moved, origTotal: orig ? orig.total : o.total }]);
                       }}
                     />
                   ) : null}
