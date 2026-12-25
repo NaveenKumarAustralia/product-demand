@@ -12471,13 +12471,25 @@ const COLLECTION_AIR_DAYS = 5;
 /** ETD (date it must leave the factory) for a collection released on
  *  `releaseDate` (YYYY-MM-DD, 1st of the release month). Auto: the sea date
  *  while it's still ahead, otherwise the air date. */
+// Koku 25 Dec 2026: the ETD is a REAL shipment date, not just release − N days.
+// Sea = the latest sea shipment (25 Dec, 25 Jan, 15 Mar, 5 Aug …) that lands
+// (~75 days) by the release; Air = the latest air shipment (10th / 25th) that
+// lands (~5 days) by it. Auto = sea while there's still time to make it
+// (≈30 days from cutting to leaving), else air. Rows rise ~30 days before.
+const COLLECTION_SEA_SAILINGS = ["2026-12-25", "2027-01-25", "2027-03-15", "2027-08-05"];
 function collectionDepartureDate(releaseDate: string, mode: string, now = Date.now()): string | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(releaseDate)) return null;
   const rel = Date.parse(`${releaseDate}T00:00:00Z`);
   if (!Number.isFinite(rel)) return null;
-  const sea = rel - COLLECTION_SEA_DAYS * 86400000;
-  const air = rel - COLLECTION_AIR_DAYS * 86400000;
-  const pick = mode === "sea" ? sea : mode === "air" ? air : (sea >= now - 86400000 ? sea : air);
+  const day = 86400000;
+  const makeBy = now + 30 * day; // can't leave before it's made
+  const seaFits = COLLECTION_SEA_SAILINGS.map((d) => Date.parse(`${d}T00:00:00Z`)).filter((t) => t + COLLECTION_SEA_DAYS * day <= rel);
+  const seaPick = seaFits.length ? Math.max(...seaFits) : rel - COLLECTION_SEA_DAYS * day;
+  const airSlots: number[] = [Date.UTC(2026, 11, 15), Date.UTC(2026, 11, 30)];
+  for (let y = 2027, m = 0; airSlots.length < 200; m++) { if (m > 11) { m = 0; y++; } airSlots.push(Date.UTC(y, m, 10), Date.UTC(y, m, 25)); }
+  const airFits = airSlots.filter((t) => t + COLLECTION_AIR_DAYS * day <= rel);
+  const airPick = airFits.length ? Math.max(...airFits) : rel - COLLECTION_AIR_DAYS * day;
+  const pick = mode === "sea" ? seaPick : mode === "air" ? airPick : (seaFits.length && seaPick >= makeBy ? seaPick : airPick);
   return new Date(pick).toISOString();
 }
 // Per-collection link to a specific fabric-in-stock entry (a fabricKey), keyed
