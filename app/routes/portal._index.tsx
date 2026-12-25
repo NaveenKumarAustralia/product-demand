@@ -48053,6 +48053,17 @@ function FactoryStockRows({
     // this order itself isn't "other"
     if (pipe.factoryKeys.includes(order.key)) for (const [sz, q] of Object.entries(order.bySize)) otherFactory[sz] = Math.max(0, (otherFactory[sz] ?? 0) - (Number(q) || 0));
   }
+  // "In factory" split by destination; orders with none come last.
+  const factoryByDest = (() => {
+    const groups = new Map<string, { dest: string; color: string; bySize: Record<string, number> }>();
+    for (const fo of pipe?.factoryOrders ?? []) {
+      if (fo.key === order.key) continue;
+      const g = groups.get(fo.dest) ?? { dest: fo.dest, color: fo.color, bySize: {} };
+      for (const [sz, q] of Object.entries(fo.bySize)) g.bySize[sz] = (g.bySize[sz] ?? 0) + q;
+      groups.set(fo.dest, g);
+    }
+    return [...groups.values()].filter((g) => Object.values(g.bySize).some((q) => q > 0)).sort((x, y) => (x.dest ? 0 : 1) - (y.dest ? 0 : 1) || x.dest.localeCompare(y.dest));
+  })();
   const sumOf = (m: Record<string, number> | undefined) => Object.values(m ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
   // Same fabric the price is worked out with (style + fabric link / title).
   const fabric = order.fabricStock ? { name: order.fabricStock.name, inStock: order.fabricStock.stockMeters, metersPerPiece: order.fabricStock.metersPerPiece } : null;
@@ -48137,6 +48148,7 @@ function FactoryStockRows({
         <td style={{ ...label, fontWeight: 800 }}>{`days (${salesWindowDays}d sales)`}</td>
       </tr>
       {pipeRow("In factory", otherFactory, "#1d4ed8", "Other orders being made")}
+      {factoryByDest.map((g) => <Fragment key={g.dest || "-"}>{pipeRow(`↳ ${g.dest || "❗ No destination"}`, g.bySize, g.dest ? g.color : "#b91c1c", g.dest ? "Destination marked" : "Destination not marked yet")}</Fragment>)}
       {pipeRow("Ready", pipe?.ready, "#7c3aed", "Packed, waiting for shipment")}
       {pipeRow("In shipment", pipe?.shipment, "#0f766e", "On the way")}
     </>
@@ -48202,7 +48214,9 @@ let factoryShipmentInvoices: Record<string, string> = {};
 // Same product's pieces elsewhere in the pipeline, for the stock dropdown
 // (Koku 25 Dec 2026): other orders still in the factory, Ready (packed, waiting
 // for a shipment), In shipment (on the way). Keyed by Shopify product id.
-type FactoryPipeline = { factory: Record<string, number>; ready: Record<string, number>; shipment: Record<string, number>; factoryKeys: string[] };
+// factoryOrders: each other order in the factory with its destination label, so
+// "In factory" can be split by destination (Koku 25 Dec 2026).
+type FactoryPipeline = { factory: Record<string, number>; ready: Record<string, number>; shipment: Record<string, number>; factoryKeys: string[]; factoryOrders: Array<{ key: string; dest: string; color: string; bySize: Record<string, number> }> };
 let factoryPipelineByProduct: Map<string, FactoryPipeline> = new Map();
 const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
   const sup = String(o.supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -48617,9 +48631,17 @@ function FactoryOperationsPanel({
     const add = (o: FactoryOpsOrder, bucket: "factory" | "ready" | "shipment") => {
       const pid = String(o.productId ?? "").trim();
       if (!pid) return;
-      const e = pipe.get(pid) ?? { factory: {}, ready: {}, shipment: {}, factoryKeys: [] };
+      const e = pipe.get(pid) ?? { factory: {}, ready: {}, shipment: {}, factoryKeys: [], factoryOrders: [] };
       for (const [sz, q] of Object.entries(o.bySize)) e[bucket][sz] = (e[bucket][sz] ?? 0) + (Number(q) || 0);
-      if (bucket === "factory") e.factoryKeys.push(o.key);
+      if (bucket === "factory") {
+        e.factoryKeys.push(o.key);
+        const dv = String(o.destination ?? "").trim();
+        const st = dv ? destinationStampStyle(dv, restockSettings.destinationOptions, o.departureDate ?? null) : null;
+        const dest = st?.label ?? (dv ? dv.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()) : "");
+        const bySize: Record<string, number> = {};
+        for (const [sz, q] of Object.entries(o.bySize)) bySize[sz] = Number(q) || 0;
+        e.factoryOrders.push({ key: o.key, dest, color: st?.stampColor ?? "#1d4ed8", bySize });
+      }
       pipe.set(pid, e);
     };
     const readyKeys = new Set(readyPacked.map((o) => o.key));
