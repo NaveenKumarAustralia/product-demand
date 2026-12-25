@@ -1289,7 +1289,17 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       const pidNumeric = pid.replace(/[^0-9]/g, "");
       const rowTitle = (row.name ?? "").trim().toLowerCase();
       const rowKey = `c:${c.id}:${(row.__rowKey ?? "").trim() || index}`;
-      const relink = () => { const to = pickOrderFor(row, pid, pidNumeric, rowTitle); if (to) foRelinks.push({ from: rowKey, to: `r:${to}` }); };
+      const relink = () => {
+        const to = pickOrderFor(row, pid, pidNumeric, rowTitle);
+        if (!to) return;
+        foRelinks.push({ from: rowKey, to: `r:${to}` });
+        // Koku 25 Dec 2026: a new product created in Shopify becomes a restock
+        // order but keeps its collection's release month — so it gets the same
+        // ETD as the collection (release month + Air/Sea) unless it has its own.
+        // A release month long past (e.g. Mar 2026 typed for Mar 2027) is skipped
+        // rather than throwing those rows to the top as overdue.
+        if (collectionEtd && Date.parse(collectionEtd) >= Date.now() - 30 * 86400000) { const ord = orders.find((x) => x.key === `r:${to}`); if (ord && !ord.departureDate) ord.departureDate = collectionEtd; }
+      };
       if (pid && (linkedProductIds.has(pid) || (pidNumeric && linkedProductIds.has(pidNumeric)))) { relink(); return; }
       // Also linked when the row points at an open restock order, or when an
       // open restock order has the exact same product name (e.g. the Shopify
