@@ -218,6 +218,8 @@ type FactoryOpsOrder = {
   canProdSample?: boolean;
   // A sample was already made from this order.
   hasProdSample?: boolean;
+  // The fabric its price is worked out with, and that fabric's stock (Koku 25 Dec 2026).
+  fabricStock?: { name: string; sheet: string; stockMeters: number; metersPerPiece: number } | null;
   productTitle: string;
   productImageUrl: string | null;
   supplier: string;
@@ -1408,6 +1410,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   try {
     const lookup = await factoryCostLookup();
     for (const o of orders) if (o.supplierStatus === "on_order" || o.supplierStatus === "on_cutting" || o.source === "collection") o.costBlocker = factoryCostBlockerFor(o.productTitle, lookup);
+    for (const o of orders) { try { o.fabricStock = lookup.fabricStockForTitle(o.productTitle); } catch { /* skip */ } }
   } catch (e) { console.warn("[factory cost check] skipped:", e); }
   // Whole collections given to an outside factory (Koku 17 Dec 2026): tag each
   // restock order with its collection, show the collection's sheet rows as the
@@ -13558,6 +13561,7 @@ type CostBreakdown = {
 // name we did resolve), so cells can explain themselves.
 type CostBlocker = { styleName: string | null; missing: "style" | "fabric" | null; detail: string | null };
 type StyleCostLookup = {
+  fabricStockForTitle: (title: string | null | undefined) => { name: string; sheet: string; stockMeters: number; metersPerPiece: number } | null;
   // Resolve a product title to its per-piece cost in rupees, or 0 if
   // anything required is missing.
   costForTitle: (title: string | null | undefined) => number;
@@ -13756,6 +13760,8 @@ function buildStyleCostLookup(
   type Resolved = {
     style: ProductInfoStyle;
     fabricName: string;
+    fabricStockMeters?: number;
+    fabricSheet?: string;
     meters: number;
     metersSource: "fabric-override" | "style-average";
     costPerMeter: number;
@@ -13785,6 +13791,8 @@ function buildStyleCostLookup(
     return {
       style,
       fabricName: match.fabricName,
+      fabricStockMeters: match.fabric.stockMeters,
+      fabricSheet: match.fabric.sheetName,
       meters,
       metersSource: usingOverride ? "fabric-override" : "style-average",
       costPerMeter: match.fabric.costPerMeter,
@@ -13896,6 +13904,11 @@ function buildStyleCostLookup(
       if (manualPriceFor(title) > 0) return null;
       const r = resolveOverride(title, styleId);
       return r ? breakdownFromResolved(r) : null;
+    },
+    // FO stock dropdown (Koku 25 Dec 2026): the fabric this title is costed with + its stock.
+    fabricStockForTitle: (title: string | null | undefined): { name: string; sheet: string; stockMeters: number; metersPerPiece: number } | null => {
+      const r = resolve(title);
+      return r ? { name: r.fabricName, sheet: r.fabricSheet ?? "", stockMeters: Number(r.fabricStockMeters) || 0, metersPerPiece: Number(r.meters) || 0 } : null;
     },
     allFabrics: () => allFabrics.map((f) => ({ key: f.key, sheetName: f.sheetName, fabricName: f.name, costPerMeter: f.costPerMeter, fabricType: f.fabricType, stockMeters: f.stockMeters, receivedMeters: f.receivedMeters ?? 0 })),
     stockMetersForName: (name) => {
@@ -48019,14 +48032,11 @@ function FactoryStockRows({
     if (pipe.factoryKeys.includes(order.key)) for (const [sz, q] of Object.entries(order.bySize)) otherFactory[sz] = Math.max(0, (otherFactory[sz] ?? 0) - (Number(q) || 0));
   }
   const sumOf = (m: Record<string, number> | undefined) => Object.values(m ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
-  const [fabric, setFabric] = useState<{ name: string; inStock: number; metersPerPiece: number } | null | undefined>(undefined);
-  useEffect(() => {
-    let live = true;
-    void loadFactoryFabricByTitle().then((m) => { if (live) setFabric(m.get(String(order.productTitle ?? "").trim().toLowerCase()) ?? null); });
-    return () => { live = false; };
-  }, [order.productTitle]);
+  // Same fabric the price is worked out with (style + fabric link / title).
+  const fabric = order.fabricStock ? { name: order.fabricStock.name, inStock: order.fabricStock.stockMeters, metersPerPiece: order.fabricStock.metersPerPiece } : null;
   const daysFor = (k: string): string => {
     if (!stockData || !soldData) return stockLoading || salesLoading ? "…" : "—";
+    if (!stockByNorm.has(normalizeVariantSizeLabel(k)) && !(soldData[normalizeVariantSizeLabel(k)] ?? 0)) return ""; // size not in this product
     const st = stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0;
     const sd = soldData[normalizeVariantSizeLabel(k)] ?? 0;
     if (sd <= 0) return st > 0 ? "∞" : "0";
@@ -48093,7 +48103,7 @@ function FactoryStockRows({
       <tr>
         <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
         <td style={{ ...blank, ...foFreeze(3), fontSize: 12, fontWeight: 700, color: "#374151" }}>
-          {fabric === undefined ? "🧵 Fabric…" : fabric ? (
+          {fabric ? (
             <span title="From Fabric in Stock">🧵 {fabric.name}: <span style={{ color: fabric.inStock > 0 ? "#166534" : "#b91c1c" }}>{Math.round(fabric.inStock * 10) / 10} m in stock</span>{fabric.metersPerPiece > 0 ? ` · ~${Math.floor(fabric.inStock / fabric.metersPerPiece)} pcs` : ""}</span>
           ) : <span style={{ color: "#9ca3af" }}>🧵 Fabric not linked</span>}
         </td>
@@ -48172,28 +48182,6 @@ let factoryShipmentInvoices: Record<string, string> = {};
 // for a shipment), In shipment (on the way). Keyed by Shopify product id.
 type FactoryPipeline = { factory: Record<string, number>; ready: Record<string, number>; shipment: Record<string, number>; factoryKeys: string[] };
 let factoryPipelineByProduct: Map<string, FactoryPipeline> = new Map();
-// Fabric stock by product title, loaded once from the Fabric In Stock planner.
-let factoryFabricByTitlePromise: Promise<Map<string, { name: string; inStock: number; metersPerPiece: number }>> | null = null;
-function loadFactoryFabricByTitle() {
-  if (!factoryFabricByTitlePromise) {
-    factoryFabricByTitlePromise = fetch("/api/reorder-fabric?pending=1", { credentials: "same-origin" })
-      .then((r) => r.json())
-      .then((body: { byKey?: Record<string, { name?: string; inStock?: number; items?: Array<{ title?: string; qty?: number; meters?: number }> }> }) => {
-        const m = new Map<string, { name: string; inStock: number; metersPerPiece: number }>();
-        for (const [key, f] of Object.entries(body?.byKey ?? {})) {
-          for (const it of f.items ?? []) {
-            const t = String(it.title ?? "").trim().toLowerCase();
-            if (!t || m.has(t)) continue;
-            const qty = Number(it.qty) || 0, meters = Number(it.meters) || 0;
-            m.set(t, { name: String(f.name ?? "").trim() || key, inStock: Number(f.inStock) || 0, metersPerPiece: qty > 0 && meters > 0 ? meters / qty : 0 });
-          }
-        }
-        return m;
-      })
-      .catch(() => { factoryFabricByTitlePromise = null; return new Map(); });
-  }
-  return factoryFabricByTitlePromise;
-}
 const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
   const sup = String(o.supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ");
   return sup ? factoryPartners.names.find((n) => n.toLowerCase() === sup) ?? null : null;
