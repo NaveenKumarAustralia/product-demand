@@ -47450,6 +47450,16 @@ function FactoryOrderTable({
   pins?: { overrides: Record<string, FactoryPrioOverride>; aiReason: (o: FactoryOpsOrder) => string | null };
 }) {
   const [printKey, setPrintKey] = useState<string | null>(null);
+  // Koku 25 Dec 2026: destination chip + Split, same as Existing Products
+  // Restock, on real (restock) orders. Local overrides show a pick at once;
+  // the page data refreshes after each save.
+  const [destOverride, setDestOverride] = useState<Record<string, { dest?: string; dep?: string | null }>>({});
+  const [splitKey, setSplitKey] = useState<string | null>(null); // row last split (for "Splitting…")
+  const [splitOpenKey, setSplitOpenKey] = useState<string | null>(null); // row whose split popup is open
+  const splitFetcher = useFetcher<{ ok?: boolean; error?: string }>();
+  const destOf = (o: FactoryOpsOrder) => destOverride[o.key]?.dest ?? (o.destination ?? "");
+  const depOf = (o: FactoryOpsOrder) => (destOverride[o.key] && "dep" in destOverride[o.key] ? destOverride[o.key].dep ?? null : o.departureDate ?? null);
+  const canDest = (o: FactoryOpsOrder) => o.source === "restock" && o.id > 0 && !o.prodSample && !factoryPartnerOf(o) && o.supplierStatus !== "in_shipment";
   // "किसने बनाया" column: which order's flow popup is open.
   // Koku 22 Dec 2026: "⚠ Info missing" opens a popup to see and fix it here.
   const [costFixTitle, setCostFixTitle] = useState<string | null>(null);
@@ -47644,7 +47654,7 @@ function FactoryOrderTable({
             // Destination stamp + tint, same as the Existing Products Restock
             // page: Picture, Fabric and Product cells take the colour and the
             // stamp sits centred across those three.
-            const stamp = destinationStampStyle(o.destination ?? "", restockSettings.destinationOptions, o.departureDate ?? null);
+            const stamp = destinationStampStyle(destOf(o), restockSettings.destinationOptions, depOf(o));
             const tint = stamp ? { background: stamp.rowBg } : null;
             const isStockOpen = stockOpen.has(o.key);
             // "Stock lasts N days" badge + tonight's AI reason now live in the
@@ -47846,6 +47856,41 @@ function FactoryOrderTable({
                       <span style={{ fontSize: 12.5, fontWeight: 700, color: "#334155", whiteSpace: "nowrap" }}>{factoryShipmentInvoices[String(o.packingListId)] ?? `#${o.packingListId}`}</span>
                     </div>
                   ) : so ? <span style={{ ...fo.chip, background: so.bg, color: so.color }}>{so.label}</span> : o.supplierStatus ? <span style={{ ...fo.chip, background: "#f3f4f6", color: "#374151" }}>{o.supplierStatus}</span> : <span style={{ color: "#cbd5e1" }}>No status</span>}
+                  {canDest(o) ? (
+                    <div style={{ marginTop: 8, display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+                      <DestinationCell
+                        orderId={o.id}
+                        value={destOf(o)}
+                        restockSettings={restockSettings}
+                        onChange={(v) => setDestOverride((cur) => ({ ...cur, [o.key]: { ...cur[o.key], dest: v } }))}
+                        departure={depOf(o)}
+                        onDepartureChange={(d) => setDestOverride((cur) => ({ ...cur, [o.key]: { ...cur[o.key], dep: d } }))}
+                      />
+                      <button
+                        type="button"
+                        disabled={splitFetcher.state !== "idle"}
+                        onClick={() => { setSplitKey(o.key); setSplitOpenKey(o.key); }}
+                        title="Split some pieces of this order to another destination (same as Existing Products Restock)"
+                        style={{ border: "1px solid #7c3aed", background: "#fff", color: "#7c3aed", borderRadius: 8, padding: "4px 10px", fontSize: 12, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}
+                      >{splitFetcher.state !== "idle" && splitKey === o.key ? "Splitting…" : "✂ Split"}</button>
+                      {splitKey === o.key && splitFetcher.state === "idle" && splitFetcher.data?.ok === false ? <span style={{ fontSize: 11, color: "#b91c1c", fontWeight: 700 }}>{splitFetcher.data.error || "Split failed"}</span> : null}
+                    </div>
+                  ) : null}
+                  {splitOpenKey === o.key && canDest(o) ? (
+                    <RestockSplitModal
+                      productTitle={o.productTitle}
+                      productId={o.productId}
+                      sizes={sizeCols.filter((k) => (Number(o.bySize[k]) || 0) > 0)}
+                      available={Object.fromEntries(sizeCols.map((k) => [k, Number(o.bySize[k]) || 0]))}
+                      destinationOptions={restockSettings.destinationOptions}
+                      currentDestination={destOf(o)}
+                      onClose={() => { setSplitKey(null); setSplitOpenKey(null); }}
+                      onSubmit={(destination, qtys) => {
+                        splitFetcher.submit({ intent: "split_order_to_destination", orderId: String(o.id), destination, qtys: JSON.stringify(qtys) }, { method: "post" });
+                        setSplitOpenKey(null);
+                      }}
+                    />
+                  ) : null}
                 </td>
                 {cutting?.history ? (
                   <td style={{ ...fo.gtd, textAlign: "center" }}>
