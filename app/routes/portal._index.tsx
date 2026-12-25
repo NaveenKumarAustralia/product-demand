@@ -48008,6 +48008,49 @@ function FactoryStockRows({
   const blank: React.CSSProperties = { ...fo.gtd, background: "#f8fafc" };
   const label: React.CSSProperties = { ...fo.gtd, background: "#f8fafc", fontSize: 13, fontWeight: 900, color: "#374151", whiteSpace: "nowrap" };
   const sold = "#b45309";
+  // Koku 25 Dec 2026: more under Shopify / Sold — days of stock per size, the
+  // same product's pieces in the factory (other orders), Ready and In shipment,
+  // and the fabric in stock.
+  const pipe = factoryPipelineByProduct.get(String(productId).trim()) ?? null;
+  const otherFactory: Record<string, number> = {};
+  if (pipe) {
+    for (const [sz, q] of Object.entries(pipe.factory)) otherFactory[sz] = q;
+    // this order itself isn't "other"
+    if (pipe.factoryKeys.includes(order.key)) for (const [sz, q] of Object.entries(order.bySize)) otherFactory[sz] = Math.max(0, (otherFactory[sz] ?? 0) - (Number(q) || 0));
+  }
+  const sumOf = (m: Record<string, number> | undefined) => Object.values(m ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  const [fabric, setFabric] = useState<{ name: string; inStock: number; metersPerPiece: number } | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    void loadFactoryFabricByTitle().then((m) => { if (live) setFabric(m.get(String(order.productTitle ?? "").trim().toLowerCase()) ?? null); });
+    return () => { live = false; };
+  }, [order.productTitle]);
+  const daysFor = (k: string): string => {
+    if (!stockData || !soldData) return stockLoading || salesLoading ? "…" : "—";
+    const st = stockByNorm.get(normalizeVariantSizeLabel(k)) ?? 0;
+    const sd = soldData[normalizeVariantSizeLabel(k)] ?? 0;
+    if (sd <= 0) return st > 0 ? "∞" : "0";
+    return String(Math.round(st / (sd / salesWindowDays)));
+  };
+  const totalDays = (() => {
+    if (!stockData || !soldData) return stockLoading || salesLoading ? "…" : "—";
+    const st = inventoryFetcher.data?.total ?? 0, sd = salesFetcher.data?.total ?? 0;
+    if (sd <= 0) return st > 0 ? "∞" : "0";
+    return String(Math.round(st / (sd / salesWindowDays)));
+  })();
+  const dayColor = (v: string) => { const n = Number(v); return !Number.isFinite(n) ? "#374151" : n <= 14 ? "#b91c1c" : n <= 45 ? "#b45309" : "#166534"; };
+  const pipeRow = (labelText: string, m: Record<string, number> | undefined, color: string, note: string) => (
+    <tr>
+      <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
+      <td style={{ ...blank, ...foFreeze(3) }} />
+      {showNotes ? <td style={blank} /> : null}
+      <td style={{ ...label, color }}>{labelText}</td>
+      <td style={blank} />
+      {sizeCols.map((k) => { const v = m?.[k] ?? 0; return <td key={k} style={{ ...cell, ...FO_SIZE_COL, padding: "8px 2px", color: v ? color : "#cbd5e1" }}>{v || 0}</td>; })}
+      <td style={{ ...cell, color }}>{sumOf(m)}</td>
+      <td style={{ ...label, fontWeight: 700, color }}>{note}</td>
+    </tr>
+  );
   return (
     <>
       <tr>
@@ -48047,6 +48090,23 @@ function FactoryStockRows({
         <td style={{ ...cell, color: sold }}>{salesLoading ? "…" : salesFailed || !soldData ? "—" : (salesFetcher.data?.total ?? 0)}</td>
         <td style={{ ...label, fontWeight: 800, color: sold }}>{salesLoading ? "Loading…" : salesFailed || !productId ? "No sales data" : `Sold ${salesWindowDays}d`}</td>
       </tr>
+      <tr>
+        <td style={{ ...blank, ...foFreeze(0) }} /><td style={{ ...blank, ...foFreeze(1) }} /><td style={{ ...blank, ...foFreeze(2) }} />
+        <td style={{ ...blank, ...foFreeze(3), fontSize: 12, fontWeight: 700, color: "#374151" }}>
+          {fabric === undefined ? "🧵 Fabric…" : fabric ? (
+            <span title="From Fabric in Stock">🧵 {fabric.name}: <span style={{ color: fabric.inStock > 0 ? "#166534" : "#b91c1c" }}>{Math.round(fabric.inStock * 10) / 10} m in stock</span>{fabric.metersPerPiece > 0 ? ` · ~${Math.floor(fabric.inStock / fabric.metersPerPiece)} pcs` : ""}</span>
+          ) : <span style={{ color: "#9ca3af" }}>🧵 Fabric not linked</span>}
+        </td>
+        {showNotes ? <td style={blank} /> : null}
+        <td style={label} title={`Store stock ÷ daily sales over the last ${salesWindowDays} days`}>Days of stock</td>
+        <td style={blank} />
+        {sizeCols.map((k) => { const v = daysFor(k); return <td key={k} style={{ ...cell, ...FO_SIZE_COL, padding: "8px 2px", color: dayColor(v) }}>{v}</td>; })}
+        <td style={{ ...cell, color: dayColor(totalDays) }}>{totalDays}</td>
+        <td style={{ ...label, fontWeight: 800 }}>{`days (${salesWindowDays}d sales)`}</td>
+      </tr>
+      {pipeRow("In factory", otherFactory, "#1d4ed8", "Other orders being made")}
+      {pipeRow("Ready", pipe?.ready, "#7c3aed", "Packed, waiting for shipment")}
+      {pipeRow("In shipment", pipe?.shipment, "#0f766e", "On the way")}
     </>
   );
 }
@@ -48107,6 +48167,33 @@ let factoryPresentToday: Set<number> | null = null;
 let factoryPartners: { names: string[]; progress: PartnerProgress } = { names: [], progress: {} };
 // Shipment id → its invoice number, for the Stage column ("In Shipment · AEPL 31 / 26-27").
 let factoryShipmentInvoices: Record<string, string> = {};
+// Same product's pieces elsewhere in the pipeline, for the stock dropdown
+// (Koku 25 Dec 2026): other orders still in the factory, Ready (packed, waiting
+// for a shipment), In shipment (on the way). Keyed by Shopify product id.
+type FactoryPipeline = { factory: Record<string, number>; ready: Record<string, number>; shipment: Record<string, number>; factoryKeys: string[] };
+let factoryPipelineByProduct: Map<string, FactoryPipeline> = new Map();
+// Fabric stock by product title, loaded once from the Fabric In Stock planner.
+let factoryFabricByTitlePromise: Promise<Map<string, { name: string; inStock: number; metersPerPiece: number }>> | null = null;
+function loadFactoryFabricByTitle() {
+  if (!factoryFabricByTitlePromise) {
+    factoryFabricByTitlePromise = fetch("/api/reorder-fabric?pending=1", { credentials: "same-origin" })
+      .then((r) => r.json())
+      .then((body: { byKey?: Record<string, { name?: string; inStock?: number; items?: Array<{ title?: string; qty?: number; meters?: number }> }> }) => {
+        const m = new Map<string, { name: string; inStock: number; metersPerPiece: number }>();
+        for (const [key, f] of Object.entries(body?.byKey ?? {})) {
+          for (const it of f.items ?? []) {
+            const t = String(it.title ?? "").trim().toLowerCase();
+            if (!t || m.has(t)) continue;
+            const qty = Number(it.qty) || 0, meters = Number(it.meters) || 0;
+            m.set(t, { name: String(f.name ?? "").trim() || key, inStock: Number(f.inStock) || 0, metersPerPiece: qty > 0 && meters > 0 ? meters / qty : 0 });
+          }
+        }
+        return m;
+      })
+      .catch(() => { factoryFabricByTitlePromise = null; return new Map(); });
+  }
+  return factoryFabricByTitlePromise;
+}
 const factoryPartnerOf = (o: FactoryOpsOrder): string | null => {
   const sup = String(o.supplier ?? "").trim().toLowerCase().replace(/\s+/g, " ");
   return sup ? factoryPartners.names.find((n) => n.toLowerCase() === sup) ?? null : null;
@@ -48515,6 +48602,24 @@ function FactoryOperationsPanel({
 
   factoryPartners = { names: (data.partners?.links ?? []).map((l) => l.name), progress: data.partners?.progress ?? {} };
   factoryShipmentInvoices = data.shipments?.invoices ?? {};
+  {
+    const pipe = new Map<string, FactoryPipeline>();
+    const add = (o: FactoryOpsOrder, bucket: "factory" | "ready" | "shipment") => {
+      const pid = String(o.productId ?? "").trim();
+      if (!pid) return;
+      const e = pipe.get(pid) ?? { factory: {}, ready: {}, shipment: {}, factoryKeys: [] };
+      for (const [sz, q] of Object.entries(o.bySize)) e[bucket][sz] = (e[bucket][sz] ?? 0) + (Number(q) || 0);
+      if (bucket === "factory") e.factoryKeys.push(o.key);
+      pipe.set(pid, e);
+    };
+    const readyKeys = new Set(readyPacked.map((o) => o.key));
+    for (const o of all) {
+      if (o.supplierStatus === "in_shipment") add(o, "shipment");
+      else if (readyKeys.has(o.key) || o.supplierStatus === "ready") add(o, "ready");
+      else add(o, "factory");
+    }
+    factoryPipelineByProduct = pipe;
+  }
   // Who's IN today from the iPad attendance (used by the Give popups).
   factoryPresentToday = (() => {
     const t = data.attendance?.today ?? [];
