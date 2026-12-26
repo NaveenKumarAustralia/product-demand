@@ -36864,7 +36864,21 @@ function CombinedFabricRow({
   const rowTypedKey = fabricTypedKey(entry.primarySheet.name ?? "", fabricName, entry.cells.fabricType?.value ?? "");
   void pinAssignments; void rowFabricKey;
   const autoStyles = (madeStylesByKey?.[rowTypedKey] ?? []).map((x) => ({ styleId: x.styleId, styleName: x.styleName, meters: "", avg: x.avg }));
-  const rowPending = pendingByKey[rowTypedKey];
+  // Koku 26 Dec 2026: Neon Jungle's reserved meters didn't show because the row's
+  // fabric type ("40x40 Printed") was written differently from the planner's
+  // ("40x40"). Fall back to the same print on this sheet with a matching type.
+  const rowPending = pendingByKey[rowTypedKey] ?? (() => {
+    const [base, typeRaw = ""] = rowTypedKey.split("##");
+    const norm = (t: string) => t.replace(/\bprinted\b|\bprint\b/g, "").replace(/\s+/g, " ").trim();
+    const t = norm(typeRaw);
+    const hits = Object.keys(pendingByKey).filter((k) => {
+      const [kb, kt = ""] = k.split("##");
+      if (kb !== base) return false;
+      const n = norm(kt);
+      return !t || !n || n === t || n.includes(t) || t.includes(n);
+    });
+    return hits.length === 1 ? pendingByKey[hits[0]] : undefined;
+  })();
   const moveTargets = sheets.filter((item) => item.gid !== primaryGid && !isHiddenFabricSheet(item.name));
   return (
     <tr style={{ ...s.row, ...(rowHeights[rowHeightKey] ? { height: rowHeights[rowHeightKey] } : {}) }}>
@@ -37414,8 +37428,11 @@ function FabricCell({
             title="Products on order in this fabric (fabric reserved, deducted from stock once they go On Production). Click for the list."
             style={{ alignSelf: "center", border: "1px solid #fcd34d", background: "#fffbeb", color: "#b45309", borderRadius: 999, padding: "1px 8px", fontSize: 11, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" }}
           >
-            {pending!.items.length} on order · {pending!.reserved}m
+            {pending!.items.length} on order · {pending!.reserved}m reserved
           </button>
+          <div style={{ alignSelf: "center", marginTop: 3, fontSize: 11, fontWeight: 800, color: pending!.available < 0 ? "#b91c1c" : "#15803d", whiteSpace: "nowrap" }}>
+            Available {pending!.available}m
+          </div>
         </>
       )}
       {pendingOpen && pending && typeof document !== "undefined" && createPortal(
