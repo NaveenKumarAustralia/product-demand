@@ -1095,10 +1095,23 @@ async function factoryCutBlockerForKey(orderKey: string, fallbackTitle: string):
     return null;
   }
 }
+// Koku 26 Dec 2026: FO was slow — building this lookup took ~3.5s of every FO
+// load (it reads Product Information and all the fabric sheets). Keep the built
+// lookup and rebuild it only when one of those settings has changed since.
+let factoryCostLookupCache: { sig: string; lookup: ReturnType<typeof buildStyleCostLookup> } | null = null;
 async function factoryCostLookup() {
+  const keys = [PRODUCT_INFO_KEY, FABRIC_MANUAL_SHEETS_KEY, FABRIC_CUSTOM_SHEETS_KEY, FABRIC_CUSTOM_ROWS_KEY, FABRIC_DELETED_ROWS_KEY, FABRIC_CELL_OVERRIDES_KEY, FABRIC_DELETED_SHEETS_KEY];
+  let sig = "";
+  try {
+    const rows = await prisma.portalSetting.findMany({ where: { key: { in: keys } }, select: { key: true, updatedAt: true } });
+    sig = rows.map((r: { key: string; updatedAt: Date }) => `${r.key}@${r.updatedAt.getTime()}`).sort().join("|");
+  } catch { sig = ""; }
+  if (sig && factoryCostLookupCache && factoryCostLookupCache.sig === sig) return factoryCostLookupCache.lookup;
   const productInfo = await loadProductInfoForAction();
   const sheets = await loadManualFabricSheetsForAction();
-  return buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(sheets)));
+  const lookup = buildStyleCostLookup(productInfo, buildFabricStockIndex(combinedFabricSheetsForIndex(sheets)));
+  if (sig) factoryCostLookupCache = { sig, lookup };
+  return lookup;
 }
 type FoRowRaw = {
   id: number; productId: string; productTitle: string; productImageUrl: string | null;
