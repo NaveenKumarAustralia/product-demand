@@ -36897,6 +36897,7 @@ function CombinedFabricRow({
                 dateValue={entry.cells.orderDate && entry.cells.orderDate.gid === orderCell.gid && entry.cells.orderDate.sourceRowIndex === orderCell.sourceRowIndex ? entry.cells.orderDate.value : ""}
                 fabricName={fabricName}
                 show={column.key === "onOrder" ? "qty" : "date"}
+                rowKey={`${orderCell.gid}:${orderCell.sourceRowIndex}`}
                 onSave={(dateText, total) => submitPortalCell(fetcher, { intent: "fabric_order_set", gid: orderCell.gid, rowIndex: orderCell.sourceRowIndex, qtyCol: orderCell.colIndex, value: dateText, total: String(total) })}
               />
             ) : column.key === "notes" ? (
@@ -38554,14 +38555,39 @@ function fabricOrderEntries(qtyText: string, dateTextIn: string): { entries: Fab
   }
   return { entries: pos, leftovers: leftovers.filter((l) => !/^\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}$/.test(l)) };
 }
-function FabricOnOrderCell({ qtyValue, dateValue, fabricName, show, onSave }: { qtyValue: string; dateValue: string; fabricName: string; show: "qty" | "date"; onSave: (dateText: string, total: number) => void }) {
+// Koku 26 Dec 2026: adding/removing an on-order entry must show at once (no
+// refresh). Saved values are kept here per sheet row so both the On Order and
+// Order Date cells update together until fresh page data arrives.
+const fabricOrderLocal = new Map<string, { q: string; d: string; fromQ: string; fromD: string }>();
+function FabricOnOrderCell({ qtyValue: qtyProp, dateValue: dateProp, fabricName, show, onSave, rowKey }: { qtyValue: string; dateValue: string; fabricName: string; show: "qty" | "date"; onSave: (dateText: string, total: number) => void; rowKey?: string }) {
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState("");
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!rowKey || typeof window === "undefined") return;
+    const on = (e: Event) => { if ((e as CustomEvent).detail === rowKey) setTick((t) => t + 1); };
+    window.addEventListener("fabric-order-local", on);
+    return () => window.removeEventListener("fabric-order-local", on);
+  }, [rowKey]);
+  const loc = rowKey ? fabricOrderLocal.get(rowKey) : undefined;
+  // Fresh data from the server (props changed since the save) wins.
+  if (loc && rowKey && (loc.fromQ !== qtyProp || loc.fromD !== dateProp)) fabricOrderLocal.delete(rowKey);
+  const live = rowKey ? fabricOrderLocal.get(rowKey) : undefined;
+  const qtyValue = live ? live.q : qtyProp;
+  const dateValue = live ? live.d : dateProp;
   const { entries, leftovers } = fabricOrderEntries(qtyValue, dateValue);
   const total = entries.reduce((a, e) => a + e.meters, 0);
   const fmt = (n: number) => (Math.round(n * 10) / 10).toLocaleString();
   const today = () => { const d = new Date(); return `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`; };
-  const save = (next: FabricReceiptEntry[]) => onSave(serializeFabricReceipts(next, leftovers), Math.round(next.reduce((a, e) => a + e.meters, 0) * 100) / 100);
+  const save = (next: FabricReceiptEntry[]) => {
+    const text = serializeFabricReceipts(next, leftovers);
+    const tot = Math.round(next.reduce((a, e) => a + e.meters, 0) * 100) / 100;
+    if (rowKey) {
+      fabricOrderLocal.set(rowKey, { q: tot > 0 ? String(tot) : "", d: text, fromQ: qtyProp, fromD: dateProp });
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("fabric-order-local", { detail: rowKey }));
+    }
+    onSave(text, tot);
+  };
   const add = () => {
     const m = Number(amount.replace(/[^0-9.]/g, ""));
     if (!(m > 0)) return;
