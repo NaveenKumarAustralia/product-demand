@@ -1144,10 +1144,15 @@ function foOrderFromRestock(o: FoRowRaw): FactoryOpsOrder {
   };
 }
 async function buildFactoryOpsData(): Promise<FactoryOpsData> {
+  // Timing log to find what makes FO slow (Koku 26 Dec 2026).
+  const __t0 = Date.now(); const __marks: string[] = [];
+  const __mark = (label: string) => { __marks.push(`${label}=${Date.now() - __t0}`); };
   // Rows marked "Sample Needed" whose product was created in Shopify since (any
   // create path) get their Production Sample here too — once each.
   await ensureProdSamplesFromCollections("Sample Needed (auto)");
+  __mark("prodSamples");
   const staffPromise = fetchAislingStaff();
+  staffPromise.then(() => __mark("staffDone")).catch(() => undefined);
   const mistakesPromise = loadFactoryMistakes();
   const overridesPromise = loadFactoryJson<Record<string, FactoryPrioOverride>>(FACTORY_PRIO_OVERRIDES_KEY, {}).then((v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {}));
   const manualOrderPromise = loadFactoryJson<Record<string, string[]>>(FACTORY_MANUAL_ORDER_KEY, {}).then((v) => {
@@ -1416,9 +1421,11 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
       o.fabricImageUrl = (pid && fabricByPid.get(pid)) || fabricByTitle.get(o.productTitle.trim().toLowerCase()) || null;
     }
   }
+  __mark("beforeCost");
   // Missing cost info → can't be given for cutting (shown on the row + popup).
   try {
     const lookup = await factoryCostLookup();
+    __mark("costLookup");
     for (const o of orders) if (o.supplierStatus === "on_order" || o.supplierStatus === "on_cutting" || o.source === "collection") o.costBlocker = factoryCostBlockerFor(o.productTitle, lookup);
     for (const o of orders) { try { o.fabricStock = lookup.fabricStockForTitle(o.productTitle); } catch { /* skip */ } }
   } catch (e) { console.warn("[factory cost check] skipped:", e); }
@@ -1481,6 +1488,7 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
   // Orders with no quantities at all are empty rows — leave them out.
   // Koku 21 Dec 2026: In Shipment / History.
   const stagesNow = await stagesPromise;
+  __mark("stages");
   const foKeys = new Set<string>();
   for (const st of FACTORY_STAGES) for (const [k, bySize] of Object.entries(stagesNow[st] ?? {})) if (Object.values(bySize ?? {}).some((l) => Array.isArray(l) && l.length)) foKeys.add(k);
   // Only orders that have FO records (r:<id> keys) — not every closed order.
@@ -1511,7 +1519,11 @@ async function buildFactoryOpsData(): Promise<FactoryOpsData> {
     return inv || `Packing list #${l.id}`;
   };
   const shipments = { open: openLists.map((l) => ({ id: l.id, title: plName(l) })), names: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), plName(l)])), invoices: Object.fromEntries([...openLists, ...namedLists].map((l) => [String(l.id), String(l.invoiceNumber ?? "").replace(/\s+/g, " ").trim() || plName(l)])) };
-  return { shipments, history, orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: await staffPromise, stages: stagesNow, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
+  __mark("history");
+  const __staff = await staffPromise;
+  __mark("end");
+  console.log(`[FO timing] ${__marks.join(" ")}`);
+  return { shipments, history, orders: orders.filter((o) => o.total > 0), generatedAt: new Date().toISOString(), staff: __staff, stages: stagesNow, mistakes: await mistakesPromise, logs: await logsPromise, tasks: await tasksPromise, links: await linksPromise, overrides: await overridesPromise, manualOrder: await manualOrderPromise, manualPins: await manualPinsPromise, followPins: await followPinsPromise, qtyChanges: await qtyChangesPromise, notes: await notesPromise, aiPlan: await aiPlanPromise, attendance: await attendancePromise, partners: await partnersPromise };
 }
 
 // "Remi Pant Evening Blue - Tall" → "Remi Pant Evening Blue"; "" when the name
@@ -3249,7 +3261,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     const fallbackHref = fallbackId === "restock" ? "/portal" : `/portal?page=${fallbackId}`;
     return new Response(null, { status: 302, headers: { Location: fallbackHref } });
   }
+  const __foStart = Date.now();
   const factoryOps = page === "factory-ops" && canViewFactoryOps ? await buildFactoryOpsData() : null;
+  if (page === "factory-ops") console.log(`[FO loader timing] base=${perfMarks.baseData - perfMarks.t0} lists=${(perfMarks.lists ?? __foStart) - perfMarks.baseData} beforeFO=${__foStart - perfMarks.t0} fo=${Date.now() - __foStart}`);
   // Collections → Yearly overview: same access as the Collections page.
   const canViewCollectionCalendar = Boolean(currentUser && (currentUser.role === "superadmin" || currentUser.pageAccess?.collections));
   if (page === "collections-yearly" && canViewCollectionCalendar) await backfillTileReleases().catch((e) => console.warn("[release calendar backfill]", e));
