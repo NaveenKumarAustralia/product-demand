@@ -36948,6 +36948,12 @@ function CombinedFabricRow({
                 users={users}
                 autoStyles={autoStyles}
                 pending={rowPending}
+                orderInfo={orderCell ? {
+                  gid: orderCell.gid, rowIndex: orderCell.sourceRowIndex, qtyCol: orderCell.colIndex, qtyValue: orderCell.value,
+                  dateValue: entry.cells.orderDate && entry.cells.orderDate.gid === orderCell.gid && entry.cells.orderDate.sourceRowIndex === orderCell.sourceRowIndex ? entry.cells.orderDate.value : "",
+                  rowKey: `${orderCell.gid}:${orderCell.sourceRowIndex}`,
+                } : undefined}
+                stockValue={entry.cells.inStock && entry.cells.inStock.gid === cell.gid && entry.cells.inStock.sourceRowIndex === cell.sourceRowIndex ? entry.cells.inStock.value : undefined}
               />
             ) : column.key === "fabricType" ? (
               // Source sheet has no Fabric Type column — still offer the chip
@@ -37220,6 +37226,8 @@ function FabricCell({
   users,
   autoStyles,
   pending,
+  orderInfo,
+  stockValue,
 }: {
   gid: string;
   rowIndex: number;
@@ -37235,6 +37243,10 @@ function FabricCell({
   users: PortalUser[];
   autoStyles?: Array<{ styleId: string; styleName: string; meters: string; avg?: number }>;
   pending?: FabricPendingInfo;
+  // The row's On Order cell (may live on another sheet), so receiving fabric
+  // can take it off what's on order (Koku 26 Dec 2026).
+  orderInfo?: { gid: string; rowIndex: number; qtyCol: number; qtyValue: string; dateValue: string; rowKey: string };
+  stockValue?: string;
 }) {
   // Each cell gets its OWN fetcher. A single shared fetcher (the old prop)
   // meant editing one cell aborted the still-in-flight save of the previous
@@ -37242,12 +37254,28 @@ function FabricCell({
   // lets every edit complete independently; the server serializes the writes.
   void _sharedFetcher;
   const fetcher = useFetcher();
+  const orderFetcher = useFetcher();
   const [draft, setDraft] = useState(value);
   const [imageHover, setImageHover] = useState(false);
   const [pendingOpen, setPendingOpen] = useState(false);
   useEffect(() => setDraft(value), [value]);
   const trimmed = draft.trim();
   const isInStockCell = /meters?\s*in\s*stock|in\s*stock|meters?\s*available|^meters?$/i.test(header);
+  // Koku 26 Dec 2026: a Received entry changes In Stock on the page at once,
+  // so staff don't add the same meters again by hand.
+  useEffect(() => {
+    if (!isInStockCell || typeof window === "undefined") return;
+    const on = (e: Event) => {
+      const d = (e as CustomEvent).detail as { gid: string; rowIndex: number; delta: number } | undefined;
+      if (!d || d.gid !== gid || d.rowIndex !== rowIndex || !Number.isFinite(d.delta)) return;
+      setDraft((cur) => {
+        const n = Number(String(cur ?? "").replace(/[^0-9.\-]/g, "")) || 0;
+        return String(Math.round((n + d.delta) * 100) / 100);
+      });
+    };
+    window.addEventListener("fabric-stock-delta", on);
+    return () => window.removeEventListener("fabric-stock-delta", on);
+  }, [isInStockCell, gid, rowIndex]);
   const imageValue = isFabricImageValue(trimmed);
   const normalizedHeader = header.trim().toLowerCase();
   const imageColumn = /picture|image/i.test(header) || normalizedHeader === "fabric" || imageValue || isFabricImageValue(originalValue);
@@ -37319,9 +37347,17 @@ function FabricCell({
       <FabricReceivedCell
         value={draft}
         fabricName={fabricName}
-        onSave={(v, stockDelta) => {
+        orderInfo={orderInfo}
+        stockValue={stockValue}
+        onSave={(v, stockDelta, orderUpdate) => {
           setDraft(v);
           fetcher.submit({ intent: "fabric_receive", gid, rowIndex: String(rowIndex), colIndex: String(colIndex), value: v, stockDelta: String(stockDelta) }, { method: "post" });
+          if (stockDelta && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("fabric-stock-delta", { detail: { gid, rowIndex, delta: stockDelta } }));
+          if (orderUpdate && orderInfo) {
+            fabricOrderLocal.set(orderInfo.rowKey, { q: orderUpdate.total > 0 ? String(orderUpdate.total) : "", d: orderUpdate.dateText, fromQ: orderInfo.qtyValue, fromD: orderInfo.dateValue });
+            if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("fabric-order-local", { detail: orderInfo.rowKey }));
+            orderFetcher.submit({ intent: "fabric_order_set", gid: orderInfo.gid, rowIndex: String(orderInfo.rowIndex), qtyCol: String(orderInfo.qtyCol), value: orderUpdate.dateText, total: String(orderUpdate.total) }, { method: "post" });
+          }
         }}
       />
     );
@@ -38678,11 +38714,26 @@ function FabricOnOrderCell({ qtyValue: qtyProp, dateValue: dateProp, fabricName,
     </>
   );
 }
-function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabricName: string; onSave: (v: string, stockDelta: number) => void }) {
+function FabricReceivedCell({ value, fabricName, onSave, orderInfo, stockValue }: {
+  value: string; fabricName: string; stockValue?: string;
+  onSave: (v: string, stockDelta: number, orderUpdate?: { dateText: string; total: number }) => void;
+  orderInfo?: { gid: string; rowIndex: number; qtyCol: number; qtyValue: string; dateValue: string; rowKey: string };
+}) {
   const [open, setOpen] = useState(false);
   const [amount, setAmount] = useState("");
   const [kind, setKind] = useState<"in" | "returned">("in");
   const [reason, setReason] = useState("");
+  // Koku 26 Dec 2026: receiving fabric takes it off On Order. One order → that
+  // one; several → staff must pick which order this delivery belongs to.
+  const [orderPick, setOrderPick] = useState<number | null>(null);
+  const liveOrder = orderInfo ? fabricOrderLocal.get(orderInfo.rowKey) : undefined;
+  const orderParsed = orderInfo ? fabricOrderEntries(liveOrder ? liveOrder.q : orderInfo.qtyValue, liveOrder ? liveOrder.d : orderInfo.dateValue) : { entries: [] as FabricReceiptEntry[], leftovers: [] as string[] };
+  const orderEntries = orderParsed.entries;
+  const needPick = kind === "in" && orderEntries.length > 1 && orderPick === null;
+  // In Stock as it stands now (page value + what was added/removed here since).
+  const [stockAdj, setStockAdj] = useState(0);
+  useEffect(() => setStockAdj(0), [stockValue]);
+  const stockNow = stockValue != null && stockValue !== "" ? { value: (Number(String(stockValue).replace(/[^0-9.\-]/g, "")) || 0) + stockAdj } : null;
   const { entries, leftovers } = parseFabricReceipts(value);
   const received = entries.filter((e) => e.meters > 0).reduce((a, e) => a + e.meters, 0);
   const outTotal = entries.filter((e) => e.meters < 0).reduce((a, e) => a - e.meters, 0);
@@ -38695,16 +38746,29 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
     // Returned / Rejected always need a reason (Koku 17 Dec 2026).
     if (kind !== "in" && !reason.trim()) return;
     const signed = kind === "in" ? m : -m;
+    if (needPick) return;
     const entry: FabricReceiptEntry = kind === "in" ? { date: today(), meters: signed } : { date: today(), meters: signed, kind, reason: reason.trim() };
+    // Received comes off the order it belongs to (all of it if more arrived).
+    let orderUpdate: { dateText: string; total: number } | undefined;
+    if (kind === "in" && orderEntries.length) {
+      const idx = orderEntries.length === 1 ? 0 : (orderPick ?? -1);
+      if (idx >= 0 && orderEntries[idx]) {
+        const next = orderEntries.map((e, j) => (j === idx ? { ...e, meters: Math.round((e.meters - m) * 100) / 100 } : e)).filter((e) => e.meters > 0);
+        orderUpdate = { dateText: serializeFabricReceipts(next, orderParsed.leftovers), total: Math.round(next.reduce((a, e) => a + e.meters, 0) * 100) / 100 };
+      }
+    }
     // Received adds to Meters in Stock; Returned / Rejected take it off.
-    onSave(serializeFabricReceipts([...entries, entry], leftovers), signed);
+    onSave(serializeFabricReceipts([...entries, entry], leftovers), signed, orderUpdate);
+    setStockAdj((x) => x + signed);
     setAmount("");
     setReason("");
+    setOrderPick(null);
   };
   const remove = (i: number) => {
     const e = entries[i];
     if (!window.confirm(`Remove this entry? ${Math.abs(e.meters)}m will also be ${e.meters > 0 ? "taken off" : "added back to"} Meters in Stock.`)) return;
     onSave(serializeFabricReceipts(entries.filter((_, j) => j !== i), leftovers), -e.meters);
+    setStockAdj((x) => x - e.meters);
   };
   return (
     <>
@@ -38753,12 +38817,43 @@ function FabricReceivedCell({ value, fabricName, onSave }: { value: string; fabr
                 </div>
               );
             })()}
+            {kind === "in" && orderEntries.length > 0 && (
+              <div style={{ marginBottom: 8, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 8, padding: "8px 10px" }}>
+                {orderEntries.length === 1 ? (
+                  <div style={{ fontSize: 12.5, color: "#92400e", fontWeight: 700 }}>
+                    On order: {fmt(orderEntries[0].meters)}m{orderEntries[0].date ? ` (${orderEntries[0].date})` : ""} — what you receive comes off this order.
+                  </div>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 12.5, color: "#92400e", fontWeight: 800, marginBottom: 6 }}>Which order is this delivery for? (required)</div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {orderEntries.map((oe, j) => (
+                        <button key={j} type="button" onClick={() => setOrderPick(j)}
+                          style={{ borderRadius: 999, padding: "6px 12px", fontSize: 13, fontWeight: 700, cursor: "pointer", border: `1.5px solid ${orderPick === j ? "#d97706" : "#e5e7eb"}`, background: orderPick === j ? "#fef3c7" : "#fff", color: "#374151" }}>
+                          {oe.date || "No date"} · {fmt(oe.meters)}m
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+            {(() => {
+              const m = Number(amount) || 0;
+              if (!(m > 0) || !stockNow) return null;
+              const signed = kind === "in" ? m : -m;
+              return (
+                <div style={{ fontSize: 12.5, fontWeight: 700, color: "#374151", marginBottom: 6 }}>
+                  In Stock {fmt(stockNow.value)}m → <strong style={{ color: kind === "in" ? "#065f46" : "#991b1b" }}>{fmt(stockNow.value + signed)}m</strong> (added automatically — don't type it in In Stock too)
+                </div>
+              );
+            })()}
             <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
               <input type="text" inputMode="decimal" autoFocus value={amount} onChange={(e) => setAmount(e.currentTarget.value.replace(/[^0-9.]/g, ""))}
                 onKeyDown={(e) => { if (e.key === "Enter") add(); }} placeholder="Meters" style={{ flex: 1, border: "1px solid #cbd5e1", borderRadius: 8, padding: "10px 12px", fontSize: 16, fontWeight: 700 }} />
-              <button type="button" onClick={add} disabled={!(Number(amount) > 0) || (kind !== "in" && !reason.trim())}
-                title={kind !== "in" && !reason.trim() ? "Pick a reason first" : undefined}
-                style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 && (kind === "in" || reason.trim()) ? (kind === "in" ? "#059669" : "#dc2626") : "#cbd5e1", cursor: Number(amount) > 0 && (kind === "in" || reason.trim()) ? "pointer" : "default" }}>
+              <button type="button" onClick={add} disabled={!(Number(amount) > 0) || (kind !== "in" && !reason.trim()) || needPick}
+                title={kind !== "in" && !reason.trim() ? "Pick a reason first" : needPick ? "Pick which order first" : undefined}
+                style={{ border: "none", borderRadius: 8, padding: "0 16px", fontWeight: 800, fontSize: 14, color: "#fff", background: Number(amount) > 0 && (kind === "in" || reason.trim()) && !needPick ? (kind === "in" ? "#059669" : "#dc2626") : "#cbd5e1", cursor: Number(amount) > 0 && (kind === "in" || reason.trim()) && !needPick ? "pointer" : "default" }}>
                 Add · {today()}
               </button>
             </div>
