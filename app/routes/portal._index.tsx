@@ -6125,6 +6125,30 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (av !== bv) return av - bv;
       return b.totalSold - a.totalSold;
     });
+    // Koku 28 Dec 2026: a column sort (e.g. Sold) must sort ALL products, not
+    // just the 50 on the current page — top sellers were missing until searched.
+    const sortCol = String(form.get("sortCol") ?? "");
+    const sortDir = String(form.get("sortDir") ?? "desc") === "asc" ? 1 : -1;
+    if (sortCol) {
+      const val = (p: (typeof filtered)[number]): number | string => {
+        const r = p.totalSold / (p.effectiveDays || lookbackDays);
+        switch (sortCol) {
+          case "product": return (p.title || "").toLowerCase();
+          case "type": return (p.productType || "").toLowerCase();
+          case "inStock": return p.totalStock;
+          case "sold": return p.totalSold;
+          case "avgPrice": return p.avgPrice ?? (sortDir === 1 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY);
+          case "rate": return r;
+          case "daysStock": return r > 0 ? p.totalStock / r : Number.POSITIVE_INFINITY;
+          default: return 0;
+        }
+      };
+      filtered.sort((a, b) => {
+        const va = val(a), vb = val(b);
+        const cmp = typeof va === "string" ? va.localeCompare(vb as string) : (va as number) - (vb as number);
+        return cmp * sortDir;
+      });
+    }
     const totalProducts = filtered.length;
     const pageCount = Math.max(1, Math.ceil(totalProducts / pageSize));
     const clampedPage = Math.min(pageNum, pageCount);
@@ -49443,12 +49467,12 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
   };
 
   useEffect(() => { const t = setTimeout(() => setDebouncedQ(search.trim()), 200); return () => clearTimeout(t); }, [search]);
-  useEffect(() => { setPage(1); }, [debouncedQ, since, until, typeFilter, tagFilter, hideSale]);
+  useEffect(() => { setPage(1); }, [debouncedQ, since, until, typeFilter, tagFilter, hideSale, sortCol, sortDir]);
 
   const submitOverview = (opts?: { refresh?: boolean }) => {
     if (!since || !until) return;
     overviewFetcher.submit(
-      { intent: "reorder_overview", since, until, q: debouncedQ, type: typeFilter, tag: tagFilter, hideSale: hideSale ? "1" : "", page: String(page), ...(opts?.refresh ? { refresh: "1" } : {}) },
+      { intent: "reorder_overview", since, until, q: debouncedQ, type: typeFilter, tag: tagFilter, hideSale: hideSale ? "1" : "", page: String(page), sortCol: sortCol ?? "", sortDir, ...(opts?.refresh ? { refresh: "1" } : {}) },
       { method: "post" },
     );
   };
@@ -49456,7 +49480,7 @@ function ReorderPlannerPage({ search = "", restockSettings, canManagePreorder = 
     if (!since || !until) return;
     submitOverview();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [since, until, debouncedQ, typeFilter, tagFilter, hideSale, page]);
+  }, [since, until, debouncedQ, typeFilter, tagFilter, hideSale, page, sortCol, sortDir]);
   const typeOptionsRef = useRef<string[]>([]);
   if ((overviewFetcher.data?.productTypes?.length ?? 0) > 0) typeOptionsRef.current = overviewFetcher.data!.productTypes!;
   const productTypeOptions = typeOptionsRef.current;
