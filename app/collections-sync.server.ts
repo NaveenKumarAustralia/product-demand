@@ -1,5 +1,8 @@
 import prisma from "./db.server";
 import { parseVirtualProductId, rowVariantNodes } from "./variant-group";
+import { withCollectionLock } from "./collection-lock.server";
+import { withRowRrp } from "./collection-rrp";
+import { createKeyedQueue } from "./keyed-queue";
 
 // Shopify → Collections one-way sync. When a product is saved in Shopify
 // (products/update webhook), its linked collection rows pull the latest from
@@ -11,9 +14,12 @@ import { parseVirtualProductId, rowVariantNodes } from "./variant-group";
 //    Shopify always shows up in the portal — except a field the user has edited
 //    in the portal but not yet pushed (tracked in __shopifyEditedFields).
 //    Size quantities are never touched (portal-only).
+// The RRP follows Shopify's price except while the product is on sale there —
+// see collection-rrp.ts.
 
 const API_VERSION = "2025-10";
 const numeric = (s: unknown) => String(s ?? "").replace(/\D/g, "");
+const rowProductNumber = (row: Record<string, unknown> | null | undefined) => numeric(parseVirtualProductId(String(row?.[K_PRODUCT_ID] ?? "")).realId);
 
 // Reserved row keys (kept in sync with portal._index.tsx COL_ROW_* constants).
 const K_PRODUCT_ID = "__shopifyProductId";
@@ -201,36 +207,47 @@ export async function syncCollectionRowsForProduct(shop: string, productId: unkn
 
   // 1) Cheap first: is this product linked to ANY collection row (locked or
   //    unlocked)? If not, return without touching Shopify (products/update fires
-  //    often).
-  const collections = await prisma.collection.findMany({ select: { id: true, rows: true } });
+  //    often). The text match runs inside Postgres, so the (large) rows of every
+  //    other sheet are never loaded.
+  const candidates = await prisma.$queryRaw<Array<{ id: number }>>`
+    SELECT "id" FROM "Collection" WHERE "rows"::text LIKE ${`%${num}%`}`;
+  if (!candidates.length) return { updated: 0 };
+  const collections = await prisma.collection.findMany({ where: { id: { in: candidates.map((c) => c.id) } }, select: { id: true, rows: true } });
   const matched = collections.filter((c) =>
     (Array.isArray(c.rows) ? (c.rows as Array<Record<string, unknown>>) : []).some(
-      (r) => numeric(r?.[K_PRODUCT_ID]) === num,
+      (r) => rowProductNumber(r) === num,
     ),
   );
   if (!matched.length) return { updated: 0 };
 
-  const session = await prisma.session.findFirst({ where: { shop, accessToken: { not: "" } }, orderBy: { isOnline: "asc" }, select: { accessToken: true } }).catch(() => null);
+  const session = await prisma.session.findFirst({ where: { shop, accessToken: { not: "" } }, orderBy: { isOnline: "asc" }, select: { accessToken: true } });
   if (!session?.accessToken) return { updated: 0 };
 
   // 2) Pull the current fields per row id (Regular row and "#length=Tall" row
   //    get their own variants).
   const pulledById = new Map<string, Record<string, string> | null>();
   for (const c of matched) for (const r of (Array.isArray(c.rows) ? (c.rows as Array<Record<string, unknown>>) : [])) {
-    if (numeric(r?.[K_PRODUCT_ID]) !== num) continue;
+    if (rowProductNumber(r) !== num) continue;
     const rid = String(r?.[K_PRODUCT_ID] ?? "").trim();
     if (!pulledById.has(rid)) pulledById.set(rid, await pullShopifyProductFields(shop, session.accessToken, rid).catch(() => null));
   }
 
-  // 3) Update the linked rows in each matched collection.
+  // Shopify unreachable / throttled → throw, so the queue tries again.
+  if ([...pulledById.values()].every((v) => v === null)) throw new Error(`could not read product ${num} from Shopify`);
+
+  // 3) Update the linked rows in each matched collection. The rows are re-read
+  //    inside the collection lock, so a portal save made meanwhile is kept.
   let updated = 0;
-  for (const c of matched) {
+  for (const { id: collectionId } of matched) await withCollectionLock(collectionId, async () => {
+    const c = await prisma.collection.findUnique({ where: { id: collectionId }, select: { rows: true } });
+    if (!c) return;
     const rows = Array.isArray(c.rows) ? (c.rows as Array<Record<string, unknown>>) : [];
     let changed = false;
     const next = rows.map((row) => {
-      if (numeric(row?.[K_PRODUCT_ID]) !== num) return row;
-      const pulled = pulledById.get(String(row?.[K_PRODUCT_ID] ?? "").trim());
-      if (!pulled) return row;
+      if (rowProductNumber(row) !== num) return row;
+      const fromShopify = pulledById.get(String(row?.[K_PRODUCT_ID] ?? "").trim());
+      if (!fromShopify) return row;
+      const pulled = withRowRrp(row, fromShopify);
       const locked = String(row?.[K_LOCKED] ?? "") === "1";
       // Fields the user has edited in the portal but not yet pushed — never
       // clobber these from Shopify.
@@ -261,7 +278,22 @@ export async function syncCollectionRowsForProduct(shop: string, productId: unkn
       changed = true; updated += 1;
       return { ...row, ...apply };
     });
-    if (changed) await prisma.collection.update({ where: { id: c.id }, data: { rows: next as unknown as object, updatedAt: new Date() } }).catch(() => {});
-  }
+    if (changed) await prisma.collection.update({ where: { id: collectionId }, data: { rows: next as unknown as object, updatedAt: new Date() } });
+  });
   return { updated };
+}
+
+// products/update webhooks go through this queue one at a time. A sitewide sale
+// saves ~1,000 products at once; running every sync in parallel used up all the
+// database connections and most updates were lost (29 Dec 2026).
+const syncQueue = createKeyedQueue(async (key) => {
+  const [shop, productId] = key.split("|");
+  const r = await syncCollectionRowsForProduct(shop, productId);
+  if (r.updated) console.log(`[collections sync] ${shop}: updated ${r.updated} row(s) for product ${productId}`);
+}, {
+  onGiveUp: (key, error) => console.error(`[collections sync] gave up on ${key}:`, error instanceof Error ? error.message : error),
+});
+export function queueCollectionSync(shop: string, productId: unknown): void {
+  const num = numeric(productId);
+  if (shop && num) syncQueue.add(`${shop}|${num}`);
 }

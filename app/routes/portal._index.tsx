@@ -20,6 +20,8 @@ import { CollectionCalendarPanel } from "../portal-collection-calendar";
 import { collectionCalendarPageData, saveCollectionRelease, deleteCollectionRelease, syncTileRelease, readCollectionCalendar } from "../collection-calendar.server";
 import { ProductionCutsPanel } from "../portal-production-cuts";
 import { pullShopifyProductFields } from "../collections-sync.server";
+import { withCollectionLock } from "../collection-lock.server";
+import { rrpFromShopify, withRowRrp, wouldLowerShopifyPrice } from "../collection-rrp";
 import AiChat from "../ai/AiChat";
 import { DailyReportsPage } from "../portal-daily-reports";
 import { loadPreorderDashboardData } from "../preorder/preorder-dashboard.server";
@@ -11274,7 +11276,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         after = await pullShopifyProductFields(session.shop, session.accessToken, linkedId).catch(() => after);
       }
     }
-    const afterPatch: Record<string, string> = { ...(after ?? {}) };
+    const afterPatch: Record<string, string> = withRowRrp(row, after ?? {});
     if (imagesEdited && !freshPics) delete afterPatch.modelPicture;
     rows[idx] = { ...row, ...afterPatch, [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_EDITED]: "" };
     await prisma.collection.update({ where: { id }, data: { rows, updatedAt: new Date() } });
@@ -11310,7 +11312,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         let fields = cache.get(numId);
         if (fields === undefined) { fields = await pullShopifyProductFields(session.shop, session.accessToken, numId).catch(() => null); cache.set(numId, fields); }
         if (!fields) { failed += 1; continue; }
-        rows[i] = { ...row, ...fields, [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_EDITED]: "" };
+        rows[i] = { ...row, ...withRowRrp(row, fields), [COL_ROW_SHOPIFY_LOCKED]: "1", [COL_ROW_SHOPIFY_DIRTY]: "", [COL_ROW_SHOPIFY_EDITED]: "" };
         changed = true; matched += 1;
         if (!all) patchedRow = rows[i];
       }
@@ -11398,7 +11400,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     // (dead links) is out of date — take Shopify's current pictures instead.
     if (editedSet.has("modelPicture") && shopifyValues.modelPicture && await rowHasDeadShopifyPictures(parseMultiImageValue(row.modelPicture ?? ""))) editedSet.delete("modelPicture");
     const pulled: Record<string, string> = {};
-    for (const [key, value] of Object.entries(shopifyValues)) {
+    for (const [key, value] of Object.entries(withRowRrp(row, shopifyValues))) {
       if (!editedSet.has(key)) pulled[key] = value;
     }
     // Keep the edited-field list (instead of clearing it): those edits still
@@ -14760,14 +14762,6 @@ function withFabricSheetsLock<T>(fn: () => Promise<T>): Promise<T> {
 //      when the saver's OWN change did it.
 type CollRow = Record<string, string>;
 
-const collectionWriteQueues = new Map<number, Promise<unknown>>();
-function withCollectionLock<T>(id: number, fn: () => Promise<T>): Promise<T> {
-  const prev = collectionWriteQueues.get(id) ?? Promise.resolve();
-  const result = prev.then(() => fn());
-  collectionWriteQueues.set(id, result.then(() => undefined, () => undefined));
-  return result;
-}
-
 let collectionBackupTableReady = false;
 async function ensureCollectionBackupTable() {
   if (collectionBackupTableReady) return;
@@ -17905,7 +17899,8 @@ async function fetchDuplicateFieldsFromProduct(shop: string, accessToken: string
     // Copy the RRP (variant price) from the source so a duplicate keeps its price
     // instead of forcing a manual re-entry. Fills only when the row's price is
     // empty (create-time) / is applied on "apply", so a typed price still wins.
-    price: v0.price ? String(v0.price) : "",
+    // During a sale the source's full price is copied, not its sale price.
+    price: rrpFromShopify("", v0.price, v0.compareAtPrice) ?? "",
     compareAtPrice: v0.compareAtPrice ? String(v0.compareAtPrice) : "",
     hsCode: String(v0.inventoryItem?.harmonizedSystemCode ?? ""),
     countryOfOrigin: String(v0.inventoryItem?.countryCodeOfOrigin ?? ""),
@@ -18337,7 +18332,10 @@ async function updateLinkedShopifyProduct(
   const skuMap = ed("sku") ? mapLines(row.sku ?? "", true) : new Map<string, string>();
   const barcodeMap = ed("barcode") ? mapLines(row.barcode ?? "", false) : new Map<string, string>();
 
-  const newPrice = ed("price") && (row.price ?? "").trim() && Number(row.price) > 0 ? String(Number(row.price)) : null;
+  // Prices are lowered only in Shopify: a portal price below Shopify's current one
+  // is not sent (everything else still is), and the user is told.
+  const priceTooLow = ed("price") && wouldLowerShopifyPrice(row.price, curVariants.map((v) => v.price));
+  const newPrice = ed("price") && !priceTooLow && (row.price ?? "").trim() && Number(row.price) > 0 ? String(Number(row.price)) : null;
   const compareEdited = ed("compareAtPrice");
   const newCompare = compareEdited ? ((row.compareAtPrice ?? "").trim() && Number(row.compareAtPrice) > 0 ? String(Number(row.compareAtPrice)) : null) : undefined;
   let cost: string | null = null;
@@ -18434,7 +18432,7 @@ async function updateLinkedShopifyProduct(
 
   // ── 3c) Publishing: sales channels + scheduled availability (Online Store).
   //       Needs the publications permission; failures are warnings only.
-  const publishWarnings: string[] = [];
+  const publishWarnings: string[] = priceTooLow ? [`Price not sent: $${Number(row.price)} is lower than the price in Shopify. Lower prices can only be set in Shopify.`] : [];
   if (ed("publishChannels") || ed("publishAt")) {
     let want: string[] = [];
     try { want = (JSON.parse(row.publishChannels || "[]") as unknown[]).map(String).filter(Boolean); } catch { want = []; }

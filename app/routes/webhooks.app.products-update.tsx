@@ -1,6 +1,6 @@
 import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
-import { syncCollectionRowsForProduct } from "../collections-sync.server";
+import { queueCollectionSync } from "../collections-sync.server";
 import { queueBackInStockCheck } from "../preorder/backinstock-maintenance.server";
 import prisma from "../db.server";
 
@@ -9,7 +9,7 @@ import prisma from "../db.server";
 // category metafields on the linked, locked collection row(s). Best-effort — a
 // failure is logged but never re-queued (Shopify would keep retrying).
 export const action = async ({ request }: ActionFunctionArgs) => {
-  const { shop, topic, payload } = await authenticate.webhook(request);
+  const { shop, payload } = await authenticate.webhook(request);
   const productId = (payload && typeof payload === "object" ? (payload as { id?: unknown }).id : "") ?? "";
   // Respond 200 IMMEDIATELY. Shopify requires a webhook response within ~5s and
   // DISABLES a topic whose deliveries keep timing out (which is exactly what
@@ -17,9 +17,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   // can exceed 5s, so run it in the BACKGROUND — Railway is a long-lived Node
   // process, so this promise keeps running after the response is sent. Errors
   // are logged, never re-queued.
-  void syncCollectionRowsForProduct(shop, productId)
-    .then((r) => { if (r.updated) console.log(`[collections sync] ${topic} ${shop}: updated ${r.updated} locked row(s) for product ${productId}`); })
-    .catch((error) => { console.error(`[collections sync] ${topic} failed for ${shop}:`, error instanceof Error ? error.message : error); });
+  // Queued one at a time, so a sitewide price change can't exhaust the DB pool.
+  queueCollectionSync(shop, productId);
   // Koku 21 Dec 2026: a product renamed in Shopify (or from Collections) must
   // show its new name on Existing Products Restock too — restock orders keep
   // their own copy of the title, so bring it up to date. Never JJ orders.
