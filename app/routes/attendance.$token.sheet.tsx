@@ -49,7 +49,7 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
     for (let i = 3; i <= days + 2; i++) ws.getColumn(i).width = 6;
     ws.views = [{ state: "frozen", xSplit: 2, ySplit: 1 }];
   };
-  const sAtt = wb.addWorksheet("Attendance"); head(sAtt, ["P", "A", "H", "Leave days", "Paid (4)", "Unpaid (up to 3)", "Over 7 (cut ×2)"]);
+  const sAtt = wb.addWorksheet("Attendance"); head(sAtt, ["P", "A", "H", "Leave days", "Paid (4)", "Unpaid", "Over 7 (flag)"]);
   const sTime = wb.addWorksheet("Times"); head(sTime, ["Hours"]);
   for (let i = 3; i <= days + 2; i++) sTime.getColumn(i).width = 22;
   const sLate = wb.addWorksheet("Late"); head(sLate, ["Late ≤10 min", "Late >10 min", "Half-day cuts"]);
@@ -94,10 +94,10 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
     sWork.addRow([s.full_name, shiftTxt, ...wk, pcs]);
   }
   sLate.addRow([]);
-  sLate.addRow(["Rule (from 1 Oct 2025): up to 10 min late is free 4 times a month; a 5th small late or any late over 10 min = half a day's pay."]);
+  sLate.addRow(["Rule: up to 10 min late is free 4 times a month; a 5th late, or any late over 10 min, cuts a half day."]);
   sAtt.addRow([]);
   sAtt.addRow(["* + blue = that day the PIN was used instead of the face (check it)"]);
-  sAtt.addRow(["Leave: 4 paid a month (dates set by the company), up to 7 in all (3 unpaid); each day past 7 is cut double. Half days count ½. Annual leave (12 days after 12 months) is not counted here."]);
+  sAtt.addRow(["Leave: 4 paid a month (dates set by the company); the rest is unpaid; more than 7 in a month is flagged (no double cut). Half days count ½. Annual leave (12 days after 12 months) is not counted here."]);
   sAtt.addRow(["P = present (up to 2 h short) · H = half day (3 h or more worked) · A = absent / no scan"]);
   const buf = Buffer.from(await wb.xlsx.writeBuffer());
   return new Response(buf as unknown as BodyInit, {

@@ -109,11 +109,13 @@ export function attLateCut(lateMinutesByDay: number[]) {
 }
 
 // Monthly leave rule: 4 paid leaves (dates set by the company), up to 7 in
-// all (the other 3 unpaid); every day past 7 is cut double. Half days count ½.
+// all; the rest is unpaid. Days past 7 are only flagged — Koku dropped the
+// double cut (31 Dec 2026). Half days count ½. Attendance only: pay amounts are
+// worked out in Aisling Equation, never shown in the portal.
 export function attLeave(absentDays: number, halfDays: number) {
   const total = absentDays + halfDays / 2;
   const paid = Math.min(4, total);
-  const unpaid = Math.min(3, Math.max(0, total - 4));
+  const unpaid = Math.max(0, total - 4);
   const over = Math.max(0, total - 7);
   return { total, paid, unpaid, over };
 }
