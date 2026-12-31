@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 
 // Streams the JJ Restock orders as an .xlsx with the product image embedded
@@ -46,6 +47,8 @@ async function fetchImage(url: string): Promise<{ buffer: Buffer; ext: "png" | "
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
 

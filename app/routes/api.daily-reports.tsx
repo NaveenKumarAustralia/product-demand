@@ -1,5 +1,6 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { portalUserIdFromRequest } from "../portal-auth.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
 
 // Daily Reports (Koku 21 Dec 2026): factory heads (Manoj, Amit, Pooja, Bablu …)
@@ -9,7 +10,6 @@ import { PORTAL_USERS_KEY, normalizePortalMessageUsers, taggedUsersFromText } fr
 //   canSeeDailyReports  → this account reads everyone's reports (Koku, Girish)
 // The Super Admin always sees all reports.
 export const DAILY_REPORTS_KEY = "daily-reports-v1";
-const PORTAL_USER_COOKIE = "supplier_portal_user";
 
 // Standard points (used when a head's account has no own points set in Settings → Users).
 export const DEFAULT_DAILY_REPORT_POINTS = [
@@ -67,19 +67,10 @@ export type DailyReport = {
 
 type RawUser = { id: string; name: string; role: string; active: boolean; canSendDailyReport: boolean; canSeeDailyReports: boolean; points: string[] };
 
-function cookieValue(request: Request, name: string): string | null {
-  const cookie = request.headers.get("cookie") ?? "";
-  for (const part of cookie.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return rest.join("=");
-  }
-  return null;
-}
-
 async function currentUser(request: Request): Promise<RawUser | null> {
-  const id = decodeURIComponent(cookieValue(request, PORTAL_USER_COOKIE) ?? "");
-  if (!id) return null;
   const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+  const id = portalUserIdFromRequest(request, setting?.value);
+  if (!id) return null;
   const list = Array.isArray(setting?.value) ? (setting!.value as Array<Record<string, unknown>>) : [];
   const u = list.find((x) => x && String(x.id ?? "") === id);
   if (!u || u.active === false) return null;

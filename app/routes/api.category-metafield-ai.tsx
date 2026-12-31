@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 
 // AI suggestions for the Collections "Category metafields" editor. Given a product
 // and its category attributes (each with the allowed value list), the model picks
@@ -10,6 +11,8 @@ import type { ActionFunctionArgs } from "react-router";
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5";
 
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return Response.json({ ok: false, error: "AI isn't configured (missing ANTHROPIC_API_KEY)." }, { status: 200 });
 

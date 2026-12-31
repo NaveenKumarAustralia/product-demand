@@ -1,4 +1,5 @@
 import prisma from "../db.server";
+import { portalUserIdFromRequest } from "../portal-auth.server";
 import {
   normalizePortalMessageUsers,
   PORTAL_USERS_KEY,
@@ -10,26 +11,15 @@ import {
 // "portal_user_id", which is set nowhere, so every /api/preorder-* call 401'd
 // for the logged-in portal user (readiness panel showed "Network error", and
 // all preorder admin actions silently failed auth).
-export const PORTAL_USER_COOKIE = "supplier_portal_user";
-
-function getCookieValue(request: Request, name: string): string | null {
-  const cookie = request.headers.get("cookie") ?? "";
-  for (const part of cookie.split(";")) {
-    const [key, ...rest] = part.trim().split("=");
-    if (key === name) return rest.join("=");
-  }
-  return null;
-}
+export { PORTAL_USER_COOKIE } from "../portal-auth.server";
 
 export async function getCurrentPreorderPortalUser(request: Request): Promise<PortalMessageUser | null> {
-  const raw = getCookieValue(request, PORTAL_USER_COOKIE) ?? "";
-  const userId = decodeURIComponent(raw).trim();
-  if (!userId) return null;
-
   const setting = await prisma.portalSetting.findUnique({
     where: { key: PORTAL_USERS_KEY },
     select: { value: true },
   });
+  const userId = portalUserIdFromRequest(request, setting?.value);
+  if (!userId) return null;
   const users = normalizePortalMessageUsers(setting?.value);
   return users.find((user) => user.id === userId && user.active !== false) ?? null;
 }

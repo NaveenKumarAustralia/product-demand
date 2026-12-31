@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 
 // Lists the distinct product TYPES (or TAGS) that already exist in the store,
@@ -12,6 +13,8 @@ let cache: { types?: { at: number; values: string[] }; tags?: { at: number; valu
 const TTL_MS = 5 * 60 * 1000;
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const kind = new URL(request.url).searchParams.get("kind") === "tags" ? "tags" : "types";
   const cached = cache[kind];
   if (cached && Date.now() - cached.at < TTL_MS) {

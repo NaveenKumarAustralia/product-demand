@@ -1,8 +1,11 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import { isConfigured, list, search, allowedRoots, temporaryLink, rename } from "../dropbox.server";
 
 // Rename a Dropbox file in place.  POST { path, newName }
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   if (!isConfigured()) return Response.json({ error: "Dropbox not connected" }, { status: 200 });
   const form = await request.formData();
   const path = String(form.get("path") ?? "");
@@ -21,6 +24,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
 //   ?op=browse&path=<path>  → { path, entries }
 //   ?op=search&q=<query>    → { entries }   (recursive across allowed roots)
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const op = url.searchParams.get("op") ?? "browse";
 

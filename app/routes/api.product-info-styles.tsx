@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 
 // Product Information style images for the Collections "Pick from Product
@@ -26,6 +27,8 @@ async function getStyles(): Promise<StyleItem[]> {
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
   const limit = Math.min(300, Math.max(1, Number(url.searchParams.get("limit")) || 120));

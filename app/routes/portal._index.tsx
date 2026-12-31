@@ -1,4 +1,5 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
+import { internalRead, portalLoginCookie, portalLogoutCookie, portalUserIdFromRequest } from "../portal-auth.server";
 import bcrypt from "bcryptjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -1742,7 +1743,7 @@ function factoryEtdFirst<T extends { key: string }>(list: T[], departureOf: (x: 
 // the same fabric planner as the Fabric In Stock page.
 type FactoryFabricOfTitle = { fabricKey: string; fabricName: string; inStock: number; metersPerPiece: number };
 async function factoryFabricInfo(): Promise<{ noFabric: Set<string>; byTitle: Map<string, FactoryFabricOfTitle> }> {
-  const res = await reorderFabricLoader({ request: new Request("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
+  const res = await reorderFabricLoader({ request: internalRead("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
   const body = (res instanceof Response ? await res.json() : res) as { byKey?: Record<string, { name?: string; inStock?: number; items?: Array<{ title?: string; qty?: number; meters?: number }> }> };
   const out = new Set<string>();
   const ok = new Set<string>();
@@ -2415,6 +2416,13 @@ function ensureFactoryPlanScheduler() {
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   ensureFactoryPlanScheduler();
+  // Not logged in: send nothing but "show the login page". Everything below
+  // (orders, users, prices…) is only for logged-in people.
+  {
+    const usersRow = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
+    const portalUsers = await ensureSuperAdmin(normalizePortalUsers(usersRow?.value));
+    if (!getCurrentPortalUser(request, portalUsers)) return Response.json({ loginBlocked: true as const }) as never;
+  }
   const url = new URL(request.url);
   // TEMP diagnostic: add ?perf=1 to the URL to get a timing/size breakdown of
   // the loader (shown in a small on-page box). Remove once the slow page is fixed.
@@ -4253,9 +4261,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     packingSearchLineId,
     productResults,
     restockProductResults,
-    users: usersWithSeed,
-    currentUser,
-    activeUsers,
+    // The browser never needs password hashes.
+    users: usersWithSeed.map(withoutPasswordHash),
+    currentUser: currentUser ? withoutPasswordHash(currentUser) : null,
+    activeUsers: activeUsers.map(withoutPasswordHash),
     messages,
     messageUnreadTotal,
     myOpenTasks,
@@ -4422,7 +4431,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       status: 303,
       headers: {
         Location: "/portal",
-        "Set-Cookie": `${PORTAL_USER_COOKIE}=${encodeURIComponent(user.id)}; Path=/; SameSite=Lax; Max-Age=2592000`,
+        "Set-Cookie": portalLoginCookie(user),
       },
     });
   }
@@ -4432,7 +4441,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       status: 303,
       headers: {
         Location: "/portal",
-        "Set-Cookie": `${PORTAL_USER_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`,
+        "Set-Cookie": portalLogoutCookie(),
       },
     });
   }
@@ -4510,7 +4519,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     return null;
   }
 
-  // Sample delete: move before auth guard and use raw SQL to avoid Prisma
+  if (!currentUser) return null;
+
+  // Sample delete: uses raw SQL to avoid Prisma
   // column introspection failing when migration 000002 hasn't applied yet
   if (intent === "delete_sample") {
     const sampleId = Number(form.get("sampleId"));
@@ -4519,8 +4530,6 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     await prisma.$executeRaw`DELETE FROM "Sample" WHERE "id" = ${sampleId}`;
     return null;
   }
-
-  if (!currentUser) return null;
 
   if (intent === "create_packing_list") {
     const title = String(form.get("title") ?? "").trim() || `Shipment ${formatPortalDate(new Date())}`;
@@ -13118,7 +13127,6 @@ const DELETE_CONFIRM_SKIP_KEY = "supplier-portal-delete-confirm-skip-until";
 const PORTAL_LOGIN_REQUIRED_KEY = "supplier-portal-login-required-v1";
 const PORTAL_USERS_KEY = "supplier-portal-users-v1";
 const PORTAL_ACTIVE_USERS_KEY = "supplier-portal-active-users-v1";
-const PORTAL_USER_COOKIE = "supplier_portal_user";
 const ACTIVE_USER_WINDOW_MS = 5 * 60 * 1000;
 
 // Brand watermark — Karma East mark.
@@ -15579,17 +15587,12 @@ function replaceFabricImagesWithUrls(sheets: FabricSheetData[], version: number)
   });
 }
 
-function getCookieValue(request: Request, key: string) {
-  const cookie = request.headers.get("Cookie") ?? "";
-  return cookie
-    .split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(`${key}=`))
-    ?.slice(key.length + 1);
+function withoutPasswordHash<T extends { passwordHash: string }>(user: T): T {
+  return { ...user, passwordHash: "" };
 }
 
 function getCurrentPortalUser(request: Request, users: PortalUser[]) {
-  const userId = decodeURIComponent(getCookieValue(request, PORTAL_USER_COOKIE) ?? "");
+  const userId = portalUserIdFromRequest(request, users);
   return users.find((user) => user.id === userId && user.active) ?? null;
 }
 
@@ -19357,7 +19360,12 @@ type PortalUndoEntry = {
   focusOrderId?: number;
 };
 
-export default function PortalDashboard() {
+export default function PortalPage() {
+  const data = useLoaderData() as { loginBlocked?: boolean };
+  return data.loginBlocked ? <PortalLogin /> : <PortalDashboard />;
+}
+
+function PortalDashboard() {
   const {
     perf,
     orders,

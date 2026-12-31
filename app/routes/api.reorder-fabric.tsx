@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 
 // Reorder Planner fabric picker — a self-contained RESOURCE route returning raw
@@ -176,6 +177,8 @@ function padCombinedFabricSheet(sheet: LoaderSheet): LoaderSheet {
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const title = (url.searchParams.get("title") ?? "").trim();
   // pending=1 → return per-fabric reserved + the list of on-order products

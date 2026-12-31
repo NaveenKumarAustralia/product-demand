@@ -19,7 +19,7 @@
     "vite": "vite",
     "typecheck": "react-router typegen && tsc --noEmit",
     "test:preorder": "node --experimental-strip-types --test app/preorder/*.test.ts",
-    "test:mcp": "node --experimental-strip-types --test app/mcp/*.test.ts app/api-auth.server.test.ts"
+    "test:mcp": "node --experimental-strip-types --test app/mcp/*.test.ts app/api-auth.server.test.ts app/portal-auth.test.ts"
   },
   "type": "module",
   "engines": {

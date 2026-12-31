@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { productGroupInfo, realProductGid, rowNumericKey, salesRowKey } from "../variant-group";
 
@@ -73,6 +74,8 @@ async function lengthGroupsFor(shop: string, token: string, numeric: string): Pr
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const productId = (url.searchParams.get("productId") ?? "").trim();
   const since = (url.searchParams.get("since") ?? "").trim();

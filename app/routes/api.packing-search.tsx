@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { unauthenticated } from "../shopify.server";
 import { splitProductIntoRows } from "../variant-group";
@@ -20,6 +21,8 @@ const extractSizeLabel = (
 };
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const query = url.searchParams.get("q")?.trim() ?? "";
 

@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 
 // AI copy generation for the Collections page (description / SEO). Calls the
 // Anthropic Messages API directly with the ANTHROPIC_API_KEY env var — no SDK
@@ -26,6 +27,8 @@ function buildPrompt(kind: string, name: string, productType: string, source: st
 }
 
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return Response.json({ ok: false, error: "AI isn't configured (missing ANTHROPIC_API_KEY)." }, { status: 200 });
 

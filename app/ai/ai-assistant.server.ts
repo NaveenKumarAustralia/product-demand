@@ -1,4 +1,5 @@
 import prisma from "../db.server";
+import { portalUserIdFromRequest } from "../portal-auth.server";
 
 // Karma East Portal AI assistant. General chat + "how do I…" portal help + live
 // read-only data lookups (e.g. "how many Pippa dresses are on order"). Per-user
@@ -6,7 +7,6 @@ import prisma from "../db.server";
 
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5";
 const PORTAL_USERS_KEY = "supplier-portal-users-v1";
-const PORTAL_USER_COOKIE = "supplier_portal_user";
 const HISTORY_KEY = (userId: string) => `ai-chat:${userId}`;
 // How many past turns to send to the model (history is stored forever, but we only
 // feed a recent window to keep each request affordable).
@@ -15,18 +15,10 @@ const CONTEXT_TURNS = 24;
 export type AiChatMessage = { role: "user" | "assistant"; content: string; ts: number };
 
 // ── Auth: identify the logged-in portal user from the request cookie ──────────
-function cookie(request: Request, key: string): string {
-  const raw = request.headers.get("cookie") ?? "";
-  for (const part of raw.split(";")) {
-    const [k, ...v] = part.trim().split("=");
-    if (k === key) return decodeURIComponent(v.join("="));
-  }
-  return "";
-}
 export async function currentPortalUser(request: Request): Promise<{ id: string; name: string; admin: boolean } | null> {
-  const userId = cookie(request, PORTAL_USER_COOKIE);
-  if (!userId) return null;
   const setting = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } }).catch(() => null);
+  const userId = portalUserIdFromRequest(request, setting?.value);
+  if (!userId) return null;
   const users = Array.isArray(setting?.value) ? (setting!.value as Array<Record<string, unknown>>) : [];
   const u = users.find((x) => String(x?.id ?? "") === userId && x?.active !== false);
   if (!u) return null;

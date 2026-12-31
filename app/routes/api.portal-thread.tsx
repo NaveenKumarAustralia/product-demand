@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers, NOTE_RECORD_USER_ID, upsertNoteRecord } from "../portal-messages.server";
 
@@ -37,6 +38,8 @@ async function currentUserIdFor(request: Request): Promise<string | null> {
 //
 // Response: { messages: PortalMessage[] }
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const thread = url.searchParams.get("thread")?.trim();
   if (!thread) return Response.json({ messages: [] });

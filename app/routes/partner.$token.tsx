@@ -7,6 +7,7 @@ import { useFetcher, useLoaderData } from "react-router";
 import { useState } from "react";
 import prisma from "../db.server";
 import { PARTNER_LINKS_KEY, PARTNER_PROGRESS_KEY, PARTNER_SNAPSHOT_KEY, PARTNER_FABRIC_KEY, PARTNER_FABRIC_LEFT_KEY, PARTNER_BOXES_KEY, partnerFabricApply, partnerKey, partnerNameMatches, pGet, pSet, type PartnerProgress, type PartnerSnapshot, type PartnerSnapOrder, type PartnerFabric, type PartnerFabricLeft, type PartnerBoxes, type PartnerBoxLine } from "../partner.server";
+import { internalRead } from "../portal-auth.server";
 import { loader as reorderFabricLoader } from "./api.reorder-fabric";
 import { PARTNER_STAGES, type PartnerStage } from "../partner-stages";
 import { PrintBarcodesModal } from "../barcode-print";
@@ -33,7 +34,7 @@ async function ordersFor(name: string) {
 async function metersByTitle(): Promise<Map<string, { fabric: string; mpp: number }>> {
   const out = new Map<string, { fabric: string; mpp: number }>();
   try {
-    const res = await reorderFabricLoader({ request: new Request("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
+    const res = await reorderFabricLoader({ request: internalRead("http://portal.internal/api/reorder-fabric?pending=1"), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
     const body = (res instanceof Response ? await res.json() : res) as { byKey?: Record<string, { name?: string; items?: Array<{ title?: string; qty?: number; meters?: number }> }> };
     for (const [k, f] of Object.entries(body?.byKey ?? {})) for (const it of f.items ?? []) {
       const t = String(it.title ?? "").trim().toLowerCase();
