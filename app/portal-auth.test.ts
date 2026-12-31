@@ -63,3 +63,10 @@ test("a login runs out after two idle hours", () => {
   assert.equal(portalUserIdFromRequest(req(c), users, Date.now() + 2 * 36e5), koku.id);
   assert.equal(portalUserIdFromRequest(req(c), users, Date.now() + 2.25 * 36e5), null);
 });
+
+test("a forgotten-password link can be made shorter-lived", () => {
+  const k = { ...koku, email: "k@x.co" };
+  const t = passwordLinkToken(k, Date.now(), 3600);
+  assert.equal(userFromPasswordLink(t, [k], Date.now() + 30 * 6e4)?.id, k.id);
+  assert.equal(userFromPasswordLink(t, [k], Date.now() + 61 * 6e4), null);
+});
