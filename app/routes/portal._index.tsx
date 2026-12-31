@@ -21307,6 +21307,7 @@ function PortalLogin() {
           <input name="password" type="password" required autoComplete="current-password" style={s.loginInput} placeholder="Enter your password" />
         </label>
         <button type="submit" style={s.loginButton}>Sign in</button>
+        <a href="/forgot-password" style={{ textAlign: "center", fontSize: 14, fontWeight: 600, color: "#0f766e", padding: "6px 0" }}>Password भूल गए? / Forgot password?</a>
       </form>
     </div>
   );

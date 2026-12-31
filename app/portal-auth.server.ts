@@ -51,8 +51,8 @@ type LinkUser = { id: string; passwordHash: string; email?: string; active?: boo
 function linkSignature(user: LinkUser, expires: number): Buffer {
   return createHmac("sha256", signingKey()).update(JSON.stringify(["set-password", user.id, expires, user.passwordHash, user.email ?? ""])).digest();
 }
-export function passwordLinkToken(user: LinkUser, nowMs = Date.now()): string {
-  const expires = Math.floor(nowMs / 1000) + PASSWORD_LINK_DAYS * 86400;
+export function passwordLinkToken(user: LinkUser, nowMs = Date.now(), seconds = PASSWORD_LINK_DAYS * 86400): string {
+  const expires = Math.floor(nowMs / 1000) + seconds;
   return `${user.id}.${expires}.${linkSignature(user, expires).toString("base64url")}`;
 }
 /** The user a link belongs to, or null when it is wrong, old or already used. */
