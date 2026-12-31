@@ -3,7 +3,7 @@ import { denyUnlessPortalLogin } from "../portal-auth.server";
 import PDFDocument from "pdfkit";
 import prisma from "../db.server";
 import bwipjs from "bwip-js/node";
-import { realProductGid } from "../variant-group";
+import { realProductGid, rowVariantNodes } from "../variant-group";
 
 // Landscape A4 PDF, one sub-table per box. Each sub-table mirrors the
 // packing list columns: Box | Name | Free Size | XS | S | M | L | XL |
@@ -83,27 +83,30 @@ export const loader = async ({ params, request }: LoaderFunctionArgs) => {
         const res = await fetch(`https://${session.shop}/admin/api/2025-10/graphql.json`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Shopify-Access-Token": session.accessToken },
-          body: JSON.stringify({ query: `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id variants(first:100){ nodes { title sku barcode selectedOptions { name value } } } } } }`, variables: { ids } }),
+          body: JSON.stringify({ query: `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id options { name values } variants(first:100){ nodes { title sku barcode selectedOptions { name value } } } } } }`, variables: { ids } }),
         });
-        const json = (await res.json().catch(() => null)) as { data?: { nodes?: Array<{ id?: string; variants?: { nodes?: Array<{ title?: string; sku?: string | null; barcode?: string | null; selectedOptions?: Array<{ name?: string; value?: string }> }> } } | null> } } | null;
+        const json = (await res.json().catch(() => null)) as { data?: { nodes?: Array<{ id?: string; options?: Array<{ name?: string; values?: string[] }>; variants?: { nodes?: Array<{ title?: string; sku?: string | null; barcode?: string | null; selectedOptions?: Array<{ name?: string; value?: string }> }> } } | null> } } | null;
         for (const n of json?.data?.nodes ?? []) {
           if (!n?.id) continue;
-          const bySize = new Map<string, { sku: string; barcode: string }>();
-          for (const v of n.variants?.nodes ?? []) {
-            const size = (v.selectedOptions ?? []).find((o) => (o.name ?? "").toLowerCase() === "size")?.value ?? (v.title === "Default Title" ? "Free Size" : v.title ?? "");
-            const info = { sku: (v.sku ?? "").trim(), barcode: (v.barcode ?? "").trim() };
-            const k = canonicalSizeKey(size);
-            const cur = bySize.get(k);
-            if (!cur || (!cur.barcode && info.barcode)) bySize.set(k, info); // first of each size (e.g. Regular length)
+          // Regular and Tall are separate rows of one Shopify product: each row
+          // id gets only its own length's SKUs and barcodes (Koku 1 Jan 2027).
+          for (const rowId of productIds.filter((id) => realProductGid(id) === n.id)) {
+            const bySize = new Map<string, { sku: string; barcode: string }>();
+            for (const v of rowVariantNodes(rowId, n.options, n.variants?.nodes ?? [])) {
+              const size = (v.selectedOptions ?? []).find((o) => (o.name ?? "").toLowerCase() === "size")?.value ?? (v.title === "Default Title" ? "Free Size" : v.title ?? "");
+              const info = { sku: (v.sku ?? "").trim(), barcode: (v.barcode ?? "").trim() };
+              const k = canonicalSizeKey(size);
+              const cur = bySize.get(k);
+              if (!cur || (!cur.barcode && info.barcode)) bySize.set(k, info);
+            }
+            variantInfo.set(rowId, bySize);
           }
-          variantInfo.set(n.id, bySize);
         }
       } catch { /* stickers still print without barcodes */ }
     }
   }
   const infoFor = (productId: string | null, size: string) => {
-    const gid = productId ? realProductGid(productId) : "";
-    const bySize = gid ? variantInfo.get(gid) : undefined;
+    const bySize = variantInfo.get(String(productId ?? "").trim());
     return bySize?.get(canonicalSizeKey(size)) ?? (canonicalSizeKey(size) === canonicalSizeKey("Free Size") && bySize?.size === 1 ? [...bySize.values()][0] : undefined);
   };
 
