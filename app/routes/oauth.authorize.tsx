@@ -57,7 +57,7 @@ ${write ? "<li><b>Prepare changes</b> to production orders (create, amend sizes,
 <p class="small">The connection stays signed in until you revoke it. Sign in with your Production Portal admin account to approve.</p>
 ${error ? `<p class="err">${esc(error)}</p>` : ""}
 <form method="post" autocomplete="on">${hiddenFields(p)}
-<label>Portal username<input name="username" autocomplete="username" required></label>
+<label>Email or name<input name="username" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
 <div class="row"><button class="no" name="decision" value="deny" formnovalidate>Cancel</button><button class="ok" name="decision" value="approve">Approve</button></div>
 </form>`);
