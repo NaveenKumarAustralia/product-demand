@@ -2,6 +2,7 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
 import { portalUserIdFromRequest } from "../portal-auth.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers, taggedUsersFromText } from "../portal-messages.server";
+import { addExtraWork, extraStaff, extraTasks, listExtraWork, removeExtraWork } from "../extra-work.server";
 
 // Daily Reports (Koku 21 Dec 2026): factory heads (Manoj, Amit, Pooja, Bablu …)
 // write one report a day in the portal. Two ticks on each account in
@@ -117,6 +118,9 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     return new Response(bytes, { headers: { "Content-Type": m[1], "Content-Length": String(bytes.length), "Cache-Control": "private, max-age=86400" } });
   }
   if (!canSeeAll(u) && !u.canSendDailyReport) return Response.json({ error: "No access" }, { status: 403 });
+  // Names for the "Extra work" picker; asked for on its own because the list
+  // comes from Aisling Equation and must not slow the page down.
+  if (new URL(request.url).searchParams.get("staff")) return Response.json(await extraStaff());
   const all = await loadReports();
   const visible = canSeeAll(u) ? all : all.filter((r) => r.userId === u.id);
   visible.sort((a, b) => (b.date.localeCompare(a.date)) || a.userName.localeCompare(b.userName));
@@ -129,10 +133,18 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     .filter((x) => x && x.active !== false && String(x.id ?? "") !== u.id && Boolean(x.canSeeDailyReports))
     .map((x) => ({ id: String(x.id), name: String(x.name ?? "").trim() }))
     .filter((x) => x.name);
+  // Extra work (Koku 1 Jan 2027): the same record as FO → Staff → Daily work.
+  // Heads get today's list from everyone (so nothing is written twice) and
+  // their own older ones; readers get all.
+  const today = indiaToday();
+  const extraAll = await listExtraWork();
+  const extra = canSeeAll(u) ? extraAll : extraAll.filter((l) => l.date === today || l.byId === u.id);
   return Response.json({
     taggable,
+    extra,
+    tasks: await extraTasks(),
     reports: visible,
-    today: indiaToday(),
+    today,
     me: { id: u.id, name: u.name, canSend: u.canSendDailyReport, canSeeAll: canSeeAll(u), points: u.points },
   });
 };
@@ -142,6 +154,17 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   if (!u) return Response.json({ error: "Please log in" }, { status: 401 });
   if (!u.canSendDailyReport) return Response.json({ error: "Only heads can send a daily report" }, { status: 403 });
   const form = await request.formData();
+  const intent = String(form.get("intent") ?? "");
+  if (intent === "extra_add") {
+    let people: unknown = [];
+    try { people = JSON.parse(String(form.get("people") ?? "[]")); } catch { /* empty */ }
+    const res = await addExtraWork({ people, task: String(form.get("task") ?? ""), hours: Number(form.get("hours")), date: indiaToday(), by: u.name, byId: u.id });
+    return Response.json(res, { status: "error" in res ? 400 : 200 });
+  }
+  if (intent === "extra_remove") {
+    await removeExtraWork(String(form.get("id") ?? ""), u.id, indiaToday());
+    return Response.json({ ok: true });
+  }
   let answers: DailyReportAnswer[] = [];
   try {
     const raw = JSON.parse(String(form.get("answers") ?? "[]"));
@@ -165,15 +188,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       answers = out;
     }
   } catch { /* empty */ }
-  if (!answers.length) return Response.json({ error: "Report is empty" }, { status: 400 });
   const date = indiaToday();
+  if (!answers.length && !(await listExtraWork()).some((l) => l.byId === u.id && l.date === date)) return Response.json({ error: "Report is empty" }, { status: 400 });
   const now = new Date().toISOString();
-  const all = await loadReports();
-  const i = all.findIndex((r) => r.userId === u.id && r.date === date);
+  const before = (await loadReports()).find((r) => r.userId === u.id && r.date === date);
   // Hindi + English of every written answer. Unchanged answers keep their
   // earlier translation; if the AI is down the report still saves (original only).
   {
-    const prev = i >= 0 ? all[i].answers : [];
+    const prev = before?.answers ?? [];
     const need: number[] = [];
     answers.forEach((x, k) => {
       if (!x.a) return;
@@ -192,15 +214,19 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       });
     }
   }
-  if (i >= 0) {
-    all[i] = { ...all[i], userName: u.name, at: now, answers };
-  } else {
-    all.push({ id: `${u.id}-${date}`, userId: u.id, userName: u.name, date, at: now, createdAt: now, answers });
-  }
-  await prisma.portalSetting.upsert({
-    where: { key: DAILY_REPORTS_KEY },
-    create: { key: DAILY_REPORTS_KEY, value: all as unknown as object },
-    update: { value: all as unknown as object },
+  // All heads write in the same last minutes of the shift, and the translation
+  // above can take a while: read the list again under a lock and change only
+  // this head's report, so two reports sent together can't wipe each other.
+  await prisma.portalSetting.createMany({ data: [{ key: DAILY_REPORTS_KEY, value: [] }], skipDuplicates: true });
+  const updated = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "key" FROM "PortalSetting" WHERE "key" = ${DAILY_REPORTS_KEY} FOR UPDATE`;
+    const row = await tx.portalSetting.findUnique({ where: { key: DAILY_REPORTS_KEY }, select: { value: true } });
+    const all = Array.isArray(row?.value) ? (row!.value as unknown as DailyReport[]) : [];
+    const i = all.findIndex((r) => r.userId === u.id && r.date === date);
+    if (i >= 0) all[i] = { ...all[i], userName: u.name, at: now, answers };
+    else all.push({ id: `${u.id}-${date}`, userId: u.id, userName: u.name, date, at: now, createdAt: now, answers });
+    await tx.portalSetting.update({ where: { key: DAILY_REPORTS_KEY }, data: { value: all as unknown as object } });
+    return i >= 0;
   });
   // @tags → one notification per tagged person (re-sent fresh on each update,
   // unread old ones for this report replaced). Never to the writer.
@@ -235,7 +261,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
   } catch (e) { console.warn("[daily report tags] skipped:", e); }
   await prisma.activityLog.create({
-    data: { action: i >= 0 ? "daily_report_updated" : "daily_report_sent", entity: "daily_report", entityId: `${u.id}-${date}`, entityName: `Daily report ${date}`, userName: u.name },
+    data: { action: updated ? "daily_report_updated" : "daily_report_sent", entity: "daily_report", entityId: `${u.id}-${date}`, entityName: `Daily report ${date}`, userName: u.name },
   }).catch(() => {});
-  return Response.json({ ok: true, date, updated: i >= 0 });
+  return Response.json({ ok: true, date, updated });
 };

@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ExtraList, ExtraWorkForm, type Extra } from "./portal-extra-work";
 
 // Daily Reports page (Koku 21 Dec 2026). Heads write one report a day;
 // Koku / Girish (accounts with "Can see everyone's Daily Reports" ticked) read them all.
@@ -44,7 +45,7 @@ const T = {
     send: "रिपोर्ट भेजो", update: "रिपोर्ट अपडेट करो", sending: "भेज रहे हैं…",
     sent: "✓ रिपोर्ट भेज दी गई", updated: "✓ रिपोर्ट अपडेट हो गई",
     all: "सारी रिपोर्ट", mine: "मेरी पुरानी रिपोर्ट", allHeads: "सारे हेड", none: "अभी कोई रिपोर्ट नहीं।",
-    other: "और बात", sentAt: "भेजी",
+    other: "और बात", sentAt: "भेजी", extra: "एक्स्ट्रा काम", notSent: "रिपोर्ट अभी नहीं भेजी, सिर्फ़ एक्स्ट्रा काम लिखा है",
     mic: "बोलकर लिखो", micStop: "रुको", listening: "सुन रहे हैं… बोलो", noMic: "इस browser में बोलकर लिखना नहीं चलता। Chrome में खोलो, या फ़ोन के keyboard वाला 🎤 दबाओ।",
     noMicText: "इस browser में बोला हुआ अपने आप लिखा नहीं जाएगा, पर आवाज़ record होकर report के साथ जाएगी।",
     voice: "आवाज़", removeClip: "हटाओ",
@@ -59,7 +60,7 @@ const T = {
     send: "Send report", update: "Update report", sending: "Sending…",
     sent: "✓ Report sent", updated: "✓ Report updated",
     all: "All reports", mine: "My past reports", allHeads: "All heads", none: "No reports yet.",
-    other: "Other", sentAt: "sent",
+    other: "Other", sentAt: "sent", extra: "Extra work", notSent: "Report not sent yet, only extra work written",
     mic: "Speak to write", micStop: "Stop", listening: "Listening… speak now", noMic: "Speaking to write doesn't work in this browser. Open it in Chrome, or use the 🎤 on your phone's keyboard.",
     noMicText: "This browser can't turn speech into text, but your voice is recorded and goes with the report.",
     voice: "Voice", removeClip: "Remove",
@@ -88,7 +89,7 @@ function withTags(text: string) {
     : <Fragment key={i}>{p}</Fragment>);
 }
 
-function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boolean; highlight?: boolean; lang: Lang }) {
+function ReportView({ r, extra, showName, highlight, lang }: { r: Report; extra: Extra[]; showName: boolean; highlight?: boolean; lang: Lang }) {
   const rows = (r.answers ?? []).filter((x) => x.a.trim() || (x.audio ?? []).length);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (highlight) ref.current?.scrollIntoView({ behavior: "smooth", block: "center" }); }, [highlight]);
@@ -97,7 +98,7 @@ function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boo
       <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
         {showName && <span style={{ fontWeight: 700, fontSize: 15, color: "#0f766e" }}>{r.userName}</span>}
         <span style={{ fontWeight: 600, fontSize: 13, color: "#374151" }}>{prettyDate(r.date)}</span>
-        <span style={{ fontSize: 12, color: "#9ca3af" }}>{T[lang].sentAt} {prettyTime(r.at)}</span>
+        <span style={{ fontSize: 12, color: "#9ca3af" }}>{r.at ? `${T[lang].sentAt} ${prettyTime(r.at)}` : T[lang].notSent}</span>
       </div>
       {rows.map((x, i) => (
         <div key={i}>
@@ -119,6 +120,12 @@ function ReportView({ r, showName, highlight, lang }: { r: Report; showName: boo
           {(x.audio ?? []).map((id) => <audio key={id} controls preload="none" src={audioUrl(id)} style={{ display: "block", marginTop: 6, height: 36, maxWidth: "100%" }} />)}
         </div>
       ))}
+      {extra.length > 0 && (
+        <div>
+          <div style={{ fontSize: 12, fontWeight: 700, color: "#6b7280", marginBottom: 4 }}>{T[lang].extra}</div>
+          <ExtraList items={extra} lang={lang} />
+        </div>
+      )}
     </div>
   );
 }
@@ -135,7 +142,7 @@ function buildRows(points: string[], saved?: Answer[]): Row[] {
 }
 
 export function DailyReportsPage() {
-  const [data, setData] = useState<{ reports: Report[]; today: string; me: Me; taggable?: Array<{ id: string; name: string }> } | null>(null);
+  const [data, setData] = useState<{ reports: Report[]; today: string; me: Me; taggable?: Array<{ id: string; name: string }>; extra?: Extra[]; tasks?: string[] } | null>(null);
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const [lang, setLangState] = useState<Lang>("hi");
   useEffect(() => { try { const v = localStorage.getItem("daily-report-lang"); if (v === "en" || v === "hi") setLangState(v); } catch { /* ignore */ } }, []);
@@ -227,12 +234,25 @@ export function DailyReportsPage() {
   useEffect(() => { load(true); }, []);
 
   const myToday = data ? data.reports.find((r) => r.userId === data.me.id && r.date === data.today) : undefined;
+  const extra = data?.extra ?? [];
+  const setExtra = (fn: (l: Extra[]) => Extra[]) => setData((d) => d ? { ...d, extra: fn(d.extra ?? []) } : d);
+  // A head who wrote extra work but has not sent the report still shows up.
+  const reports = useMemo(() => {
+    const list = [...(data?.reports ?? [])];
+    const have = new Set(list.map((r) => `${r.userId}|${r.date}`));
+    for (const x of data?.extra ?? []) {
+      if (!x.byId || have.has(`${x.byId}|${x.date}`) || (!data!.me.canSeeAll && x.byId !== data!.me.id)) continue;
+      have.add(`${x.byId}|${x.date}`);
+      list.push({ id: `${x.byId}-${x.date}`, userId: x.byId, userName: x.by, date: x.date, at: "", createdAt: "" });
+    }
+    return list.sort((a, b) => b.date.localeCompare(a.date) || a.userName.localeCompare(b.userName));
+  }, [data]);
   const heads = useMemo(() => {
     const m = new Map<string, string>();
-    for (const r of data?.reports ?? []) m.set(r.userId, r.userName);
+    for (const r of reports) m.set(r.userId, r.userName);
     return Array.from(m.entries()).sort((a, b) => a[1].localeCompare(b[1]));
-  }, [data]);
-  const shown = (data?.reports ?? []).filter((r) => who === "all" || r.userId === who);
+  }, [reports]);
+  const shown = reports.filter((r) => who === "all" || r.userId === who);
   const byDate = useMemo(() => {
     const m = new Map<string, Report[]>();
     for (const r of shown) { const a = m.get(r.date) ?? []; a.push(r); m.set(r.date, a); }
@@ -279,7 +299,7 @@ export function DailyReportsPage() {
   if (error) return <div style={{ ...card, color: "#b91c1c" }}>{error}</div>;
   if (!data) return <div style={{ padding: 20, color: "#6b7280" }}>Loading…</div>;
 
-  const filled = rows.some((r) => r.a.trim() || r.clips.length);
+  const filled = rows.some((r) => r.a.trim() || r.clips.length) || extra.some((x) => x.byId === data.me.id && x.date === data.today);
   const langBtn = (v: Lang, label: string) => (
     <button key={v} type="button" onClick={() => { stopMic(); setLang(v); }}
       style={{ border: "none", padding: "8px 22px", fontSize: 15, fontWeight: 700, cursor: "pointer", background: lang === v ? "#0f766e" : "transparent", color: lang === v ? "#fff" : "#0f766e", borderRadius: 999 }}>{label}</button>
@@ -349,6 +369,7 @@ export function DailyReportsPage() {
           <div>
             <button type="button" onClick={addOwn} style={{ background: "#f0fdfa", color: "#0f766e", border: "1px dashed #0f766e", borderRadius: 8, padding: "6px 14px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}>{t.addOwn}</button>
           </div>
+          <ExtraWorkForm lang={lang} me={data.me.id} items={extra.filter((x) => x.date === data.today)} all={extra} tasks={data.tasks ?? []} onChange={setExtra} />
           {(data.taggable ?? []).length > 0 && (
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 8, padding: "8px 10px" }}>
               <span style={{ fontSize: 13, color: "#374151" }}>{t.tagHint}</span>
@@ -385,7 +406,7 @@ export function DailyReportsPage() {
       {byDate.map(([date, list]) => (
         <div key={date} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ fontSize: 13, fontWeight: 700, color: "#6b7280", textTransform: "uppercase", letterSpacing: 0.4 }}>{prettyDate(date)}</div>
-          {list.map((r) => <ReportView key={r.id} r={r} showName={data.me.canSeeAll} highlight={openReport === r.id} lang={lang} />)}
+          {list.map((r) => <ReportView key={r.id} r={r} extra={extra.filter((x) => x.byId === r.userId && x.date === r.date)} showName={data.me.canSeeAll} highlight={openReport === r.id} lang={lang} />)}
         </div>
       ))}
     </div>
