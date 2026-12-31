@@ -1,3 +1,4 @@
+import { findLoginUser } from "../portal-auth.server";
 import bcrypt from "bcryptjs";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
@@ -74,8 +75,7 @@ const DUMMY_HASH = "$2a$10$CwTycUXWue0Thq9StjUM0uJ8pZsKXyJ2pJ1x0Kq3h5C9k1cX1uYyW
 export const portalUserDirectory: PortalUserDirectory = {
   async verifyLogin(username, password) {
     const users = await loadPortalUsers();
-    const wanted = username.trim().toLowerCase();
-    const user = users.find((u) => String(u.name ?? "").trim().toLowerCase() === wanted && u.active !== false);
+    const user = findLoginUser(users, username);
     const hash = user && typeof user.passwordHash === "string" && user.passwordHash ? user.passwordHash : DUMMY_HASH;
     const ok = await bcrypt.compare(password, hash).catch(() => false);
     return ok && user ? toApprover(user) : null;

@@ -38,6 +38,39 @@ export function portalLogoutCookie(): string {
   return `${PORTAL_USER_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag()}`;
 }
 
+/**
+ * "Set your own password" link (Koku, 1 Jan 2027): "<user id>.<expiry>.<signature>".
+ * Nothing is stored. The signature covers the current password hash and email,
+ * so the link dies the moment a password is set or the email changes.
+ */
+export const PASSWORD_LINK_DAYS = 3;
+type LinkUser = { id: string; passwordHash: string; email?: string; active?: boolean };
+function linkSignature(user: LinkUser, expires: number): Buffer {
+  return createHmac("sha256", signingKey()).update(JSON.stringify(["set-password", user.id, expires, user.passwordHash, user.email ?? ""])).digest();
+}
+export function passwordLinkToken(user: LinkUser, nowMs = Date.now()): string {
+  const expires = Math.floor(nowMs / 1000) + PASSWORD_LINK_DAYS * 86400;
+  return `${user.id}.${expires}.${linkSignature(user, expires).toString("base64url")}`;
+}
+/** The user a link belongs to, or null when it is wrong, old or already used. */
+export function userFromPasswordLink<T extends LinkUser>(token: string, users: T[], nowMs = Date.now()): T | null {
+  const match = /^(.+)\.(\d{1,12})\.([A-Za-z0-9_-]{43})$/.exec(token);
+  if (!match || Number(match[2]) * 1000 <= nowMs) return null;
+  const user = users.find((u) => u && String(u.id ?? "") === match[1] && u.active !== false);
+  if (!user || !user.passwordHash) return null;
+  const expected = linkSignature(user, Number(match[2]));
+  const given = Buffer.from(match[3], "base64url");
+  return given.length === expected.length && timingSafeEqual(given, expected) ? user : null;
+}
+
+/** Email first, then the old name (names keep working while everyone moves over). */
+export function findLoginUser<T extends { name?: unknown; email?: unknown; active?: unknown }>(users: T[], typed: string): T | undefined {
+  const wanted = typed.trim().toLowerCase();
+  if (!wanted) return undefined;
+  const same = (v: unknown) => String(v ?? "").trim().toLowerCase() === wanted;
+  return users.find((u) => u.active !== false && same(u.email)) ?? users.find((u) => u.active !== false && same(u.name));
+}
+
 /** Requests this server makes to itself as a portal user (the MCP bridge). Never set from outside. */
 const internalUsers = new WeakMap<Request, string>();
 export function actAsPortalUser(request: Request, userId: string): void {

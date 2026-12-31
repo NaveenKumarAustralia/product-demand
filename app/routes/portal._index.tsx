@@ -1,5 +1,5 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
-import { internalRead, portalLoginCookie, portalLogoutCookie, portalUserIdFromRequest } from "../portal-auth.server";
+import { findLoginUser, passwordLinkToken, internalRead, portalLoginCookie, portalLogoutCookie, portalUserIdFromRequest } from "../portal-auth.server";
 import bcrypt from "bcryptjs";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -4262,9 +4262,10 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
     productResults,
     restockProductResults,
     // The browser never needs password hashes.
-    users: usersWithSeed.map(withoutPasswordHash),
+    // Emails only go to those who manage accounts.
+    users: usersWithSeed.map(withoutPasswordHash).map((u) => (currentUser?.role === "superadmin" || currentUser?.role === "admin" ? u : { ...u, email: "" })),
     currentUser: currentUser ? withoutPasswordHash(currentUser) : null,
-    activeUsers: activeUsers.map(withoutPasswordHash),
+    activeUsers: activeUsers.map(withoutPasswordHash).map((u) => ({ ...u, email: "" })),
     messages,
     messageUnreadTotal,
     myOpenTasks,
@@ -4421,9 +4422,8 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   }
 
   if (intent === "portal_login") {
-    const username = String(form.get("username") ?? "").trim().toLowerCase();
     const password = String(form.get("password") ?? "");
-    const user = users.find((u) => u.name.toLowerCase() === username && u.active);
+    const user = findLoginUser(users, String(form.get("username") ?? ""));
     if (!user || !user.passwordHash) return { loginError: "Invalid username or password" };
     const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) return { loginError: "Invalid username or password" };
@@ -4451,14 +4451,27 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const name = String(form.get("name") ?? "").trim();
     const password = String(form.get("password") ?? "");
     const roleRaw = String(form.get("role") ?? "user");
-    if (!name || !password) return { userError: "Name and password are required" };
+    const email = String(form.get("email") ?? "").trim().toLowerCase();
+    const emailProblem = portalEmailProblem(email, users);
+    if (emailProblem) return { userError: emailProblem };
+    if (!name || (!password && !email)) return { userError: "Name and email are required" };
     if (users.some((u) => u.name.toLowerCase() === name.toLowerCase())) return { userError: "A user with that name already exists" };
     const allowedRoles: PortalUserRole[] = currentUser?.role === "superadmin" ? ["superadmin", "admin", "user"] : ["admin", "user"];
     const role = allowedRoles.includes(roleRaw as PortalUserRole) ? (roleRaw as PortalUserRole) : "user";
-    const passwordHash = await bcrypt.hash(password, 10);
+    // No password typed: nobody can log in until the person sets their own from the link.
+    const passwordHash = await bcrypt.hash(password || crypto.randomUUID() + crypto.randomUUID(), 10);
     const isAdmin = role === "superadmin" || role === "admin";
-    await savePortalUsers([...users, { id: crypto.randomUUID(), name, username: name.toLowerCase(), passwordHash, role, admin: isAdmin, canLoadInventory: isAdmin, active: true, pageAccess: {}, preorderAccess: { manage: false, eta: false, safetyBuffer: false, notifications: false, reports: false } }]);
+    await savePortalUsers([...users, { id: crypto.randomUUID(), name, email, username: name.toLowerCase(), passwordHash, role, admin: isAdmin, canLoadInventory: isAdmin, active: true, pageAccess: {}, preorderAccess: { manage: false, eta: false, safetyBuffer: false, notifications: false, reports: false } }]);
     return null;
+  }
+
+  // A link the person opens to set their own password (Koku 1 Jan 2027).
+  if (intent === "portal_password_link") {
+    if (!canManageUsers) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    const target = users.find((u) => u.id === String(form.get("userId") ?? "") && u.active);
+    if (!target || !target.passwordHash || (target.role === "superadmin" && currentUser?.role !== "superadmin")) return Response.json({ ok: false, error: "Not allowed" }, { status: 403 });
+    if (!target.email) return Response.json({ ok: false, error: "Save this person's email first" }, { status: 400 });
+    return Response.json({ ok: true, path: `/set-password/${passwordLinkToken(target)}` });
   }
 
   if (intent === "update_portal_user") {
@@ -4473,6 +4486,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       if (newName.toLowerCase() !== target.name.toLowerCase() && users.some((u) => u.id !== userId && u.name.toLowerCase() === newName.toLowerCase())) return { userError: "A user with that name already exists" };
       updated.name = newName;
       updated.username = newName.toLowerCase();
+    }
+    if (form.has("email")) {
+      const email = String(form.get("email") ?? "").trim().toLowerCase();
+      const emailProblem = portalEmailProblem(email, users.filter((u) => u.id !== userId));
+      if (emailProblem) return { userError: emailProblem };
+      updated.email = email;
     }
     const newPassword = String(form.get("password") ?? "");
     if (newPassword) updated.passwordHash = await bcrypt.hash(newPassword, 10);
@@ -13183,6 +13202,7 @@ type PortalUserRole = "superadmin" | "admin" | "user";
 type PortalUser = {
   id: string;
   name: string;
+  email?: string; // logs in with this (lower-case)
   username: string;
   passwordHash: string;
   role: PortalUserRole;
@@ -13327,6 +13347,7 @@ function normalizePortalUsers(value: unknown): PortalUser[] {
       return {
         id,
         name,
+        email: String(user.email ?? "").trim().toLowerCase(),
         username: name.toLowerCase(),
         passwordHash: String(user.passwordHash ?? ""),
         role,
@@ -15585,6 +15606,12 @@ function replaceFabricImagesWithUrls(sheets: FabricSheetData[], version: number)
       : sheet.originalRows;
     return { ...sheet, rows, originalRows };
   });
+}
+
+function portalEmailProblem(email: string, others: PortalUser[]): string | null {
+  if (!email) return null;
+  if (email.length > 200 || !/^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]+$/.test(email)) return "That email does not look right";
+  return others.some((u) => u.email === email) ? "Another person already has that email" : null;
 }
 
 function withoutPasswordHash<T extends { passwordHash: string }>(user: T): T {
@@ -21271,8 +21298,8 @@ function PortalLogin() {
           </div>
         )}
         <label style={s.loginLabel}>
-          Name
-          <input name="username" required autoComplete="username" style={s.loginInput} placeholder="Enter your name" />
+          Email or name
+          <input name="username" required autoComplete="username" autoCapitalize="none" style={s.loginInput} placeholder="Enter your email" />
         </label>
         <label style={s.loginLabel}>
           Password
@@ -39412,8 +39439,36 @@ function NavOrderSection({ canManageUsers, settingsFetcher }: { canManageUsers: 
 
 const ROLE_LABELS: Record<PortalUserRole, string> = { superadmin: "Super Admin", admin: "Admin", user: "User" };
 
+// "Password link" for one person: make it, then copy it or send it yourself.
+function PasswordLinkBox({ user }: { user: PortalUser }) {
+  const fetcher = useFetcher<{ ok?: boolean; error?: string; path?: string }>();
+  const [copied, setCopied] = useState(false);
+  const url = fetcher.data?.path && typeof window !== "undefined" ? `${window.location.origin}${fetcher.data.path}` : "";
+  const text = `${user.name}, Production Portal के लिए अपना password यहाँ बनाओ (link 3 दिन चलेगा, और सिर्फ़ तुम्हारे लिए है):\nSet your own password for the Production Portal here (works for 3 days, only for you):\n${url}\n\nLogin: ${user.email}`;
+  const btn: React.CSSProperties = { ...s.secondaryButton, textDecoration: "none", display: "inline-flex", alignItems: "center" };
+  return (
+    <div style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+      <button type="button" disabled={!user.email || fetcher.state !== "idle"} style={{ ...btn, ...(user.email ? {} : { opacity: 0.5, cursor: "default" }) }}
+        onClick={() => { setCopied(false); fetcher.submit({ intent: "portal_password_link", userId: user.id }, { method: "post" }); }}>
+        {fetcher.state !== "idle" ? "Making link…" : url ? "Make a new link" : "Make password link"}
+      </button>
+      {!user.email && <span style={{ fontSize: 12, color: "#6b7280" }}>Save an email first. Then this person can set their own password.</span>}
+      {url && (
+        <>
+          <button type="button" style={btn} onClick={() => { navigator.clipboard?.writeText(text).then(() => setCopied(true)).catch(() => {}); }}>{copied ? "Copied ✓" : "Copy message"}</button>
+          <a style={btn} target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(text)}`}>WhatsApp</a>
+          <a style={btn} href={`mailto:${encodeURIComponent(user.email ?? "")}?subject=${encodeURIComponent("Production Portal: set your password")}&body=${encodeURIComponent(text)}`}>Email</a>
+          <span style={{ fontSize: 12, color: "#6b7280" }}>Works for 3 days and once only. Send it only to {user.name}.</span>
+        </>
+      )}
+      {fetcher.data?.error && <span style={{ fontSize: 12, color: "#b91c1c", fontWeight: 600 }}>{fetcher.data.error}</span>}
+    </div>
+  );
+}
+
 function AddUserForm({ currentUser, onAdd }: { currentUser: PortalUser | null; onAdd: (f: Record<string, string>) => void }) {
   const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<PortalUserRole>("user");
   const allowedRoles: PortalUserRole[] = currentUser?.role === "superadmin" ? ["superadmin", "admin", "user"] : ["admin", "user"];
@@ -39421,13 +39476,14 @@ function AddUserForm({ currentUser, onAdd }: { currentUser: PortalUser | null; o
     <div style={{ background: "#f8fafc", border: "1px dashed #cbd5e1", borderRadius: 8, padding: 16, display: "flex", flexDirection: "column" as const, gap: 10 }}>
       <strong style={{ fontSize: 13 }}>Add new user</strong>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name (used to log in)" style={s.addUserInput} />
-        <input value={password} onChange={(e) => setPassword(e.target.value)} type="password" placeholder="Password" style={s.addUserInput} />
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" style={s.addUserInput} />
+        <input value={email} onChange={(e) => setEmail(e.target.value)} type="email" autoComplete="off" placeholder="Email (used to log in)" style={s.addUserInput} />
+        <input value={password} onChange={(e) => setPassword(e.target.value)} type="password" autoComplete="new-password" placeholder="Password (blank = they set their own)" style={s.addUserInput} />
         <select value={role} onChange={(e) => setRole(e.target.value as PortalUserRole)} style={s.addUserInput}>
           {allowedRoles.map((r) => <option key={r} value={r}>{ROLE_LABELS[r]}</option>)}
         </select>
       </div>
-      <button type="button" style={s.loginButton} onClick={() => { if (!name || !password) return; onAdd({ name, password, role }); setName(""); setPassword(""); setRole("user"); }}>
+      <button type="button" style={s.loginButton} onClick={() => { if (!name || (!password && !email)) return; onAdd({ name, email, password, role }); setName(""); setEmail(""); setPassword(""); setRole("user"); }}>
         Add user
       </button>
     </div>
@@ -39442,6 +39498,7 @@ function UserEditForm({
   navItems: typeof ALL_NAV_ITEMS;
 }) {
   const [name, setName] = useState(user.name);
+  const [email, setEmail] = useState(user.email ?? "");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [role, setRole] = useState<PortalUserRole>(user.role);
@@ -39480,8 +39537,12 @@ function UserEditForm({
     <div style={{ width: "100%", background: "#f8fafc", borderRadius: 8, padding: 14, display: "flex", flexDirection: "column" as const, gap: 12, marginTop: 4 }}>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
         <label style={{ fontSize: 12, fontWeight: 600, display: "flex", flexDirection: "column" as const, gap: 4 }}>
-          Name <span style={{ fontWeight: 400, color: "#9ca3af" }}>(used to log in)</span>
+          Name
           <input value={name} onChange={(e) => setName(e.target.value)} style={s.addUserInput} />
+        </label>
+        <label style={{ fontSize: 12, fontWeight: 600, display: "flex", flexDirection: "column" as const, gap: 4 }}>
+          Email <span style={{ fontWeight: 400, color: "#6b7280" }}>(used to log in)</span>
+          <input value={email} type="email" autoComplete="off" onChange={(e) => { setJustSaved(false); setEmail(e.target.value); }} style={s.addUserInput} />
         </label>
         <label style={{ fontSize: 12, fontWeight: 600, display: "flex", flexDirection: "column" as const, gap: 4 }}>
           New password <span style={{ fontWeight: 400, color: "#9ca3af" }}>(leave blank to keep)</span>
@@ -39502,6 +39563,7 @@ function UserEditForm({
             {allowedRoles.map((r) => <option key={r} value={r}>{ROLE_LABELS[r]}</option>)}
           </select>
         </label>
+        <PasswordLinkBox key={user.email ?? ""} user={user} />
       </div>
 
       <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
@@ -39579,7 +39641,7 @@ function UserEditForm({
           disabled={saving}
           style={{ ...s.loginButton, flex: 1, ...(saving ? { opacity: 0.7, cursor: "wait" } : {}) }}
           onClick={() => {
-            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", dailyReportPoints, pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
+            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, email, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", dailyReportPoints, pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
             if (password) fields.password = password;
             setJustSaved(false);
             saveFetcher.submit(fields, { method: "post" });
@@ -39670,6 +39732,7 @@ function SettingsPanel({
                 <div key={user.id} style={{ ...s.userRow, flexWrap: "wrap" as const, gap: 8 }}>
                   <span style={s.activeUserBadge}>{initialsForName(user.name)}</span>
                   <span style={s.userName}>{user.name}</span>
+                  <span style={{ fontSize: 12, color: user.email ? "#374151" : "#b45309" }}>{user.email || "no email yet"}</span>
                   <span style={{ ...s.adminPill, background: user.role === "superadmin" ? "#fef3c7" : user.role === "admin" ? "#dbeafe" : "#f1f5f9", color: user.role === "superadmin" ? "#92400e" : user.role === "admin" ? "#1e40af" : "#374151" }}>{user.role}</span>
                   <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
                     {canEdit && (
