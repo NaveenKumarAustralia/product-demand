@@ -11,7 +11,10 @@ import { createHmac, randomBytes, timingSafeEqual } from "crypto";
  */
 export const PORTAL_USER_COOKIE = "supplier_portal_user";
 const USERS_KEY = "supplier-portal-users-v1"; // same row as PORTAL_USERS_KEY
-const MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+// 2 hours without use logs a person out (Koku, 1 Jan 2027: shared factory
+// computers). The page renews the login while someone is working
+// (portal-idle-logout.tsx); the extra 10 minutes covers the gap between renewals.
+const MAX_AGE_SECONDS = (2 * 60 + 10) * 60;
 
 let cachedKey: Buffer | null = null;
 function signingKey(): Buffer {

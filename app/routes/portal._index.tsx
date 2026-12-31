@@ -1,6 +1,7 @@
 import { internalMcpRequests } from "../mcp/internal-request.server";
 import { findLoginUser, passwordLinkToken, internalRead, portalLoginCookie, portalLogoutCookie, portalUserIdFromRequest } from "../portal-auth.server";
 import bcrypt from "bcryptjs";
+import { IdleLogout } from "../portal-idle-logout";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -19389,7 +19390,7 @@ type PortalUndoEntry = {
 
 export default function PortalPage() {
   const data = useLoaderData() as { loginBlocked?: boolean };
-  return data.loginBlocked ? <PortalLogin /> : <PortalDashboard />;
+  return data.loginBlocked ? <PortalLogin /> : <><IdleLogout /><PortalDashboard /></>;
 }
 
 function PortalDashboard() {
