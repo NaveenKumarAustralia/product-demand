@@ -58,3 +58,8 @@ test("login finds people by email or name", () => {
   assert.equal(findLoginUser(u, "asha")?.name, "Asha");
   for (const bad of ["gone@x.co", "", " ", "x"]) assert.equal(findLoginUser(u, bad), undefined);
 });
+test("a login runs out after two idle hours", () => {
+  const c = pair(portalLoginCookie(koku));
+  assert.equal(portalUserIdFromRequest(req(c), users, Date.now() + 2 * 36e5), koku.id);
+  assert.equal(portalUserIdFromRequest(req(c), users, Date.now() + 2.25 * 36e5), null);
+});
