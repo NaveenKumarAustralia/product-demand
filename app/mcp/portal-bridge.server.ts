@@ -12,7 +12,7 @@
 import prisma from "../db.server";
 import { internalMcpRequests } from "./internal-request.server";
 import { PORTAL_USERS_KEY } from "../portal-messages.server";
-import { PORTAL_USER_COOKIE } from "../preorder/preorder-portal-auth.server";
+import { actAsPortalUser, internalRead } from "../portal-auth.server";
 import { action as portalAction } from "../routes/portal._index";
 import { loader as reorderFabricLoader } from "../routes/api.reorder-fabric";
 
@@ -68,8 +68,8 @@ export async function callPortalIntent(intent: string, fields: Record<string, st
   const request = new Request("http://portal.internal/portal", {
     method: "POST",
     body: form,
-    headers: { cookie: `${PORTAL_USER_COOKIE}=${encodeURIComponent(MCP_PORTAL_USER_ID)}` },
   });
+  actAsPortalUser(request, MCP_PORTAL_USER_ID);
   const result = await portalAction({ request, params: {}, context: {} } as Parameters<typeof portalAction>[0]);
   if (result instanceof Response) {
     const type = result.headers.get("content-type") ?? "";
@@ -84,7 +84,7 @@ export async function readFabric(params: { title?: string; pending?: boolean }):
   const url = new URL("http://portal.internal/api/reorder-fabric");
   if (params.title) url.searchParams.set("title", params.title);
   if (params.pending) url.searchParams.set("pending", "1");
-  const res = await reorderFabricLoader({ request: new Request(url), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
+  const res = await reorderFabricLoader({ request: internalRead(url), params: {}, context: {} } as Parameters<typeof reorderFabricLoader>[0]);
   return res instanceof Response ? res.json() : res;
 }
 

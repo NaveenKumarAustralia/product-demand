@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import PDFDocument from "pdfkit";
 import prisma from "../db.server";
 
@@ -25,7 +26,9 @@ const FROM_ADDRESS_LINES = [
 ];
 const DELIVERY_INSTRUCTIONS = "Delivery Instructions: To be delivered on plain pallets only";
 
-export const loader = async ({ params }: LoaderFunctionArgs) => {
+export const loader = async ({ params, request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const packingId = Number(params.packingId);
   if (!Number.isFinite(packingId) || packingId <= 0) {
     throw new Response("Invalid packing list id", { status: 400 });

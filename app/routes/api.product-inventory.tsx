@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { realProductGid, rowVariantNodes } from "../variant-group";
 
@@ -54,6 +55,8 @@ function normalizeLocationId(value: string | null) {
 }
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const productId = url.searchParams.get("productId")?.trim();
   if (!productId) return Response.json({ variantsBySize: {}, total: 0 });

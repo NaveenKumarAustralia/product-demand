@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import PDFDocument from "pdfkit";
 import prisma from "../db.server";
 import bwipjs from "bwip-js/node";
@@ -29,7 +30,9 @@ function normalizeQtys(value: unknown): Record<string, number> {
   return out;
 }
 
-export const loader = async ({ params }: LoaderFunctionArgs) => {
+export const loader = async ({ params, request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const packingId = Number(params.packingId);
   if (!Number.isFinite(packingId) || packingId <= 0) {
     throw new Response("Invalid packing list id", { status: 400 });

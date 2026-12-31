@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 
@@ -34,6 +35,8 @@ async function currentUserIdFor(request: Request): Promise<string | null> {
 // Response: { counts: Array<{ key, total, unread }> }
 // key = `<entityType>:<orderId>:<entityKey || "">:<field>`
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const entityType = url.searchParams.get("entityType")?.trim();
   if (!entityType) return Response.json({ counts: [] });

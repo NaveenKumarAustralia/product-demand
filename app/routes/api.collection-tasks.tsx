@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { PORTAL_USERS_KEY, normalizePortalMessageUsers } from "../portal-messages.server";
 import {
@@ -28,6 +29,8 @@ async function currentUserIdFor(request: Request): Promise<string | null> {
 //   ?scopeType=group|collection & scopeId=<id>
 //   &markNotesRead=1  → clear the current user's unread hub-note bell for this scope
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const scopeType = (url.searchParams.get("scopeType") === "group" ? "group" : "collection") as CollectionScopeType;
   const scopeId = (url.searchParams.get("scopeId") ?? "").trim();

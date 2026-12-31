@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 import { realProductGid, rowVariantNodes } from "../variant-group";
 
@@ -7,6 +8,8 @@ import { realProductGid, rowVariantNodes } from "../variant-group";
 // all exist in Shopify), one product at a time so nothing hangs.
 // Response: { variants: [{ title, sku, barcode }] }.
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const productId = new URL(request.url).searchParams.get("productId")?.trim();
   if (!productId) return Response.json({ variants: [] });
 

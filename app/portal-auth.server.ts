@@ -1,0 +1,91 @@
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+
+/**
+ * Who is logged in to the Production Portal.
+ *
+ * The login cookie used to hold just the user's id, so anyone who knew an id
+ * could type it in and become that person (Koku, 31 Dec 2026). It is now
+ * "<user id>.<expiry>.<signature>": only this server can make the signature.
+ * The signature also covers the password hash, so changing someone's password
+ * logs out everywhere they were signed in.
+ */
+export const PORTAL_USER_COOKIE = "supplier_portal_user";
+const USERS_KEY = "supplier-portal-users-v1"; // same row as PORTAL_USERS_KEY
+const MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+
+let cachedKey: Buffer | null = null;
+function signingKey(): Buffer {
+  if (cachedKey) return cachedKey;
+  const secret = process.env.PORTAL_SESSION_SECRET || process.env.SHOPIFY_API_SECRET;
+  if (!secret) console.warn("[portal-auth] no secret set: logins will end whenever the server restarts");
+  cachedKey = createHmac("sha256", secret || randomBytes(32)).update("portal-login-cookie-v1").digest();
+  return cachedKey;
+}
+
+function signature(userId: string, expires: number, passwordHash: string): Buffer {
+  return createHmac("sha256", signingKey()).update(JSON.stringify([userId, expires, passwordHash])).digest();
+}
+
+const secureFlag = () => (process.env.NODE_ENV === "production" ? "; Secure" : "");
+
+export function portalLoginCookie(user: { id: string; passwordHash: string }, nowMs = Date.now()): string {
+  const expires = Math.floor(nowMs / 1000) + MAX_AGE_SECONDS;
+  const value = `${user.id}.${expires}.${signature(user.id, expires, user.passwordHash).toString("base64url")}`;
+  return `${PORTAL_USER_COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${MAX_AGE_SECONDS}${secureFlag()}`;
+}
+
+export function portalLogoutCookie(): string {
+  return `${PORTAL_USER_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag()}`;
+}
+
+/** Requests this server makes to itself as a portal user (the MCP bridge). Never set from outside. */
+const internalUsers = new WeakMap<Request, string>();
+export function actAsPortalUser(request: Request, userId: string): void {
+  internalUsers.set(request, userId);
+}
+
+/** Read-only calls the server makes to its own portal-only loaders (partner page, MCP). */
+const internalReads = new WeakSet<Request>();
+export function internalRead(url: string | URL): Request {
+  const request = new Request(url);
+  internalReads.add(request);
+  return request;
+}
+
+/**
+ * The id of the logged-in, active user, or null. `usersValue` is the raw value
+ * of the portal users setting (or the portal's own normalised list).
+ */
+export function portalUserIdFromRequest(request: Request, usersValue: unknown, nowMs = Date.now()): string | null {
+  const users = Array.isArray(usersValue) ? (usersValue as Array<Record<string, unknown> | null>) : [];
+  const active = (id: string) => users.find((u) => u && String(u.id ?? "") === id && u.active !== false) ?? null;
+
+  const internal = internalUsers.get(request);
+  if (internal) return active(internal) ? internal : null;
+
+  let raw = "";
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [key, ...rest] = part.trim().split("=");
+    if (key === PORTAL_USER_COOKIE) { raw = rest.join("="); break; }
+  }
+  try { raw = decodeURIComponent(raw); } catch { return null; }
+  const match = /^(.+)\.(\d{1,12})\.([A-Za-z0-9_-]{43})$/.exec(raw);
+  if (!match) return null;
+  const [, id, expiresText, provided] = match;
+  const expires = Number(expiresText);
+  if (expires * 1000 <= nowMs) return null;
+  const user = active(id);
+  // An account without a password (e.g. ChatGPT) can never be logged in to.
+  if (!user || !user.passwordHash) return null;
+  const expected = signature(id, expires, String(user.passwordHash));
+  const given = Buffer.from(provided, "base64url");
+  return given.length === expected.length && timingSafeEqual(given, expected) ? id : null;
+}
+
+/** For portal-only routes: null when logged in, otherwise the 401 to return. */
+export async function denyUnlessPortalLogin(request: Request): Promise<Response | null> {
+  if (internalReads.has(request)) return null;
+  const { default: prisma } = await import("./db.server");
+  const setting = await prisma.portalSetting.findUnique({ where: { key: USERS_KEY }, select: { value: true } });
+  return portalUserIdFromRequest(request, setting?.value) ? null : Response.json({ error: "Please log in to the portal" }, { status: 401 });
+}

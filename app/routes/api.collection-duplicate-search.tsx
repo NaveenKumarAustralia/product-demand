@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import prisma from "../db.server";
 
 // Returns recently-created Shopify products, optionally filtered by
@@ -13,6 +14,8 @@ import prisma from "../db.server";
 //   limit            – cap on results (default 20)
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const url = new URL(request.url);
   const q = url.searchParams.get("q")?.trim() ?? "";
   const productType = url.searchParams.get("productType")?.trim() ?? "";

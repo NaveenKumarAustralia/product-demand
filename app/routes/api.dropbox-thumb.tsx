@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import { isConfigured, thumbnail } from "../dropbox.server";
 
 // Serves a Dropbox file's thumbnail as a real binary image, cached by the
@@ -6,6 +7,8 @@ import { isConfigured, thumbnail } from "../dropbox.server";
 // self-invalidates when the file changes).
 //   /api/dropbox-thumb?path=<path>&rev=<rev>&size=w256h256
 export const loader = async ({ request }: LoaderFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   if (!isConfigured()) return new Response("Dropbox not configured", { status: 404 });
   const url = new URL(request.url);
   const path = url.searchParams.get("path") ?? "";

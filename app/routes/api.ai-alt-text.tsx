@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import { loadColourPrints } from "../colour-print.server";
 
 // AI image ALT TEXT generation for Collections images. Sends the image to the
@@ -12,6 +13,8 @@ const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5";
 const ALLOWED_MEDIA = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return Response.json({ ok: false, error: "AI isn't configured (missing ANTHROPIC_API_KEY)." });
 

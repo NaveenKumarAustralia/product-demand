@@ -1,4 +1,5 @@
 import type { ActionFunctionArgs } from "react-router";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 import sharp from "sharp";
 
 // Normalises ANY uploaded image into a small, web-displayable JPEG — including
@@ -11,6 +12,8 @@ import sharp from "sharp";
 // POST multipart: file=<image>, optional maxEdge (px, default 900).
 // Response: { ok, dataUrl, bytes } | { ok:false, error }.
 export const action = async ({ request }: ActionFunctionArgs) => {
+  const denied = await denyUnlessPortalLogin(request);
+  if (denied) return denied;
   try {
     const form = await request.formData();
     const file = form.get("file");

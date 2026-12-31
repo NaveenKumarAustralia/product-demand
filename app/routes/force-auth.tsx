@@ -1,5 +1,6 @@
 import type { LoaderFunctionArgs } from "react-router";
 import prisma from "../db.server";
+import { denyUnlessPortalLogin } from "../portal-auth.server";
 
 async function hmacBase64(secret: string, payload: string): Promise<string> {
   const enc = new TextEncoder();
@@ -41,6 +42,11 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   // Only delete session if forced (?force=1) or if no valid session exists
   const forceParam = new URL(request.url).searchParams.get("force");
   const existing = await prisma.session.findFirst({ where: { shop, accessToken: { not: "" } } }).catch(() => null);
+  if (forceParam === "1" && existing) {
+    // Dropping a working Shopify connection is for logged-in people only.
+    const denied = await denyUnlessPortalLogin(request);
+    if (denied) return denied;
+  }
   if (forceParam === "1" || !existing) {
     await prisma.session.deleteMany({ where: { shop } }).catch(() => {});
   } else {
