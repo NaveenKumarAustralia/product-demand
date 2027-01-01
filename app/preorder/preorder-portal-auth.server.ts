@@ -1,5 +1,5 @@
 import prisma from "../db.server";
-import { portalUserIdFromRequest } from "../portal-auth.server";
+import { denyLookOnly, portalUserIdFromRequest } from "../portal-auth.server";
 import {
   normalizePortalMessageUsers,
   PORTAL_USERS_KEY,
@@ -20,6 +20,8 @@ export async function getCurrentPreorderPortalUser(request: Request): Promise<Po
   });
   const userId = portalUserIdFromRequest(request, setting?.value);
   if (!userId) return null;
+  const lookOnly = denyLookOnly(request, setting?.value, userId);
+  if (lookOnly) throw lookOnly;
   const users = normalizePortalMessageUsers(setting?.value);
   return users.find((user) => user.id === userId && user.active !== false) ?? null;
 }

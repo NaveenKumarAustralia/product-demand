@@ -2,6 +2,8 @@ import { internalMcpRequests } from "../mcp/internal-request.server";
 import { findLoginUser, passwordLinkToken, internalRead, portalLoginCookie, portalLogoutCookie, portalUserIdFromRequest } from "../portal-auth.server";
 import bcrypt from "bcryptjs";
 import { IdleLogout } from "../portal-idle-logout";
+import { actionDenied, canOpenPage, firstAllowedPage } from "../portal-permissions";
+import { PermissionNotice } from "../portal-permission-notice";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ActionFunctionArgs, LoaderFunctionArgs, ShouldRevalidateFunction } from "react-router";
@@ -2422,7 +2424,16 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   {
     const usersRow = await prisma.portalSetting.findUnique({ where: { key: PORTAL_USERS_KEY }, select: { value: true } });
     const portalUsers = await ensureSuperAdmin(normalizePortalUsers(usersRow?.value));
-    if (!getCurrentPortalUser(request, portalUsers)) return Response.json({ loginBlocked: true as const }) as never;
+    const me = getCurrentPortalUser(request, portalUsers);
+    if (!me) return Response.json({ loginBlocked: true as const }) as never;
+    // A page opens only if its box is ticked in Settings → Users, also when the
+    // address is typed in by hand (Koku 1 Jan 2027).
+    const wanted = new URL(request.url).searchParams.get("page") ?? "restock";
+    if (!canOpenPage(me, wanted)) {
+      const first = firstAllowedPage(me, DEFAULT_NAV_ORDER);
+      if (!first) return Response.json({ loginBlocked: true as const, noPages: me.name }) as never;
+      return new Response(null, { status: 302, headers: { Location: first === "restock" ? "/portal" : `/portal?page=${first}` } }) as never;
+    }
   }
   const url = new URL(request.url);
   // TEMP diagnostic: add ?perf=1 to the URL to get a timing/size breakdown of
@@ -4369,6 +4380,14 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   const canManageUsers = currentUser?.role === "superadmin" || currentUser?.role === "admin";
   const canLoadPackingInventory = canPortalUserLoadPackingInventory(users, currentUser);
 
+  // Boxes in Settings → Users: look only / change status / delete orders
+  // (Koku 1 Jan 2027). Checked here, so no button or typed address gets round it.
+  if (!internalMcpRequests.has(request) && intent !== "portal_login" && intent !== "portal_logout") {
+    if (!currentUser) return Response.json({ ok: false, error: "Please log in to the portal" }, { status: 401 });
+    const denied = actionDenied(currentUser, intent);
+    if (denied) return Response.json({ ok: false, error: denied.error, ...(denied.quiet ? {} : { permissionDenied: true }) }, { status: 403 });
+  }
+
   // Koku 18 Dec 2026: orders made by an outside factory (Holy Fashion…) can't
   // be edited by our staff on the restock page — only the super admin. Notes
   // and Factory Operations / partner actions have their own rules.
@@ -4521,6 +4540,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     }
     if (form.has("canLoadInventory")) updated.canLoadInventory = form.get("canLoadInventory") === "on";
     if (form.has("canSeeProductStatus")) updated.canSeeProductStatus = form.get("canSeeProductStatus") === "on";
+    if (form.has("viewOnly")) updated.viewOnly = form.get("viewOnly") === "on";
+    if (form.has("canChangeStatus")) updated.canChangeStatus = form.get("canChangeStatus") === "on";
+    if (form.has("canDeleteOrders")) updated.canDeleteOrders = form.get("canDeleteOrders") === "on";
     if (form.has("canSendDailyReport")) updated.canSendDailyReport = form.get("canSendDailyReport") === "on";
     if (form.has("canSeeDailyReports")) updated.canSeeDailyReports = form.get("canSeeDailyReports") === "on";
     if (form.has("dailyReportPoints")) updated.dailyReportPoints = String(form.get("dailyReportPoints") ?? "").slice(0, 3000);
@@ -13121,7 +13143,7 @@ const ALL_NAV_ITEMS = [
   { id: "packing", label: "Packing Lists", href: "/portal?page=packing" },
   { id: "productinfo", label: "Product Information", href: "/portal?page=productinfo" },
   { id: "samples", label: "Samples", href: "/portal?page=samples" },
-  { id: "visionboard", label: "Vision Board", href: "/portal?page=visionboard", superadminOnly: true },
+  { id: "visionboard", label: "Vision Board", href: "/portal?page=visionboard" },
   { id: "collections", label: "Collections", href: "/portal?page=collections" },
   { id: "dropbox", label: "Dropbox", href: "/portal?page=dropbox" },
   { id: "ai", label: "AI Assistant", href: "/portal?page=ai" },
@@ -13221,6 +13243,10 @@ type PortalUser = {
   // When true (or for any admin), this account sees the per-product status
   // chip in the Collections Name column. Off by default for regular users.
   canSeeProductStatus?: boolean;
+  // Koku 1 Jan 2027 (see portal-permissions.ts). Missing = as before: may do everything.
+  viewOnly?: boolean;
+  canChangeStatus?: boolean;
+  canDeleteOrders?: boolean;
   // Daily Reports (Koku 21 Dec 2026): head who writes a daily report / reads everyone's reports.
   canSendDailyReport?: boolean;
   canSeeDailyReports?: boolean;
@@ -13355,6 +13381,9 @@ function normalizePortalUsers(value: unknown): PortalUser[] {
         admin: isAdmin,
         canLoadInventory: "canLoadInventory" in user ? Boolean(user.canLoadInventory) : isAdmin,
         canSeeProductStatus: Boolean(user.canSeeProductStatus),
+        viewOnly: user.viewOnly === true,
+        canChangeStatus: user.canChangeStatus !== false,
+        canDeleteOrders: user.canDeleteOrders !== false,
         canSendDailyReport: Boolean(user.canSendDailyReport),
         canSeeDailyReports: Boolean(user.canSeeDailyReports),
         dailyReportPoints: typeof user.dailyReportPoints === "string" ? user.dailyReportPoints : "",
@@ -19389,8 +19418,24 @@ type PortalUndoEntry = {
 };
 
 export default function PortalPage() {
-  const data = useLoaderData() as { loginBlocked?: boolean };
-  return data.loginBlocked ? <PortalLogin /> : <><IdleLogout /><PortalDashboard /></>;
+  const data = useLoaderData() as { loginBlocked?: boolean; noPages?: string };
+  if (data.noPages) return <PortalNoPages name={data.noPages} />;
+  return data.loginBlocked ? <PortalLogin /> : <><IdleLogout /><PermissionNotice /><PortalDashboard /></>;
+}
+
+// Logged in, but no page is ticked for this person yet.
+function PortalNoPages({ name }: { name: string }) {
+  return (
+    <main style={{ minHeight: "100vh", display: "grid", placeItems: "center", padding: 16, boxSizing: "border-box", background: "#f1f5f9", color: "#111827", fontFamily: "system-ui, sans-serif" }}>
+      <div style={{ maxWidth: 420, background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, padding: 24 }}>
+        <h1 style={{ margin: 0, fontSize: 22 }}>नमस्ते, {name}</h1>
+        <p style={{ fontSize: 15, lineHeight: 1.5, color: "#475569" }}>आपके लिए अभी कोई page चालू नहीं है। Koku से कहिए।<br />No page is switched on for you yet. Ask Koku.</p>
+        <form method="post" action="/portal?index">
+          <button type="submit" name="intent" value="portal_logout" style={{ border: "1px solid #94a3b8", background: "#fff", borderRadius: 8, padding: "10px 16px", fontSize: 15, fontWeight: 600, cursor: "pointer" }}>Logout</button>
+        </form>
+      </div>
+    </main>
+  );
 }
 
 function PortalDashboard() {
@@ -19992,13 +20037,7 @@ function PortalDashboard() {
   const orderedNavItems = navOrder
     .map((id) => ALL_NAV_ITEMS.find((item) => item.id === id))
     .filter(Boolean)
-    .filter((item) => {
-      if (item!.id === "ai") return true; // AI Assistant is available to every user
-      // Daily Reports: shown to heads and report readers (ticks in Settings → Users), and the Super Admin.
-      if (item!.id === "reports") return currentUser?.role === "superadmin" || Boolean(currentUser?.canSendDailyReport || currentUser?.canSeeDailyReports);
-      if ((item as { superadminOnly?: boolean }).superadminOnly) return currentUser?.role === "superadmin";
-      return currentUser?.role === "superadmin" || Boolean(currentUser?.pageAccess[item!.id]);
-    }) as typeof ALL_NAV_ITEMS[number][];
+    .filter((item) => canOpenPage(currentUser, item!.id)) as typeof ALL_NAV_ITEMS[number][];
 
   if (loginBlocked) {
     return <PortalLogin />;
@@ -39513,6 +39552,9 @@ function UserEditForm({
   }));
   const [canLoadInventory, setCanLoadInventory] = useState(user.canLoadInventory);
   const [canSeeProductStatus, setCanSeeProductStatus] = useState(Boolean(user.canSeeProductStatus));
+  const [viewOnly, setViewOnly] = useState(Boolean(user.viewOnly));
+  const [canChangeStatus, setCanChangeStatus] = useState(user.canChangeStatus !== false);
+  const [canDeleteOrders, setCanDeleteOrders] = useState(user.canDeleteOrders !== false);
   const [canSendDailyReport, setCanSendDailyReport] = useState(Boolean(user.canSendDailyReport));
   const [canSeeDailyReports, setCanSeeDailyReports] = useState(Boolean(user.canSeeDailyReports));
   const [dailyReportPoints, setDailyReportPoints] = useState(user.dailyReportPoints ?? "");
@@ -39577,6 +39619,17 @@ function UserEditForm({
         Can see the product status chip (Collections Name column)
       </label>
 
+      {showPageAccess && ([
+        ["Can only look, not change anything", viewOnly, setViewOnly, false],
+        ["Can change order status", canChangeStatus && !viewOnly, setCanChangeStatus, viewOnly],
+        ["Can delete orders (Restock, JJ and Collections rows)", canDeleteOrders && !viewOnly, setCanDeleteOrders, viewOnly],
+      ] as Array<[string, boolean, (v: boolean) => void, boolean]>).map(([label, on, set, off]) => (
+        <label key={label} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: off ? "default" : "pointer", color: off ? "#6b7280" : undefined }}>
+          <input type="checkbox" checked={on} disabled={off} onChange={(e) => { setJustSaved(false); set(e.target.checked); }} />
+          {label}
+        </label>
+      ))}
+
       <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
         <input type="checkbox" checked={canSendDailyReport} onChange={(e) => { setJustSaved(false); setCanSendDailyReport(e.target.checked); }} />
         Head — sends a Daily Report
@@ -39597,11 +39650,11 @@ function UserEditForm({
         <div>
           <div style={{ fontSize: 12, fontWeight: 700, color: "#374151", marginBottom: 8 }}>Page access</div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: 6 }}>
-            {navItems.map((item) => (
+            {navItems.filter((item) => item.id !== "reports").map((item) => (
               <label key={item.id} style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, cursor: "pointer", padding: "4px 0" }}>
                 <input
                   type="checkbox"
-                  checked={Boolean(pageAccess[item.id])}
+                  checked={item.id === "ai" ? pageAccess.ai !== false : Boolean(pageAccess[item.id])}
                   onChange={(e) => { setJustSaved(false); setPageAccess((p) => ({ ...p, [item.id]: e.target.checked })); }}
                 />
                 {item.label}
@@ -39642,7 +39695,7 @@ function UserEditForm({
           disabled={saving}
           style={{ ...s.loginButton, flex: 1, ...(saving ? { opacity: 0.7, cursor: "wait" } : {}) }}
           onClick={() => {
-            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, email, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", dailyReportPoints, pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
+            const fields: Record<string, string> = { intent: "update_portal_user", userId: user.id, name, email, role, canLoadInventory: canLoadInventory ? "on" : "off", canSeeProductStatus: canSeeProductStatus ? "on" : "off", viewOnly: viewOnly ? "on" : "off", canChangeStatus: canChangeStatus ? "on" : "off", canDeleteOrders: canDeleteOrders ? "on" : "off", canSendDailyReport: canSendDailyReport ? "on" : "off", canSeeDailyReports: canSeeDailyReports ? "on" : "off", dailyReportPoints, pageAccess: JSON.stringify(pageAccess), preorderAccess: JSON.stringify(preorderAccess) };
             if (password) fields.password = password;
             setJustSaved(false);
             saveFetcher.submit(fields, { method: "post" });
