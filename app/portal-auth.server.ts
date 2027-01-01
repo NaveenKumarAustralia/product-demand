@@ -118,10 +118,20 @@ export function portalUserIdFromRequest(request: Request, usersValue: unknown, n
   return given.length === expected.length && timingSafeEqual(given, expected) ? id : null;
 }
 
+/** "Can only look" accounts (Settings → Users) may read but not save. */
+export function denyLookOnly(request: Request, usersValue: unknown, userId: string): Response | null {
+  if (request.method === "GET" || request.method === "HEAD") return null;
+  const user = Array.isArray(usersValue) ? usersValue.find((u) => u && String(u.id ?? "") === userId) : null;
+  if (!user || user.viewOnly !== true || user.role === "superadmin") return null;
+  return Response.json({ ok: false, error: "आप सिर्फ़ देख सकते हैं, बदल नहीं सकते। You can look but not change anything.", permissionDenied: true }, { status: 403 });
+}
+
 /** For portal-only routes: null when logged in, otherwise the 401 to return. */
 export async function denyUnlessPortalLogin(request: Request): Promise<Response | null> {
   if (internalReads.has(request)) return null;
   const { default: prisma } = await import("./db.server");
   const setting = await prisma.portalSetting.findUnique({ where: { key: USERS_KEY }, select: { value: true } });
-  return portalUserIdFromRequest(request, setting?.value) ? null : Response.json({ error: "Please log in to the portal" }, { status: 401 });
+  const id = portalUserIdFromRequest(request, setting?.value);
+  if (!id) return Response.json({ error: "Please log in to the portal" }, { status: 401 });
+  return denyLookOnly(request, setting?.value, id);
 }
