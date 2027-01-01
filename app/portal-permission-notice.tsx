@@ -25,7 +25,7 @@ export function PermissionNotice() {
   }, []);
   if (!text) return null;
   return (
-    <div role="alert" style={{ position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 5000, width: "min(460px, calc(100vw - 32px))", boxSizing: "border-box", background: "#7f1d1d", color: "#fff", borderRadius: 10, padding: "12px 14px", display: "flex", gap: 12, alignItems: "center", fontSize: 15, lineHeight: 1.4, boxShadow: "0 10px 30px rgba(0,0,0,0.3)" }}>
+    <div role="alert" style={{ position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 5000, width: "min(460px, calc(100vw - 32px))", boxSizing: "border-box", background: "#7f1d1d", color: "#fff", borderRadius: 10, padding: "12px 14px", display: "flex", gap: 12, alignItems: "center", fontFamily: "Inter, system-ui, sans-serif", fontSize: 15, lineHeight: 1.4, boxShadow: "0 10px 30px rgba(0,0,0,0.3)" }}>
       <span style={{ flex: 1 }}>{text} ये बदलाव save नहीं हुआ।</span>
       <button type="button" onClick={() => window.location.reload()} style={{ flexShrink: 0, border: "1px solid #fff", background: "transparent", color: "#fff", borderRadius: 8, padding: "8px 12px", fontSize: 14, fontWeight: 700, cursor: "pointer" }}>ठीक है</button>
     </div>
