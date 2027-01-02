@@ -19915,6 +19915,23 @@ function PortalDashboard() {
     const [et, oid] = th.split(":");
     return et === "supplier_order" && oid ? oid : null;
   })();
+  {
+    const pipe = new Map<string, { factory: RestockPipeOrder[]; ready: RestockPipeOrder[]; shipment: RestockPipeOrder[] }>();
+    for (const o of localRestockOrders) {
+      const pid = String(o.productId ?? "").trim();
+      const st = String(o.supplierStatus ?? "");
+      if (!pid || st === "cancelled") continue;
+      const bySize: Record<string, number> = {};
+      for (const l of o.lines) { const sz = canonicalRestockSize(l.variantTitle); bySize[sz] = (bySize[sz] ?? 0) + (Number(l.qtyOrdered) || 0); }
+      const dv = String(o.destination ?? "").trim();
+      const stamp = dv ? destinationStampStyle(dv, restockSettings.destinationOptions, (o as { departureDate?: string | Date | null }).departureDate ?? null) : null;
+      const dest = stamp?.label ?? (dv ? dv.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()) : "");
+      const e = pipe.get(pid) ?? { factory: [], ready: [], shipment: [] };
+      (st === "in_shipment" ? e.shipment : st === "ready" ? e.ready : e.factory).push({ id: o.id, dest, color: stamp?.stampColor ?? "#1d4ed8", bySize });
+      pipe.set(pid, e);
+    }
+    restockPipelineByProduct = pipe;
+  }
   const shownOrders = page === "restock"
     ? (() => {
         const target = threadTargetId ? visibleOrders.find((o) => String(o.id) === threadTargetId) : undefined;
@@ -42734,6 +42751,23 @@ function RestockSplitModal({
   );
 }
 
+// Koku 2 Jan 2027: the EPR stock dropdown shows the same breakdown as FO —
+// this product's pieces in other orders still being made, Ready and In
+// shipment, each split by destination. Built from the restock list each render.
+type RestockPipeGroup = { dest: string; color: string; bySize: Record<string, number> };
+type RestockPipeOrder = { id: number; dest: string; color: string; bySize: Record<string, number> };
+let restockPipelineByProduct: Map<string, { factory: RestockPipeOrder[]; ready: RestockPipeOrder[]; shipment: RestockPipeOrder[] }> = new Map();
+function restockGroupByDest(list: RestockPipeOrder[], skipId?: number): RestockPipeGroup[] {
+  const groups = new Map<string, RestockPipeGroup>();
+  for (const o of list) {
+    if (skipId != null && o.id === skipId) continue;
+    const g = groups.get(o.dest) ?? { dest: o.dest, color: o.color, bySize: {} };
+    for (const [sz, q] of Object.entries(o.bySize)) g.bySize[sz] = (g.bySize[sz] ?? 0) + q;
+    groups.set(o.dest, g);
+  }
+  return [...groups.values()].filter((g) => Object.values(g.bySize).some((q) => q > 0)).sort((x, y) => (x.dest ? 0 : 1) - (y.dest ? 0 : 1) || x.dest.localeCompare(y.dest));
+}
+
 function OrderRow({
   order,
   rowIndex,
@@ -43379,6 +43413,50 @@ function OrderRow({
           <td style={s.inventoryBlankCell} />
           <td style={s.inventoryBlankCell} />
         </tr>
+        {(() => {
+          const pipe = restockPipelineByProduct.get(String(order.productId ?? "").trim());
+          const sumOf = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + (Number(b) || 0), 0);
+          const merge = (groups: RestockPipeGroup[]) => { const m: Record<string, number> = {}; for (const g of groups) for (const [sz, q] of Object.entries(g.bySize)) m[sz] = (m[sz] ?? 0) + q; return m; };
+          const factoryG = restockGroupByDest(pipe?.factory ?? [], order.id);
+          const readyG = restockGroupByDest(pipe?.ready ?? []);
+          const shipM = merge(restockGroupByDest(pipe?.shipment ?? []));
+          const haveDays = Boolean(fetchedInventory && soldData);
+          const daysFor = (st: number | null, sd: number | null): string => {
+            if (!haveDays) return inventoryLoading || salesLoading ? "…" : "—";
+            const a = st ?? 0, b = sd ?? 0;
+            if (b <= 0) return a > 0 ? "∞" : "0";
+            return String(Math.round(a / (b / salesWindowDays)));
+          };
+          const dayColor = (v: string) => { const n = Number(v); return !Number.isFinite(n) ? "#374151" : n <= 14 ? "#b91c1c" : n <= 45 ? "#b45309" : "#166534"; };
+          const row = (key: string, labelText: string, m: Record<string, number>, color: string, note: string) => (
+            <tr key={key} style={s.inventoryRow}>
+              <td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} />
+              <td style={{ ...s.inventoryLabelCell, color }}>{labelText}</td>
+              {sizes.map((size) => { const v = m[size] ?? 0; return <td key={size} style={{ ...s.td, ...s.inventoryQtyCell, color: v ? color : "#cbd5e1" }}>{v}</td>; })}
+              <td style={{ ...s.td, ...s.inventoryQtyCell }}><span style={{ ...s.total, color }}>{sumOf(m)}</span></td>
+              <td style={{ ...s.td, ...s.inventoryStatusCell, color }}>{note}</td>
+              <td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} />
+            </tr>
+          );
+          const totalDays = daysFor(inventoryTotal, soldTotal);
+          return (
+            <>
+              <tr style={s.inventoryRow}>
+                <td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} />
+                <td style={s.inventoryLabelCell} title={`Store stock ÷ daily sales over the last ${salesWindowDays} days`}>Days of stock</td>
+                {sizes.map((size) => { const v = daysFor(inventoryBySize[size], soldBySize[size]); return <td key={size} style={{ ...s.td, ...s.inventoryQtyCell, color: dayColor(v) }}>{v}</td>; })}
+                <td style={{ ...s.td, ...s.inventoryQtyCell }}><span style={{ ...s.total, color: dayColor(totalDays) }}>{totalDays}</span></td>
+                <td style={{ ...s.td, ...s.inventoryStatusCell }}>{`days (${salesWindowDays}d sales)`}</td>
+                <td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} /><td style={s.inventoryBlankCell} />
+              </tr>
+              {row("pf", "In factory", merge(factoryG), "#1d4ed8", "Other orders being made")}
+              {factoryG.map((g) => row(`pf-${g.dest || "-"}`, `↳ ${g.dest || "❗ No destination"}`, g.bySize, g.dest ? g.color : "#b91c1c", g.dest ? "Destination marked" : "Destination not marked yet"))}
+              {row("pr", "Ready", merge(readyG), "#7c3aed", "Packed, waiting for shipment")}
+              {readyG.map((g) => row(`pr-${g.dest || "-"}`, `↳ ${g.dest || "❗ No destination"}`, g.bySize, g.dest ? g.color : "#b91c1c", g.dest ? "Ready · destination marked" : "Ready · destination not marked yet"))}
+              {row("ps", "In shipment", shipM, "#0f766e", "On the way")}
+            </>
+          );
+        })()}
         </>
       )}
     </>
