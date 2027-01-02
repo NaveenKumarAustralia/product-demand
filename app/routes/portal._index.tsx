@@ -1714,6 +1714,22 @@ function factoryGroupSameProduct<T>(list: T[], titleOf: (x: T) => string): T[] {
   });
   return order.flatMap((k) => groups.get(k)!);
 }
+// FO lists (Koku 2 Jan 2027): same product always together, and "Keep at
+// factory" has no priority — inside a product it goes last, and the product
+// takes the place of its highest-ranked order that is NOT Keep at factory.
+function factoryGroupSameProductFO<T extends { productTitle: string; destination?: string | null }>(list: T[]): T[] {
+  const isKeep = (x: T) => String(x.destination ?? "") === "keep_at_factory";
+  const groups = new Map<string, { pos: number; items: T[] }>();
+  list.forEach((x, i) => {
+    const k = String(x.productTitle ?? "").trim().toLowerCase() || `#${i}`;
+    const g = groups.get(k) ?? { pos: Number.MAX_SAFE_INTEGER, items: [] };
+    g.items.push(x);
+    if (!isKeep(x) && g.pos === Number.MAX_SAFE_INTEGER) g.pos = i;
+    groups.set(k, g);
+  });
+  for (const g of groups.values()) if (g.pos === Number.MAX_SAFE_INTEGER) g.pos = list.length + list.indexOf(g.items[0]);
+  return [...groups.values()].sort((a, b) => a.pos - b.pos).flatMap((g) => [...g.items.filter((x) => !isKeep(x)), ...g.items.filter(isKeep)]);
+}
 // Some pieces of this order are out with someone at this stage (given, not all back).
 function factoryStageInProgress(forOrder: Record<string, FactoryCutEntry[]> | undefined): boolean {
   return Object.values(forOrder ?? {}).some((list) => (list ?? []).some((e) => !e.returnedAt && (Number(e.qty) || 0) > 0));
@@ -48892,14 +48908,14 @@ function FactoryOperationsPanel({
     // After the morning re-sort only the rows Koku moved by hand stay put —
     // including orders he moved up in another stage (follow pins).
     // Same product's orders sit together (Koku, 10 Dec 2026).
-    return factoryGroupSameProduct(applyFactoryPins(auto, stagePinsWithFollow(manualPins[st], data?.followPins, auto.map((o) => o.key))), (o) => o.productTitle);
+    return factoryGroupSameProductFO(applyFactoryPins(auto, stagePinsWithFollow(manualPins[st], data?.followPins, auto.map((o) => o.key))));
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   // Orders already with a master go first (Koku, 10 Dec 2026), then the priority order.
-  const cuttingAll = useMemo(() => factoryGroupSameProduct(factoryCuttingInProgressFirst(
+  const cuttingAll = useMemo(() => factoryGroupSameProductFO(factoryCuttingInProgressFirst(
     prioritySort(all.filter((o) => factoryInCuttingList(o.supplierStatus, o.bySize, data?.stages.cutting[o.key])), "cutting"),
     (o) => factoryCuttingInProgress(o.supplierStatus, data?.stages.cutting[o.key]),
-  ), (o) => o.productTitle), [all, prio, data, manualOrder, manualPins]);
+  )), [all, prio, data, manualOrder, manualPins]);
   // Production Samples are cut in their own tab; the Cutting tab has the rest.
   const cuttingOrders = useMemo(() => cuttingAll.filter((o) => !o.prodSample), [cuttingAll]);
   const prodSampleOrders = useMemo(() => cuttingAll.filter((o) => o.prodSample), [cuttingAll]);
@@ -48987,14 +49003,23 @@ function FactoryOperationsPanel({
         return Object.entries(c).some(([sz, n]) => n - (bySize[sz] ?? []).reduce((a, e) => a + (Number(e.qty) || 0), 0) > 0);
       };
       // Orders already given out at this stage first (Koku), then the priority order.
-      m[st] = { orders: factoryGroupSameProduct(factoryCuttingInProgressFirst(prioritySort(readyFor(prev).filter(pending), st), (o) => factoryStageInProgress(data?.stages[st][o.key])), (o) => o.productTitle), capacity: cap };
+      m[st] = { orders: factoryGroupSameProductFO(factoryCuttingInProgressFirst(prioritySort(readyFor(prev).filter(pending), st), (o) => factoryStageInProgress(data?.stages[st][o.key]))), capacity: cap };
     });
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cuttingOrders, prio, data, manualOrder, manualPins]);
-  const readyPacked = useMemo(() => readyFor("packing").filter((o) => o.supplierStatus !== "in_shipment"), // eslint-disable-next-line react-hooks/exhaustive-deps
+  // Ready (Koku 2 Jan 2027): earliest ship date first, then send rows with no
+  // date, Keep at factory last; same product always together.
+  const readyPacked = useMemo(() => {
+    const list = readyFor("packing").filter((o) => o.supplierStatus !== "in_shipment");
+    const t = (o: FactoryOpsOrder) => { const d = o.departureDate ? new Date(o.departureDate).getTime() : NaN; return Number.isFinite(d) ? d : Number.MAX_SAFE_INTEGER; };
+    const keep = (o: FactoryOpsOrder) => (String(o.destination ?? "") === "keep_at_factory" ? 1 : 0);
+    const noDest = (o: FactoryOpsOrder) => (String(o.destination ?? "") ? 0 : 1);
+    const sorted = list.map((o, i) => ({ o, i })).sort((a, b) => keep(a.o) - keep(b.o) || noDest(a.o) - noDest(b.o) || t(a.o) - t(b.o) || a.i - b.i).map((x) => x.o);
+    return factoryGroupSameProductFO(sorted);
+  }, // eslint-disable-next-line react-hooks/exhaustive-deps
     [data]);
-  const inShipment = useMemo(() => (data?.orders ?? []).filter((o) => o.source === "restock" && o.supplierStatus === "in_shipment"), [data]);
+  const inShipment = useMemo(() => factoryGroupSameProductFO((data?.orders ?? []).filter((o) => o.source === "restock" && o.supplierStatus === "in_shipment")), [data]);
   const stageView = (st: FactoryStage) => stageViews[st];
   // Opened from the bell / All Notes (?thread=factory_order:0:<key>:notes):
   // switch to the tab where that order is, so its note cell can open.
